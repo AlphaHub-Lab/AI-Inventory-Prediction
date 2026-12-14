@@ -84,6 +84,11 @@ def get_engine_for_db(dbname: str, *, ensure_schema: bool = True) -> Engine:
 
 def is_single_database_mode() -> bool:
     """True if using single-database mode (Vercel, Supabase, Neon, or unified database)."""
+    topology = settings.database_topology
+    if topology == "dedicated":
+        return False
+    if topology == "shared":
+        return True
     if os.getenv("SINGLE_DATABASE_MODE", "").lower() in ("1", "true", "yes"):
         return True
     if bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV") or os.getenv("AWS_LAMBDA_FUNCTION_NAME")):
@@ -113,20 +118,21 @@ def get_admin_session() -> Session:
         dbname = os.getenv("ADMIN_DB_NAME") or target or "admin_db"
     return get_session_for_db(dbname)
 
-def get_master_session(business_type: str) -> Session:
-    parsed = urlparse(settings.database_url)
-    target = parsed.path.lstrip("/") or "admin_db"
-    if is_single_database_mode():
-        return get_session_for_db(target)
+
+def master_database_name_for(business_type: str) -> str:
+    """Resolve a business type to an existing shared master catalog database."""
     safe_type = business_type.lower().strip()
-    if safe_type not in ["medical", "grocery", "restaurant", "food", "stationery", "dairy"]:
-        safe_type = "grocery"
-    elif safe_type == "food":
+    if safe_type == "food":
         safe_type = "restaurant"
-    try:
-        return get_session_for_db(f"master_{safe_type}")
-    except Exception:
-        return get_session_for_db(target)
+    if safe_type not in {"medical", "grocery", "restaurant", "stationery", "dairy"}:
+        safe_type = "grocery"
+    return f"master_{safe_type}"
+
+def get_master_session(business_type: str) -> Session:
+    # Master catalogs are immutable, shared databases. They remain separate
+    # PostgreSQL databases even when each business's operational data is stored
+    # in the shared application database.
+    return get_session_for_db(master_database_name_for(business_type))
 
 def get_local_session(local_database_name: str, *, ensure_schema: bool = True) -> Session:
     parsed = urlparse(settings.database_url)
@@ -179,13 +185,15 @@ CREATE TABLE IF NOT EXISTS suppliers (
 -- 4. Customers
 CREATE TABLE IF NOT EXISTS customers (
     id SERIAL PRIMARY KEY,
-    name VARCHAR(255) NOT NULL,
+    name VARCHAR(255) NOT NULL UNIQUE,
     phone VARCHAR(50),
     email VARCHAR(255),
     address TEXT,
     gstin VARCHAR(50),
     created_at TIMESTAMPTZ DEFAULT NOW()
 );
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_customers_name ON customers(name);
 
 -- 5. Products / Local Inventory
 CREATE TABLE IF NOT EXISTS products (
@@ -239,7 +247,7 @@ CREATE INDEX IF NOT EXISTS ix_products_category ON products(category);
 CREATE TABLE IF NOT EXISTS inventory_batches (
     id SERIAL PRIMARY KEY,
     product_id INT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
-    lot_number VARCHAR(100) NOT NULL,
+    lot_number VARCHAR(100),
     serial_number VARCHAR(100),
     quantity NUMERIC(14,2) NOT NULL DEFAULT 0,
     cost_price NUMERIC(12,2) DEFAULT 0,
@@ -465,73 +473,48 @@ def provision_new_business_database(
     business_id: int,
     business_type: str,
     business_name: str,
-    owner_email: str
+    owner_email: str,
 ) -> str:
-    """
-    Creates and provisions tenant local schema. On unified / cloud PostgreSQL (Supabase, Neon, Vercel),
-    provisions local tables directly within the primary database. On dedicated PostgreSQL clusters,
-    creates physical database local_business_<id> with automatic fallback.
+    """Create an isolated PostgreSQL database for one business.
+
+    Shared-database fallback is disabled because local operational tables lack
+    tenant-aware policies.
     """
     local_dbname = f"local_business_{business_id}"
-    parsed = urlparse(settings.database_url)
-    target = parsed.path.lstrip("/") or "admin_db"
-
-    # In unified/single database mode, initialize directly on target database engine
     if is_single_database_mode():
-        try:
-            with get_engine_for_db(target).connect() as conn:
-                conn.execute(text(LOCAL_DB_DDL))
-                conn.execute(text("""
-                    INSERT INTO business_profile (name, business_type, owner_email)
-                    VALUES (:name, :b_type, :email)
-                    ON CONFLICT DO NOTHING;
-                """), {"name": business_name, "b_type": business_type, "email": owner_email})
-                conn.execute(text("""
-                    INSERT INTO suppliers (name, contact_person, email, phone)
-                    VALUES ('Primary Supplier', 'Accounts Department', :email, '+91 9000000000')
-                    ON CONFLICT (name) DO NOTHING;
-                """), {"email": owner_email})
-                conn.execute(text("""
-                    INSERT INTO customers (name, phone, email)
-                    VALUES ('Walk-in Customer', '9999999999', 'walkin@store.local')
-                    ON CONFLICT DO NOTHING;
-                """))
-                conn.commit()
-        except Exception as e:
-            print(f"Notice: local table initialization on unified database: {e}")
-        return local_dbname
+        raise RuntimeError(
+            "Dedicated per-business databases are required; shared-database mode "
+            "is not supported for local operational data"
+        )
+    if settings.database_url.startswith("sqlite"):
+        raise RuntimeError("Dedicated per-business databases require PostgreSQL")
 
-    # Multi-database mode: attempt physical CREATE DATABASE with graceful fallback
     try:
         import psycopg
+
         with psycopg.connect(database_url_for("postgres", sqlalchemy_driver=False), autocommit=True) as conn:
-            if not conn.execute("SELECT 1 FROM pg_database WHERE datname = %s;", (local_dbname,)).fetchone():
-                conn.execute(f'CREATE DATABASE "{local_dbname}";')
+            if not conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (local_dbname,)).fetchone():
+                conn.execute(f'CREATE DATABASE "{local_dbname}"')
 
         with psycopg.connect(database_url_for(local_dbname, sqlalchemy_driver=False), autocommit=True) as local_conn:
             local_conn.execute(LOCAL_DB_DDL)
-            local_conn.execute("""
-                INSERT INTO business_profile (name, business_type, owner_email)
-                VALUES (%s, %s, %s)
-                ON CONFLICT DO NOTHING;
-            """, (business_name, business_type, owner_email))
-            local_conn.execute("""
-                INSERT INTO suppliers (name, contact_person, email, phone)
-                VALUES ('Primary Supplier', 'Accounts Department', %s, '+91 9000000000')
-                ON CONFLICT (name) DO NOTHING;
-            """, (owner_email,))
-            local_conn.execute("""
-                INSERT INTO customers (name, phone, email)
-                VALUES ('Walk-in Customer', '9999999999', 'walkin@store.local')
-                ON CONFLICT DO NOTHING;
-            """)
-    except Exception as e:
-        print(f"Notice: Separate database creation unavailable ({e}), using unified database fallback.")
-        try:
-            with get_engine_for_db(target).connect() as conn:
-                conn.execute(text(LOCAL_DB_DDL))
-                conn.commit()
-        except Exception as inner_e:
-            print(f"Notice: fallback DDL check: {inner_e}")
+            local_conn.execute(
+                """INSERT INTO business_profile (name, business_type, owner_email)
+                   VALUES (%s, %s, %s) ON CONFLICT DO NOTHING""",
+                (business_name, business_type, owner_email),
+            )
+            local_conn.execute(
+                """INSERT INTO suppliers (name, contact_person, email, phone)
+                   VALUES ('Primary Supplier', 'Accounts Department', %s, '+91 9000000000')
+                   ON CONFLICT (name) DO NOTHING""",
+                (owner_email,),
+            )
+            local_conn.execute(
+                """INSERT INTO customers (name, phone, email)
+                   VALUES ('Walk-in Customer', '9999999999', 'walkin@store.local')
+                   ON CONFLICT (name) DO NOTHING"""
+            )
+    except Exception as exc:
+        raise RuntimeError(f"Could not provision isolated database {local_dbname}") from exc
 
     return local_dbname

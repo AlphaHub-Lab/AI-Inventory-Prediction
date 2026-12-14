@@ -1,20 +1,17 @@
-"""
-Master Catalog & Local Store Product Synchronization Router
-Enables:
-- Searching Local DB and Master DB seamlessly
-- 1-click importing master products into the business's dedicated local database
-- Avoiding duplicating the entire master catalog: only required products are imported locally
-"""
+"""Master catalog search and tenant-scoped product import."""
 
 import uuid
+from datetime import date
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import or_, select, text
 from sqlalchemy.orm import Session
 
-from ..dependencies import get_current_user, get_local_db, get_master_db, require_permission
-from ..models import User
+from ..dependencies import get_catalog_business_db, get_current_user, get_master_db, require_permission
+from ..database_manager import is_single_database_mode
+from ..models import AuditLog, Category, InventoryBatch, InventoryTransaction, Product, Supplier, User
 from ..rate_limit import limiter
 
 router = APIRouter(prefix="/api/catalog", tags=["Master Catalog"])
@@ -37,18 +34,18 @@ def search_catalog_products(
     q: str = Query(..., min_length=1),
     category: Optional[str] = None,
     user: User = Depends(get_current_user),
-    local_db: Session = Depends(get_local_db),
+    local_db: Session = Depends(get_catalog_business_db),
     master_db: Session = Depends(get_master_db),
 ):
     """
-    Search Local DB and Master DB.
+    Search the current business catalog and its read-only master catalog.
     Returns:
     - local_results: products already stocked in the business
     - master_results: products available in the business type's global catalog to import
     """
     query_term = f"%{q.strip()}%"
 
-    # 1. Search Local DB
+    # 1. Search products already held by this business.
     local_sql = """
         SELECT id, master_product_id, sku, barcode, product_name, brand, category,
                current_stock, reorder_level, selling_price, purchase_price, mrp, status
@@ -61,28 +58,36 @@ def search_catalog_products(
         params["cat"] = f"%{category.strip()}%"
     local_sql += " LIMIT 25"
 
-    local_rows = local_db.execute(text(local_sql), params).fetchall()
-    local_results = [{
-        "id": r[0],
-        "master_product_id": r[1],
-        "sku": r[2],
-        "barcode": r[3],
-        "product_name": r[4],
-        "brand": r[5],
-        "category": r[6],
-        "current_stock": float(r[7] or 0),
-        "reorder_level": float(r[8] or 0),
-        "selling_price": float(r[9] or 0),
-        "purchase_price": float(r[10] or 0),
-        "mrp": float(r[11]) if r[11] is not None else None,
-        "status": r[12],
-        "is_local": True
-    } for r in local_rows]
+    if is_single_database_mode():
+        stmt = select(Product, Category.name).join(Category, Product.category_id == Category.id).where(
+            or_(Product.name.ilike(query_term), Product.sku.ilike(query_term),
+                Product.barcode.ilike(query_term), Product.brand.ilike(query_term))
+        )
+        if category:
+            stmt = stmt.where(Category.name.ilike(f"%{category.strip()}%"))
+        local_rows = local_db.execute(stmt.limit(25)).all()
+        local_results = [{
+            "id": product.id, "master_product_id": product.master_product_id, "sku": product.sku,
+            "barcode": product.barcode, "product_name": product.name, "brand": product.brand,
+            "category": category_name, "current_stock": float(product.current_stock or 0),
+            "reorder_level": float(product.reorder_point or 0), "selling_price": float(product.price or 0),
+            "purchase_price": float(product.purchase_price or 0), "mrp": float(product.mrp) if product.mrp is not None else None,
+            "status": product.status, "is_local": True,
+        } for product, category_name in local_rows]
+    else:
+        local_rows = local_db.execute(text(local_sql), params).fetchall()
+        local_results = [{
+            "id": r[0], "master_product_id": r[1], "sku": r[2], "barcode": r[3],
+            "product_name": r[4], "brand": r[5], "category": r[6],
+            "current_stock": float(r[7] or 0), "reorder_level": float(r[8] or 0),
+            "selling_price": float(r[9] or 0), "purchase_price": float(r[10] or 0),
+            "mrp": float(r[11]) if r[11] is not None else None, "status": r[12], "is_local": True,
+        } for r in local_rows]
 
     # Keep track of master IDs already imported locally
     imported_master_ids = {str(r[1]) for r in local_rows if r[1]}
 
-    # 2. Search Master DB
+    # 2. Search the per-type read-only master database.
     master_sql = """
         SELECT id, sku, barcode, product_name, brand, category, subcategory, description
         FROM catalog.products
@@ -94,12 +99,17 @@ def search_catalog_products(
         m_params["cat"] = f"%{category.strip()}%"
     master_sql += " LIMIT 35"
 
-    master_rows = master_db.execute(text(master_sql), m_params).fetchall()
+    master_catalog_available = True
+    try:
+        master_rows = master_db.execute(text(master_sql), m_params).fetchall()
+    except Exception:
+        master_rows = []
+        master_catalog_available = False
     master_results = []
 
     for r in master_rows:
         m_id_str = str(r[0])
-        # If already in local DB, mark as imported
+        # If already in this business catalog, mark as imported.
         is_imported = m_id_str in imported_master_ids
         master_results.append({
             "master_id": m_id_str,
@@ -119,6 +129,7 @@ def search_catalog_products(
         "business_type": getattr(user, "business_type_val", "unknown"),
         "local_count": len(local_results),
         "master_count": len(master_results),
+        "master_catalog_available": master_catalog_available,
         "local_products": local_results,
         "master_products": master_results
     }
@@ -130,25 +141,102 @@ def import_master_product(
     request: Request,
     body: ImportProductInput,
     user: User = Depends(require_permission("inventory.create")),
-    local_db: Session = Depends(get_local_db),
+    local_db: Session = Depends(get_catalog_business_db),
     master_db: Session = Depends(get_master_db),
 ):
     """
-    Import a single product from the Master Database into the local business database.
+    Import a single master product into the tenant-scoped business catalog.
     Does NOT copy the whole catalog - only imports the specific required product.
     Store sets its own store selling price, purchase price, initial stock, and supplier.
     """
     # 1. Fetch from Master DB
-    m_row = master_db.execute(text("""
-        SELECT id, sku, barcode, product_name, brand, category, subcategory, description
-        FROM catalog.products
-        WHERE id::text = :id OR sku = :id
-    """), {"id": body.master_product_id}).fetchone()
+    try:
+        m_row = master_db.execute(text("""
+            SELECT id, sku, barcode, product_name, brand, category, subcategory, description
+            FROM catalog.products
+            WHERE id::text = :id OR sku = :id
+        """), {"id": body.master_product_id}).fetchone()
+    except Exception as exc:
+        raise HTTPException(503, "The master catalog database is unavailable.") from exc
 
     if not m_row:
         raise HTTPException(404, "Product not found in the master catalog.")
 
     m_id, m_sku, m_barcode, m_name, m_brand, m_cat, m_subcat, m_desc = m_row
+
+    if is_single_database_mode():
+        business_id = local_db.info.get("business_id")
+        if business_id is None:
+            raise HTTPException(403, "Catalog import requires an active business workspace.")
+        sku_value = str(m_sku or f"MASTER-{m_id}")[:50]
+        duplicate = local_db.scalar(select(Product.id).where(
+            or_(Product.master_product_id == str(m_id), Product.sku == sku_value)
+        ).limit(1))
+        if duplicate:
+            raise HTTPException(409, "This master product or SKU is already in your business catalog.")
+        try:
+            stock_dec = Decimal(str(body.initial_stock))
+            if not stock_dec.is_finite() or stock_dec < 0 or stock_dec != stock_dec.to_integral_value():
+                raise HTTPException(422, "Initial stock must be a non-negative whole number in the current inventory schema.")
+            expiry_date = date.fromisoformat(body.expiry_date) if body.expiry_date else None
+            mrp_value = Decimal(str(body.mrp if body.mrp is not None else round(body.selling_price * 1.05, 2)))
+            cost_value = Decimal(str(body.purchase_price))
+            selling_value = Decimal(str(body.selling_price))
+        except (ValueError, InvalidOperation) as exc:
+            raise HTTPException(422, "Catalog import contains an invalid date or price.") from exc
+
+        category_name = str(m_cat or "General")[:100]
+        category = local_db.scalar(select(Category).where(Category.name == category_name).limit(1))
+        if category is None:
+            category = Category(business_id=business_id, name=category_name)
+            local_db.add(category)
+            local_db.flush()
+        supplier = None
+        if body.supplier_id is not None:
+            supplier = local_db.scalar(select(Supplier).where(Supplier.id == body.supplier_id).limit(1))
+            if supplier is None:
+                raise HTTPException(422, "Selected supplier is not available in this business workspace.")
+        else:
+            supplier = local_db.scalar(select(Supplier).where(Supplier.name == "Default Supplier").limit(1))
+            if supplier is None:
+                supplier = Supplier(business_id=business_id, name="Default Supplier")
+                local_db.add(supplier)
+                local_db.flush()
+
+        product = Product(
+            business_id=business_id, master_product_id=str(m_id)[:100], sku=sku_value,
+            barcode=str(m_barcode)[:100] if m_barcode else None, name=str(m_name or sku_value)[:180],
+            brand=str(m_brand)[:120] if m_brand else None,
+            subcategory=str(m_subcat)[:120] if m_subcat else None,
+            description=str(m_desc) if m_desc else None, category_id=category.id, unit="unit", price=selling_value,
+            purchase_price=cost_value, mrp=mrp_value, supplier_id=supplier.id,
+            current_stock=int(stock_dec), minimum_stock=5, maximum_stock=500,
+            reorder_point=int(body.reorder_level), status="active",
+        )
+        local_db.add(product)
+        local_db.flush()
+        if stock_dec > 0:
+            lot = body.batch_number or f"LOT-IMP-{uuid.uuid4().hex[:6].upper()}"
+            local_db.add(InventoryBatch(
+                business_id=business_id, product_id=product.id, lot_number=lot[:80],
+                quantity=int(stock_dec), received_date=date.today(), expiry_date=expiry_date,
+            ))
+            local_db.add(InventoryTransaction(
+                business_id=business_id, product_id=product.id, quantity_delta=int(stock_dec),
+                stock_before=0, stock_after=int(stock_dec), transaction_type="purchase",
+                source="catalog_import", reference_id=f"IMP-{product.id}",
+                note="Initial stock on master product import", user_id=user.id,
+            ))
+        local_db.add(AuditLog(
+            business_id=business_id, user_id=user.id, action="PRODUCT_IMPORTED", entity="products",
+            entity_id=str(product.id), payload={"master_id": str(m_id), "product_name": m_name},
+        ))
+        local_db.commit()
+        return {
+            "message": f"Successfully imported '{m_name}' to your business catalog.",
+            "product_id": product.id, "product_name": product.name, "sku": product.sku,
+            "current_stock": int(stock_dec), "selling_price": float(selling_value),
+        }
 
     # Check if already imported
     existing = local_db.execute(

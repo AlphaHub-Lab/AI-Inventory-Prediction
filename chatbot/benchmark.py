@@ -42,7 +42,7 @@ def run(source: Path, output: Path) -> dict:
                     "intent_correct": intent == expected,
                     "tool_success": bool(tool_data),
                     "latency_ms": round(elapsed, 2),
-                    "grounded": bool(tool_data or citations),
+                    "has_tool_or_citation_evidence": bool(tool_data or citations),
                     "response": reply
                 })
     finally:
@@ -52,8 +52,8 @@ def run(source: Path, output: Path) -> dict:
         "cases": len(records),
         "intent_accuracy": sum(r["intent_correct"] for r in records) / count,
         "tool_call_success_rate": sum(r["tool_success"] for r in records) / count,
-        "groundedness_rate": sum(r["grounded"] for r in records) / count,
-        "unsupported_claim_rate": 1 - sum(r["grounded"] for r in records) / count,
+        "tool_or_citation_evidence_rate": sum(r["has_tool_or_citation_evidence"] for r in records) / count,
+        "no_tool_or_citation_evidence_rate": 1 - sum(r["has_tool_or_citation_evidence"] for r in records) / count,
         "mean_latency_ms": sum(r["latency_ms"] for r in records) / count,
         "results": records
     }

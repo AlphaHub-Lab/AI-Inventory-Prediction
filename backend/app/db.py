@@ -1,6 +1,6 @@
 import logging
 import os
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event, inspect as sqlalchemy_inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from fastapi import Request
 from jose import JWTError, jwt
@@ -51,7 +51,67 @@ else:
     engine_kwargs["connect_args"] = {"check_same_thread": False}
 
 engine = create_engine(db_url, **engine_kwargs)
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+class TenantAwareSession(Session):
+    """Avoid returning a cross-tenant object from SQLAlchemy's identity map."""
+
+    def get(self, entity, ident, **kwargs):
+        apply_database_tenant_context(self)
+        business_id = self.info.get("business_id")
+        if business_id is not None and not self.info.get("super_admin"):
+            mapper = sqlalchemy_inspect(entity, raiseerr=False)
+            if mapper is not None and "business_id" in mapper.attrs:
+                identity_key = self.identity_key(
+                    mapper.class_,
+                    ident=ident,
+                    identity_token=kwargs.get("identity_token"),
+                )
+                cached = self.identity_map.get(identity_key)
+                if cached is not None and getattr(cached, "business_id", None) != business_id:
+                    return None
+        return super().get(entity, ident, **kwargs)
+
+
+def apply_database_tenant_context(session: Session) -> None:
+    """Set transaction-local PostgreSQL context used by row-level security policies."""
+    if session.get_bind().dialect.name != "postgresql":
+        return
+
+    context = (
+        str(session.info.get("business_id") or ""),
+        "true" if session.info.get("super_admin") else "false",
+        str(session.info.get("auth_email") or ""),
+    )
+    connection = session.connection()
+    transaction = session.get_transaction()
+    applied = session.info.get("_rls_context_applied")
+    if applied is not None and applied[0] is transaction and applied[1] == context:
+        return
+
+    connection.execute(
+        text("""
+            SELECT set_config('app.business_id', :business_id, true),
+                   set_config('app.super_admin', :super_admin, true),
+                   set_config('app.auth_email', :auth_email, true)
+        """),
+        {
+            "business_id": context[0],
+            "super_admin": context[1],
+            "auth_email": context[2],
+        },
+    )
+    session.info["_rls_context_applied"] = (transaction, context)
+
+
+@event.listens_for(Session, "after_transaction_end")
+def clear_transaction_tenant_context(session: Session, transaction) -> None:
+    """Forget the cached context when its transaction or a savepoint ends."""
+    if transaction.parent is None or transaction.nested:
+        session.info.pop("_rls_context_applied", None)
+
+
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine, class_=TenantAwareSession)
 
 
 class Base(DeclarativeBase):
@@ -82,6 +142,7 @@ def get_db(request: Request):
                     # Import at request time to avoid a cycle (models imports Base from this module).
                     from .models import User
 
+                    db.info["auth_email"] = payload["sub"]
                     tenant_user = db.query(User).filter(User.email == payload["sub"]).first()
                     if tenant_user:
                         if tenant_user.role == "admin":

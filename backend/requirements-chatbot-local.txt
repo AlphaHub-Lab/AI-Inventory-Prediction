@@ -1,0 +1,5 @@
+# Optional local chatbot inference. Model weights are downloaded separately to .hf_cache.
+torch>=2.6.0
+transformers>=4.48.0
+safetensors>=0.4.5
+accelerate>=1.0.0

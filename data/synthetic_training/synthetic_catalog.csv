@@ -1,0 +1,3 @@
+Product_ID,Product_Name,Category,Supplier,Quantity_in_Stock,Reorder_Level,Selling_Price_INR
+GROC-RICE-001,Organic Basmati Rice 5kg,General Healthcare,Synthetic training supplier,50,5,450.0
+MED-BAND-001,Adhesive Bandage Strips (Pack of 10),General Healthcare,Synthetic training supplier,100,10,45.0

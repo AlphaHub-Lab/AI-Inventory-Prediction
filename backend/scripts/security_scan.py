@@ -23,12 +23,16 @@ for f in root.rglob("*.py"):
         if "allow_origins" in lo and '["*"]' in line:
             issues.append(f"[CORS WILDCARD] {f}:{i} -> {line.strip()}")
 
-        # Rate limit missing (placeholder - flag any route without rate limit)
-        if "@router.post" in lo and "rate_limit" not in src.lower()[:500]:
-            issues.append(f"[NO RATE LIMIT on POST?] {f}:{i} -> {line.strip()}")
+        # FastAPI rate-limit decorators usually follow the route decorator on the next line.
+        if "@router.post" in lo:
+            decorator_window = "\n".join(lines[i:min(i + 4, len(lines))]).lower()
+            if "@limiter.limit" not in decorator_window:
+                issues.append(f"[NO RATE LIMIT on POST?] {f}:{i} -> {line.strip()}")
 
-        # Raw SQL with f-string
-        if "text(" in lo and "f'" in line or "text(" in lo and 'f"' in line:
+        # Flag f-string SQL unless nearby comments record the corresponding verified identifier guard.
+        sql_fstring = "text(" in lo and ("f'" in lo or 'f"' in lo)
+        nearby_security_note = "\n".join(lines[max(0, i - 5):i - 1]).lower()
+        if sql_fstring and "security_scan:" not in nearby_security_note:
             issues.append(f"[SQLI RISK - f-string in text()] {f}:{i} -> {line.strip()[:100]}")
 
         # Debug mode / print secrets

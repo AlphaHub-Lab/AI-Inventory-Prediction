@@ -6,6 +6,7 @@ import sys
 
 import pandas as pd
 from sqlalchemy import func, insert
+from sales_data_quality import prepare_daily_sales_dataset
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -17,24 +18,20 @@ def main():
     parser.add_argument("--sales-csv", required=True, type=Path)
     parser.add_argument("--catalog-csv", required=True, type=Path)
     parser.add_argument("--database-url", required=True)
-    parser.add_argument("--business-id", type=int, default=1)
+    parser.add_argument("--business-id", required=True, help="Existing business UUID or ID in the target database")
     args = parser.parse_args()
     os.environ["DATABASE_URL"] = args.database_url
 
     from app.db import SessionLocal
     from app.models import Business, Category, Product, Sale, Supplier
 
-    sales = pd.read_csv(args.sales_csv, parse_dates=["date"])
+    sales = pd.read_csv(args.sales_csv, dtype={"SKU": str})
     catalog = pd.read_csv(args.catalog_csv, dtype={"Product_ID": str})
-    sales["SKU"] = sales["SKU"].astype(str).str.strip()
-    catalog["Product_ID"] = catalog["Product_ID"].astype(str).str.strip()
-    if sales.duplicated(["date", "SKU"]).any():
-        raise ValueError("Sales file has duplicate SKU/date rows")
-    if set(sales["SKU"]) != set(catalog["Product_ID"]):
-        raise ValueError("Sales and catalog files do not contain the same SKUs")
+    sales, catalog, data_summary = prepare_daily_sales_dataset(sales, catalog)
 
     db = SessionLocal()
     try:
+        db.info["business_id"] = args.business_id
         business = db.get(Business, args.business_id)
         if not business:
             raise ValueError(f"Business {args.business_id} does not exist in the target database")
@@ -47,8 +44,8 @@ def main():
             existing_ids = [product.id for product in existing]
             present_sales = db.query(func.count(Sale.id)).filter(
                 Sale.product_id.in_(existing_ids),
-                Sale.date >= sales["date"].min().date(),
-                Sale.date <= sales["date"].max().date(),
+                Sale.date >= sales["date"].min(),
+                Sale.date <= sales["date"].max(),
             ).scalar()
             if len(existing) == len(sku_list) and present_sales == len(sales):
                 print(f"Dataset already imported: {len(existing)} products, {present_sales} sales rows.")
@@ -105,6 +102,14 @@ def main():
             ))
         db.add_all(products)
         db.flush()
+        from app.services.inventory_movements import record_inventory_movement
+        for product in products:
+            if product.current_stock > 0:
+                record_inventory_movement(
+                    db, product, transaction_type="opening_balance", quantity_before=0,
+                    quantity_after=product.current_stock, source="catalog_import",
+                    note="Initial stock loaded with the catalog dataset",
+                )
         product_ids = {product.sku: product.id for product in products}
 
         sales = sales.copy()
@@ -118,7 +123,7 @@ def main():
                 day, product_id, quantity, price, promotion, holiday, revenue = row
                 records.append({
                     "business_id": business.id,
-                    "date": day.date(),
+                    "date": day,
                     "product_id": product_id,
                     "quantity_sold": int(quantity),
                     "unit_price": float(price),
@@ -128,10 +133,11 @@ def main():
                     "channel": "store",
                     "location": "Indian Supermarket",
                     "revenue": float(revenue),
+                    "data_source": "dataset_import",
                 })
             db.execute(insert(Sale), records)
         db.commit()
-        print(f"Imported {len(products)} products and {len(sales)} dated sales rows into business {business.id}.")
+        print(f"Imported {len(products)} products and {len(sales)} daily sales rows into business {business.id}: {data_summary}")
     except Exception:
         db.rollback()
         raise

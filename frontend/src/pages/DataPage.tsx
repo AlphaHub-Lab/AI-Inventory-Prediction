@@ -34,6 +34,7 @@ type SystemInfo = {
   database_engine: string
   llm_configured: boolean
   llm_model: string
+  llm_model_license_notice?: string | null
   llm_base_url: string
   rate_limiting: string
   auth_security: string
@@ -50,17 +51,34 @@ type WhatIfResult = {
   projected_price: number
 }
 
+type ForecastMonitoring = {
+  window_start: string
+  window_end: string
+  days: number
+  minimum_samples: number
+  maximum_wape_pct: number
+  models: Array<{
+    model_name: string
+    model_version: string
+    sample_count: number
+    mae: number
+    wape_pct: number | null
+    actual_units: number
+    status: 'healthy' | 'alert' | 'insufficient_data'
+  }>
+}
+
 const titles: Record<string, { title: string; subtitle: string }> = {
   inventory: { title: 'Inventory Activity & Batches', subtitle: 'Every stock movement and batch receipt is retained in the audit log.' },
   sales: { title: 'Sales Records & Analytics', subtitle: 'Daily actuals feed demand forecasts, revenue tracking and waste estimation.' },
   forecasts: { title: 'Demand Forecasts', subtitle: 'Multi-horizon forecasts (7, 14, 30 days) stored per product and date.' },
   waste: { title: 'Waste Risk & Expiry Prevention', subtitle: 'Prioritized surplus exposure and recommended mitigation actions.' },
   reorders: { title: 'Smart Order Recommendations', subtitle: 'Calculated using forecast demand, safety stock, and supplier lead time.' },
-  orders: { title: 'Purchase Orders', subtitle: 'Full procurement workflow: Draft → Approved → Ordered → Received.' },
+  orders: { title: 'Purchase Orders', subtitle: 'Procurement workflow with per-item and partial goods receipt tracking.' },
   suppliers: { title: 'Supplier Directory', subtitle: 'Configured lead times, minimum order quantities and reliability scores.' },
   analytics: { title: 'Analytics & What-If Simulation', subtitle: 'Supplier performance benchmarks and dynamic scenario stress testing.' },
   knowledge: { title: 'RAG Knowledge Base', subtitle: 'Standard operating procedures and policies cited by the conversational chatbot.' },
-  models: { title: 'ML Model Performance & Evaluation', subtitle: 'SKU-aware forecasts scored on a rolling, chronological 7-day holdout.' },
+  models: { title: 'ML Model Performance & Evaluation', subtitle: 'Training results and live forecast accuracy against recorded sales.' },
   users: { title: 'User & Role Management', subtitle: 'Administrator and owner provisioned accounts with associate permissions enforced by the backend.' },
   settings: { title: 'System Architecture & Configuration', subtitle: 'Operational settings, model parameters, and database connectivity.' },
 }
@@ -114,13 +132,17 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
   const [success, setSuccess] = useState('')
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
-  const [expandedOrders, setExpandedOrders] = useState<Record<number, boolean>>({})
+  const [expandedOrders, setExpandedOrders] = useState<Record<string, boolean>>({})
+  const [receivingOrder, setReceivingOrder] = useState<{ id: string; items: Array<{ id: string; product_name: string; quantity: number; received_quantity: number }> } | null>(null)
   const [permissionDrafts, setPermissionDrafts] = useState<Record<number, string[]>>({})
 
   // Specialized states
   const [forecastHorizon, setForecastHorizon] = useState<number>(14)
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null)
   const [productsList, setProductsList] = useState<Array<{ id: number; name: string; price: number; lead_time_days: number }>>([])
+  const [monitoring, setMonitoring] = useState<ForecastMonitoring | null>(null)
+  const [monitoringLoading, setMonitoringLoading] = useState(false)
+  const [monitoringError, setMonitoringError] = useState('')
 
   // Modals
   const [showImportModal, setShowImportModal] = useState(false)
@@ -142,6 +164,10 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
   async function load() {
     setLoading(true)
     setError('')
+    if (kind === 'models') {
+      setMonitoringLoading(true)
+      setMonitoringError('')
+    }
     try {
       if (kind === 'settings') {
         const info = await api<SystemInfo>('/api/system/info')
@@ -158,10 +184,18 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
       const rows = Array.isArray(payload) ? payload : payload.items
       setItems(rows)
       if (kind === 'users') setPermissionDrafts(Object.fromEntries(rows.map(row => [Number(row.id), Array.isArray(row.permissions) ? row.permissions as string[] : []])))
+      if (kind === 'models') {
+        try {
+          setMonitoring(await api<ForecastMonitoring>('/api/models/monitoring?days=30&min_samples=20'))
+        } catch (err) {
+          setMonitoringError(err instanceof Error ? err.message : 'Could not load forecast monitoring')
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not load records')
     } finally {
       setLoading(false)
+      if (kind === 'models') setMonitoringLoading(false)
     }
   }
 
@@ -220,7 +254,7 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
   }
 
   // Purchase Order status actions
-  async function handlePOStatus(poId: number, status: string) {
+  async function handlePOStatus(poId: string, status: string) {
     try {
       await api(`/api/purchase-orders/${poId}/status`, {
         method: 'POST',
@@ -231,6 +265,28 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Status update failed')
     }
+  }
+
+  async function handlePOReceive(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault()
+    if (!receivingOrder) return
+    const form = new FormData(event.currentTarget)
+    const receiptItems = receivingOrder.items.map(item => ({
+      item_id: item.id,
+      received_quantity: Number(form.get(`quantity-${item.id}`) || 0),
+      lot_number: String(form.get(`lot-${item.id}`) || '').trim(),
+      expiry_date: String(form.get(`expiry-${item.id}`) || '') || null
+    })).filter(item => item.received_quantity > 0)
+    if (!receiptItems.length) { setError('Enter at least one quantity to receive.'); return }
+    if (receiptItems.some(item => !item.lot_number)) { setError('Enter a supplier lot number for every received item.'); return }
+    setActionLoading(true); setError('')
+    try {
+      const result = await api<{ status: string }>(`/api/purchase-orders/${receivingOrder.id}/receive`, { method: 'POST', body: JSON.stringify({ items: receiptItems }) })
+      setSuccess(`PO #${receivingOrder.id} receipt recorded (${result.status.replace('_', ' ')}). Stock and batch history updated.`)
+      setReceivingOrder(null)
+      await load()
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not record receipt') }
+    finally { setActionLoading(false) }
   }
 
   // Model training trigger
@@ -382,7 +438,6 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
   ), [items, search])
 
   // SETTINGS VIEW
-  if (kind === 'settings' && loading && !systemInfo) return <LoadingState label="Loading system settings…" />
   if (kind === 'settings') {
     return (
       <>
@@ -397,6 +452,9 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
           </button>
         </header>
 
+        {loading && !systemInfo && <LoadingState label="Loading system settings…" />}
+        {error && <div className="error-state" role="alert"><span>{error}</span><button className="secondary-button" onClick={() => void load()}>Retry</button></div>}
+
         {systemInfo && (
           <section className="settings-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(320px, 1fr))', gap: '1.25rem' }}>
             <article className="panel" style={{ borderLeft: '4px solid #0f766e' }}>
@@ -408,11 +466,12 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
                 Dual-layer design: Grounded deterministic database query tools combined with LLM conversational formatting and policy RAG citations.
               </p>
               <div style={{ background: '#f8fafc', padding: '0.75rem 1rem', borderRadius: 8, fontSize: 13, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <div><strong>LLM Configured:</strong> {systemInfo.llm_configured ? <span style={{ color: '#059669', fontWeight: 600 }}>Active (Environment Variable)</span> : <span style={{ color: '#d97706', fontWeight: 600 }}>Tool-Only Mode (Deterministic)</span>}</div>
-                <div><strong>Active Model:</strong> <code style={{ background: '#e2e8f0', padding: '2px 6px', borderRadius: 4 }}>{systemInfo.llm_model}</code></div>
-                <div><strong>API Endpoint:</strong> <code style={{ background: '#e2e8f0', padding: '2px 6px', borderRadius: 4 }}>{systemInfo.llm_base_url}</code></div>
-                <div><strong>Grounded SQL Tools:</strong> <span style={{ color: '#0f766e', fontWeight: 600 }}>Active (Zero Hallucination)</span></div>
-                <div><strong>RAG Citation Engine:</strong> <span style={{ color: '#0f766e', fontWeight: 600 }}>Active (Internal Vector Chunks)</span></div>
+                <div><strong>Chatbot generation:</strong> {systemInfo.llm_configured ? <span style={{ color: '#059669', fontWeight: 600 }}>Configured</span> : <span style={{ color: '#d97706', fontWeight: 600 }}>Deterministic fallback</span>}</div>
+                <div><strong>Active model:</strong> <code style={{ background: '#e2e8f0', padding: '2px 6px', borderRadius: 4 }}>{systemInfo.llm_model}</code></div>
+                <div><strong>Inference:</strong> <code style={{ background: '#e2e8f0', padding: '2px 6px', borderRadius: 4 }}>{systemInfo.llm_base_url}</code></div>
+                {systemInfo.llm_model_license_notice && <div role="status" style={{ marginTop: 4, padding: '8px 10px', borderRadius: 6, color: '#92400e', background: '#fef3c7', border: '1px solid #fcd34d' }}><strong>License notice:</strong> {systemInfo.llm_model_license_notice}</div>}
+                <div><strong>Live database tools:</strong> <span style={{ color: '#0f766e', fontWeight: 600 }}>Active (authoritative for operational values)</span></div>
+                <div><strong>RAG retrieval:</strong> <span style={{ color: '#0f766e', fontWeight: 600 }}>Chunked internal knowledge with citations</span></div>
               </div>
             </article>
 
@@ -698,6 +757,46 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
         </section>
       )}
 
+      {kind === 'models' && (
+        <section className="panel" aria-labelledby="forecast-monitoring-heading" style={{ marginBottom: '1.25rem' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 16, alignItems: 'flex-start', flexWrap: 'wrap' }}>
+            <div>
+              <h2 id="forecast-monitoring-heading" style={{ margin: '0 0 6px' }}>Live forecast monitoring</h2>
+              <p style={{ margin: 0, color: '#64748b', fontSize: 13 }}>
+                Compares completed forecast dates with recorded sales from the last 30 days. At least 20 product-day predictions are needed for a status.
+              </p>
+            </div>
+            {monitoring && <span style={{ color: '#64748b', fontSize: 12 }}>Window: {monitoring.window_start} to {monitoring.window_end}</span>}
+          </div>
+          {monitoringLoading ? (
+            <p role="status" style={{ margin: '16px 0 0', color: '#64748b' }}>Loading live accuracy…</p>
+          ) : monitoringError ? (
+            <p role="alert" style={{ margin: '16px 0 0', color: '#b42318' }}>{monitoringError}</p>
+          ) : !monitoring?.models.length ? (
+            <p style={{ margin: '16px 0 0', color: '#64748b' }}>
+              No completed forecasts in this window yet. Metrics appear after forecast dates pass and actual sales are recorded.
+            </p>
+          ) : (
+            <div className="table-wrap" style={{ marginTop: 14 }}>
+              <table>
+                <thead><tr><th>Model</th><th>Version</th><th>Product-days</th><th>MAE</th><th>WAPE</th><th>Actual units</th><th>Status</th></tr></thead>
+                <tbody>{monitoring.models.map(model => (
+                  <tr key={`${model.model_name}:${model.model_version}`}>
+                    <td><strong>{model.model_name}</strong></td>
+                    <td>{model.model_version}</td>
+                    <td>{model.sample_count} / {monitoring.minimum_samples}</td>
+                    <td>{model.mae.toFixed(2)}</td>
+                    <td>{model.wape_pct === null ? '—' : `${model.wape_pct.toFixed(1)}%`}</td>
+                    <td>{model.actual_units.toLocaleString()}</td>
+                    <td><StatusBadge value={model.status.replaceAll('_', ' ')} /></td>
+                  </tr>
+                ))}</tbody>
+              </table>
+            </div>
+          )}
+        </section>
+      )}
+
       {/* MAIN DATA TABLE */}
       <section className="panel table-panel">
         <div className="table-toolbar">
@@ -787,8 +886,8 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
               </thead>
               <tbody>
                 {filtered.map(po => {
-                  const poId = Number(po.id)
-                  const itemsList = (po.items as Array<{ product_id: number; product_name: string; quantity: number; unit_price: number }>) || []
+                  const poId = String(po.id)
+                  const itemsList = (po.items as Array<{ id: string | number; product_id: number; product_name: string; quantity: number; received_quantity: number; unit_price: number }>) || []
                   const isExpanded = Boolean(expandedOrders[poId])
                   const currentStatus = String(po.status)
                   return (
@@ -812,7 +911,7 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
                           <div style={{ marginTop: 6, padding: '6px 10px', background: '#f6f9f7', borderRadius: 6, fontSize: 12 }}>
                             {itemsList.map((it, idx) => (
                               <div key={idx} style={{ margin: '2px 0' }}>
-                                • {it.product_name}: <strong>{it.quantity} units</strong> @ ₹{it.unit_price}
+                                • {it.product_name}: <strong>{it.quantity} units</strong> @ ₹{it.unit_price} · {it.received_quantity || 0} received
                               </div>
                             ))}
                           </div>
@@ -837,14 +936,15 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
                               <Truck size={14} /> Mark Ordered
                             </button>
                           )}
-                          {currentStatus === 'ordered' && (
+                          {(currentStatus === 'ordered' || currentStatus === 'partially_received') && (
                             <button
                               className="btn-sm btn-approve"
-                              onClick={() => handlePOStatus(poId, 'received')}
+                            onClick={() => setReceivingOrder({ id: poId, items: itemsList.map(item => ({ id: String(item.id), product_name: item.product_name, quantity: item.quantity, received_quantity: item.received_quantity || 0 })) })}
                             >
                               <PackageCheck size={14} /> Receive Goods
                             </button>
                           )}
+                          {currentStatus === 'partially_received' && <span style={{ fontSize: 12 }}>Partial delivery</span>}
                           {currentStatus === 'received' && (
                             <span style={{ fontSize: 12, color: '#147252', fontWeight: 600 }}>Fulfilled</span>
                           )}
@@ -893,6 +993,20 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
           </div>
         )}
       </section>
+
+      {receivingOrder && <div className="modal-backdrop"><div className="modal-card" style={{ maxWidth: 720 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}><h2>Receive PO #{receivingOrder.id}</h2><button className="icon-button" onClick={() => setReceivingOrder(null)}><X size={18}/></button></div>
+        <p>Record delivered quantities and the supplier lot details. Leave quantity at zero for items not delivered yet.</p>
+        <form onSubmit={handlePOReceive} style={{ display: 'grid', gap: 12 }}>
+          {receivingOrder.items.map(item => <fieldset key={item.id} style={{ display: 'grid', gridTemplateColumns: '1fr 100px 1fr 150px', gap: 8, alignItems: 'end', border: '1px solid #dce5df', borderRadius: 8 }}>
+            <legend>{item.product_name} — {Math.max(0, item.quantity-item.received_quantity)} remaining</legend>
+            <label>Received<input name={`quantity-${item.id}`} type="number" min="0" max={Math.max(0,item.quantity-item.received_quantity)} defaultValue={Math.max(0,item.quantity-item.received_quantity)} required/></label>
+            <label>Lot / batch<input name={`lot-${item.id}`} maxLength={80} placeholder="Supplier lot number"/></label>
+            <label>Expiry<input name={`expiry-${item.id}`} type="date"/></label>
+          </fieldset>)}
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}><button type="button" className="secondary-button" onClick={() => setReceivingOrder(null)}>Cancel</button><button type="submit" className="primary-button" disabled={actionLoading}>{actionLoading ? 'Recording…' : 'Record receipt'}</button></div>
+        </form>
+      </div></div>}
 
       {/* CSV Import Modal */}
       {showImportModal && (

@@ -1,4 +1,5 @@
 const API_ROOT = import.meta.env.VITE_API_URL || ''
+const API_TIMEOUT_MS = 8_000
 let desktopApiRoot: Promise<string> | undefined
 
 function apiRoot(): Promise<string> {
@@ -23,6 +24,22 @@ export const clearSession = () => {
   inMemoryToken = null
 }
 
+function readableError(value: unknown): string | null {
+  if (typeof value === 'string' && value.trim()) return value.trim()
+  if (Array.isArray(value)) {
+    const messages = value.map(readableError).filter((message): message is string => Boolean(message))
+    return messages.length ? messages.join(' ') : null
+  }
+  if (value && typeof value === 'object') {
+    const record = value as Record<string, unknown>
+    for (const key of ['message', 'msg', 'detail', 'error']) {
+      const message = readableError(record[key])
+      if (message) return message
+    }
+  }
+  return null
+}
+
 async function send(path: string, init: RequestInit, token = getToken()): Promise<Response> {
   const headers = new Headers(init.headers)
   if (token) {
@@ -34,12 +51,22 @@ async function send(path: string, init: RequestInit, token = getToken()): Promis
 
   try {
     const root = await apiRoot()
-    return await fetch(`${root}${path}`, {
-      ...init,
-      headers,
-      credentials: 'include' // Always transmit HTTP cookies in real time (Zero localStorage)
-    })
-  } catch {
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), API_TIMEOUT_MS)
+    try {
+      return await fetch(`${root}${path}`, {
+        ...init,
+        signal: controller.signal,
+        headers,
+        credentials: 'include' // Always transmit HTTP cookies in real time (Zero localStorage)
+      })
+    } finally {
+      clearTimeout(timeout)
+    }
+  } catch (error) {
+    if (error instanceof DOMException && error.name === 'AbortError') {
+      throw new Error('The server took too long to respond. Please try again.')
+    }
     throw new Error('Unable to reach the server. Please check that the backend is running and try again.')
   }
 }
@@ -50,7 +77,15 @@ async function refreshAccessToken(): Promise<string | null | false> {
       let response: Response
       try {
         const root = await apiRoot()
-        response = await fetch(`${root}/api/auth/refresh`, { method: 'POST', credentials: 'include' })
+        const controller = new AbortController()
+        const timeout = setTimeout(() => controller.abort(), API_TIMEOUT_MS)
+        try {
+          response = await fetch(`${root}/api/auth/refresh`, {
+            method: 'POST', credentials: 'include', signal: controller.signal,
+          })
+        } finally {
+          clearTimeout(timeout)
+        }
       } catch {
         return false
       }
@@ -85,11 +120,7 @@ export async function apiResponse(path: string, init: RequestInit = {}): Promise
     } catch {
       payload = null
     }
-    let message =
-      payload?.error?.message ||
-      (typeof payload?.error === 'string' ? payload.error : null) ||
-      payload?.detail ||
-      payload?.message
+    let message = readableError(payload?.error) || readableError(payload?.detail) || readableError(payload?.message)
 
     if (!message && text) {
       if (text.includes('FUNCTION_INVOCATION_FAILED')) {
@@ -102,6 +133,8 @@ export async function apiResponse(path: string, init: RequestInit = {}): Promise
     const fallback =
       response.status === 429
         ? 'Too many sign-in attempts. Wait a minute, then try again.'
+        : response.status === 401
+        ? 'Incorrect email or password.'
         : response.status === 500 || response.status === 503
         ? 'Database connection error. Please verify DATABASE_URL is configured in your Vercel Project Settings.'
         : `The request failed (${response.status}). Please try again.`

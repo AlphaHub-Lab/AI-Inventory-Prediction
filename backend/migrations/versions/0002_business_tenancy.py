@@ -7,6 +7,7 @@ Create Date: 2026-09-23
 from alembic import op
 import sqlalchemy as sa
 from sqlalchemy import inspect, text
+from uuid import uuid4
 
 revision = "0002_business_tenancy"
 down_revision = "0001_initial"
@@ -53,7 +54,7 @@ def upgrade() -> None:
     if "businesses" not in tables:
         op.create_table(
             "businesses",
-            sa.Column("id", sa.Integer(), primary_key=True),
+            sa.Column("id", sa.Uuid(as_uuid=False), primary_key=True),
             sa.Column("name", sa.String(length=180), nullable=False),
             sa.Column("owner_email", sa.String(length=255), nullable=False),
             sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.true()),
@@ -68,10 +69,10 @@ def upgrade() -> None:
         if "business_id" not in _columns(bind, table):
             if bind.dialect.name == "sqlite":
                 with op.batch_alter_table(table, recreate="always") as batch:
-                    batch.add_column(sa.Column("business_id", sa.Integer(), nullable=True))
+                    batch.add_column(sa.Column("business_id", sa.Uuid(as_uuid=False), nullable=True))
                     batch.create_foreign_key(f"fk_{table}_business_id_businesses", "businesses", ["business_id"], ["id"])
             else:
-                op.add_column(table, sa.Column("business_id", sa.Integer(), nullable=True))
+                op.add_column(table, sa.Column("business_id", sa.Uuid(as_uuid=False), nullable=True))
                 op.create_foreign_key(f"fk_{table}_business_id_businesses", table, "businesses", ["business_id"], ["id"])
         index_name = f"ix_{table}_business_id"
         if not any(row["name"] == index_name for row in inspect(bind).get_indexes(table)):
@@ -97,11 +98,11 @@ def upgrade() -> None:
         if not has_legacy_data and "users" in set(inspect(bind).get_table_names()):
             has_legacy_data = bool(bind.execute(text("SELECT count(*) FROM users WHERE role != 'admin'")).scalar())
         if has_legacy_data:
-            result = bind.execute(text(
-                "INSERT INTO businesses (name, owner_email, is_active, created_at) "
-                "VALUES ('Legacy Workspace', 'legacy-owner@stockwise.invalid', 1, CURRENT_TIMESTAMP)"
-            ))
-            business_id = result.lastrowid
+            business_id = str(uuid4())
+            bind.execute(text(
+                "INSERT INTO businesses (id, name, owner_email, is_active, created_at) "
+                "VALUES (:id, 'Legacy Workspace', 'legacy-owner@stockwise.invalid', true, CURRENT_TIMESTAMP)"
+            ), {"id": business_id})
             for table in SCOPED_TABLES:
                 if table not in set(inspect(bind).get_table_names()):
                     continue

@@ -1,0 +1,58 @@
+{
+  "rows": 730,
+  "sku_count": 2,
+  "date_start": "2025-12-12",
+  "date_end": "2026-12-11",
+  "validation_cutoffs_7d": [
+    "2026-11-20",
+    "2026-11-27",
+    "2026-12-04"
+  ],
+  "validation_cutoffs_28d": [
+    "2026-09-18",
+    "2026-10-16",
+    "2026-11-13"
+  ],
+  "validation_method": "expanding-window rolling origins, recursive prediction",
+  "validation_origins_7d": 3,
+  "validation_origins_28d": 3,
+  "validation_horizons_days": [
+    7,
+    28
+  ],
+  "validation_window_days": 28,
+  "seasonal_naive_7d": {
+    "mae": 1.880952380952381,
+    "rmse": 2.437919683039698,
+    "mape": 44.57941729323308,
+    "wape": 44.38202247191011,
+    "r2": 0.17783484943538275
+  },
+  "xgboost_recursive_7d": {
+    "mae": 2.1432600844474066,
+    "rmse": 2.7527998837886005,
+    "mape": 47.250076592615876,
+    "wape": 50.571305363365774,
+    "r2": -0.04826131596055827
+  },
+  "seasonal_naive_28d": {
+    "mae": 1.4733305431547619,
+    "rmse": 1.983709863928648,
+    "mape": 45.76910071251182,
+    "wape": 44.759408905967454,
+    "r2": 0.25944725081133313
+  },
+  "xgboost_recursive_28d": {
+    "mae": 1.5185994463307517,
+    "rmse": 1.9822962794609083,
+    "mape": 46.939728080906804,
+    "wape": 46.1346667239722,
+    "r2": 0.26050230517972917
+  },
+  "candidate_version": "synthetic-365d-20261212T062832Z",
+  "promoted": false,
+  "promotion_rule": "candidate WAPE must be no worse than seasonal baseline at both 7 and 28 days",
+  "artifact": null,
+  "trained_at_utc": "2026-12-12T06:28:32.535559+00:00",
+  "mlflow_run_id": null
+}

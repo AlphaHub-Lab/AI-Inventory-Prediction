@@ -1,0 +1,95 @@
+{
+  "rows": 61685,
+  "sku_count": 169,
+  "date_start": "2025-12-12",
+  "date_end": "2026-12-11",
+  "validation_cutoffs_7d": [
+    "2026-11-20",
+    "2026-11-27",
+    "2026-12-04"
+  ],
+  "validation_cutoffs_28d": [
+    "2026-09-18",
+    "2026-10-16",
+    "2026-11-13"
+  ],
+  "validation_method": "expanding-window rolling origins, recursive prediction",
+  "validation_origins_7d": 3,
+  "validation_origins_28d": 3,
+  "validation_horizons_days": [
+    7,
+    28
+  ],
+  "validation_window_days": 28,
+  "seasonal_naive_7d": {
+    "mae": 0.5754437869822485,
+    "rmse": 0.9432043278407287,
+    "mape": 62.736843838503596,
+    "wape": 86.49936467598475,
+    "r2": 0.44978512183948005
+  },
+  "xgboost_recursive_7d": {
+    "mae": 0.5158407279786492,
+    "rmse": 0.8177244460621228,
+    "mape": 53.5597659785072,
+    "wape": 77.53997219806125,
+    "r2": 0.5864436223100575
+  },
+  "seasonal_naive_28d": {
+    "mae": 0.57927546712102,
+    "rmse": 0.9788081124627588,
+    "mape": 63.1423389908633,
+    "wape": 82.27508285392696,
+    "r2": 0.4632251894755244
+  },
+  "xgboost_recursive_28d": {
+    "mae": 0.5428230377426122,
+    "rmse": 0.8984343680631126,
+    "mape": 58.90696778436156,
+    "wape": 77.09770729158701,
+    "r2": 0.5477592210610949
+  },
+  "candidate_version": "synthetic-baskets365d-20261212T063800Z",
+  "promoted": true,
+  "promotion_rule": "candidate WAPE must be no worse than seasonal baseline at both 7 and 28 days",
+  "artifact": "D:\\AMG\\PROJECT\\Main\\AI-Inventory-Prediction\\data\\synthetic_basket_training\\artifacts\\indian_supermarket_xgb.joblib",
+  "trained_at_utc": "2026-12-12T06:38:00.534625+00:00",
+  "mlflow_run_id": null,
+  "experiment_scope": "synthetic_basket_sequence_only",
+  "production_eligible": false,
+  "live_database_modified": false,
+  "serving_model_modified": false,
+  "assumptions": {
+    "date_assignment": "basket row order evenly spread across 365 synthetic calendar days",
+    "units": "one unit per item occurrence",
+    "selling_price_inr": 100.0,
+    "promotion_flag": 0,
+    "holiday_flag": 0
+  },
+  "occurrence_classification": {
+    "definition": "positive means actual quantity >= 1 unit; predicted positive means predicted quantity >= 1 unit",
+    "validation_method": "same three rolling-origin validation folds used for each forecast horizon",
+    "7d": {
+      "observations": 3549,
+      "accuracy": 0.79149056072133,
+      "precision": 0.8071334214002642,
+      "recall": 0.5070539419087137,
+      "f1": 0.6228338430173292,
+      "true_positive": 611,
+      "false_positive": 146,
+      "false_negative": 594,
+      "true_negative": 2198
+    },
+    "28d": {
+      "observations": 14196,
+      "accuracy": 0.7814877430262046,
+      "precision": 0.8319887758681165,
+      "recall": 0.4748748748748749,
+      "f1": 0.6046393066530716,
+      "true_positive": 2372,
+      "false_positive": 479,
+      "false_negative": 2623,
+      "true_negative": 8722
+    }
+  }
+}

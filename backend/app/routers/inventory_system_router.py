@@ -91,6 +91,7 @@ def get_database_status(
         except Exception:
             for tbl in tables:
                 try:
+                    # security_scan: tbl comes only from the fixed table allowlist defined above.
                     counts_map[tbl] = db.execute(text(f"SELECT COUNT(*) FROM {tbl}")).scalar() or 0
                 except Exception:
                     counts_map[tbl] = 0

@@ -4,9 +4,10 @@ from decimal import Decimal
 import random
 from sqlalchemy.orm import Session
 from .db import Base, SessionLocal, engine
-from .models import Business, Category, KnowledgeChunk, KnowledgeDocument, Product, Role, Sale, Supplier, User
+from .models import Business, Category, DatabaseRegistry, KnowledgeChunk, KnowledgeDocument, Product, Role, Sale, Supplier, User
 from .security import hash_password
 from .services.forecasting import forecast_product
+from .services.inventory_movements import record_inventory_movement
 from .services.operations import refresh_operational_insights
 
 CATEGORIES = ["Dairy", "Grains", "Beverages", "Produce", "Bakery", "Snacks"]
@@ -43,6 +44,7 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
     """
     randomizer = random.Random(20260907)
     db.info["super_admin"] = True
+    from .database_manager import is_single_database_mode, provision_new_business_database
     
     # 1. Ensure at least one business workspace exists
     business = db.query(Business).first()
@@ -52,7 +54,6 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
             owner_email="manager@inventory.example.com",
             business_type="grocery",
             master_database_name="master_grocery",
-            local_database_name="local_business_1",
             owner_phone="+91-9876543210",
             owner_personal_email="manager@inventory.example.com",
             phone="+91-9876543210",
@@ -61,7 +62,26 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
         )
         db.add(business)
         db.flush()
-        business.local_database_name = f"local_business_{business.id}"
+
+    if not is_single_database_mode():
+        business.local_database_name = provision_new_business_database(
+            business_id=business.id,
+            business_type=business.business_type,
+            business_name=business.name,
+            owner_email=business.owner_email,
+        )
+        registry = db.query(DatabaseRegistry).filter_by(
+            business_id=business.id,
+            database_type="local",
+        ).first()
+        if not registry:
+            db.add(DatabaseRegistry(
+                database_name=business.local_database_name,
+                database_type="local",
+                business_type=business.business_type,
+                business_id=business.id,
+                status="active",
+            ))
     
     db.info["business_id"] = business.id
 
@@ -149,6 +169,14 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
             product_rows.append(product)
     db.flush()
 
+    for product in product_rows:
+        if product.current_stock > 0:
+            record_inventory_movement(
+                db, product, transaction_type="opening_balance", quantity_before=0,
+                quantity_after=product.current_stock, source="demo_seed",
+                note="Opening stock recorded when demo product was created",
+            )
+
     # 8. Seed exactly reproducible daily sales history across 365 days
     history_start = today - timedelta(days=364)
     sales = []
@@ -168,7 +196,7 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
                 business_id=business.id, date=sale_date, product_id=product.id, quantity_sold=quantity,
                 unit_price=unit_price, discount=discount, promotion=promo, holiday=holiday,
                 channel="online" if product_index % 4 == 0 else "store", location="Central Store",
-                revenue=round(quantity * unit_price * (1-discount), 2)
+                revenue=round(quantity * unit_price * (1-discount), 2), data_source="demo_seed"
             ))
     db.add_all(sales)
 

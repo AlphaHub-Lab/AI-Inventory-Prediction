@@ -15,12 +15,14 @@ from .config import get_settings
 from .routers.api import api
 from .routers.receipts_router import router as receipts_router
 from .routers.reorders_router import router as reorders_router
+from .routers.shared_reorders_router import router as shared_reorders_router
 from .routers.catalog_router import router as catalog_router
 from .routers.associate_management_router import router as associate_router
 from .routers.admin_management_router import router as admin_system_router
 from .routers.inventory_system_router import router as inventory_system_router
 from .rate_limit import limiter
 from .db import engine
+from .database_manager import is_single_database_mode
 
 logger = logging.getLogger("main")
 settings = get_settings()
@@ -28,12 +30,16 @@ settings = get_settings()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Ensure schema compatibility (auto-heals missing columns like owner_phone & tables on Vercel/Supabase)
-    try:
-        from .schema_migration import ensure_schema_compatibility
-        ensure_schema_compatibility(engine)
-    except Exception as e:
-        logger.error("Notice on schema compatibility check: %s", e, exc_info=True)
+    # Shared deployments use a restricted runtime role. Schema changes must be
+    # applied explicitly with Alembic, never attempted by application startup.
+    if is_single_database_mode() and engine.dialect.name == "postgresql":
+        logger.info("Skipping startup DDL for shared database; apply Alembic migrations with the migration URL.")
+    else:
+        try:
+            from .schema_migration import ensure_schema_compatibility
+            ensure_schema_compatibility(engine)
+        except Exception as e:
+            logger.error("Notice on schema compatibility check: %s", e, exc_info=True)
 
     # In serverless environments like Vercel, avoid long-running migrations and seeding during cold start
     is_serverless = bool(
@@ -52,7 +58,7 @@ async def lifespan(app: FastAPI):
             command.upgrade(config, "head")
         except Exception as e:
             logger.warning("Warning on startup migration: %s", e)
-    if not is_serverless and not is_production and not (os.getenv("SKIP_SEEDING_STARTUP") == "1"):
+    if not is_serverless and not is_production and not is_single_database_mode() and not (os.getenv("SKIP_SEEDING_STARTUP") == "1"):
         try:
             from .seed import seed
             seed()
@@ -174,7 +180,7 @@ def desktop_shutdown(request: Request, x_desktop_shutdown_token: str = Header(de
 
 # Include sub-routers first so more specific paths match
 app.include_router(receipts_router)
-app.include_router(reorders_router)
+app.include_router(shared_reorders_router if is_single_database_mode() else reorders_router)
 app.include_router(catalog_router)
 app.include_router(associate_router)
 app.include_router(admin_system_router)

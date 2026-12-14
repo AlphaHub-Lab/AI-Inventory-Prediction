@@ -1191,7 +1191,6 @@ def receive_reorder_stock_into_inventory(
             local_db.execute(text("""
                 UPDATE products
                 SET current_stock = :new_stock,
-                    reorder_level = reorder_level + :received_quantity,
                     purchase_price = CASE WHEN :cost > 0 THEN :cost ELSE purchase_price END,
                     mrp = COALESCE(:mrp, mrp),
                     barcode = COALESCE(:bc, barcode),
@@ -1199,7 +1198,6 @@ def receive_reorder_stock_into_inventory(
                 WHERE id = :id
             """), {
                 "new_stock": new_stock,
-                "received_quantity": recv_qty,
                 "cost": cost_price,
                 "mrp": item.mrp,
                 "bc": barcode_val,
@@ -1501,7 +1499,6 @@ def confirm_wholesaler_into_stock(
                 local_db.execute(text("""
                     UPDATE products
                     SET current_stock = :new_stock,
-                        reorder_level = reorder_level + :received_quantity,
                         purchase_price = CASE WHEN :cost > 0 THEN :cost ELSE purchase_price END,
                         barcode = COALESCE(:bc, barcode),
                         size = COALESCE(:sz, size),
@@ -1510,7 +1507,6 @@ def confirm_wholesaler_into_stock(
                     WHERE id = :id
                 """), {
                     "new_stock": new_stock,
-                    "received_quantity": qty,
                     "cost": cost,
                     "bc": barcode,
                     "sz": item.size,

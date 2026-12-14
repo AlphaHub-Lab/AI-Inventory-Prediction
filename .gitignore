@@ -1,4 +1,5 @@
 .venv/
+.hf_cache/
 __pycache__/
 *.py[cod]
 backend/inventory.db
@@ -9,8 +10,19 @@ release/
 backend/build/
 backend/dist/
 frontend/dist/
+frontend/.playwright-browsers/
+frontend/test-results/
+frontend/playwright-report/
 .env
 data/benchmark_results.json
+data/receipt_ocr_samples/
+data/synthetic_training/*.db
+data/synthetic_training/*.joblib
+data/synthetic_training/artifacts/
+data/synthetic_basket_training/*.db
+data/synthetic_basket_training/*.joblib
+data/synthetic_basket_training/artifacts/
+data/synthetic_basket_90d/*.joblib
 ml/artifacts/
 *.log
 .pytest_cache/

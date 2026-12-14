@@ -1,7 +1,12 @@
-from datetime import date
+from datetime import date, timedelta
+from math import ceil, sqrt
+from statistics import NormalDist, stdev
 from sqlalchemy.orm import Session
+from sqlalchemy import func
 from .forecasting import average_daily_sales, forecast_sum
-from ..models import ExpiryAlert, Product, ReorderRecommendation, WastePrediction
+from ..models import (ExpiryAlert, Product, PurchaseOrder,
+                      PurchaseOrderItem, ReorderRecommendation, Sale, Supplier,
+                      WastePrediction)
 
 
 def evaluate_expiry(db: Session, product: Product) -> ExpiryAlert | None:
@@ -50,11 +55,66 @@ def evaluate_waste(db: Session, product: Product) -> WastePrediction | None:
 
 
 def build_reorder(db: Session, product: Product) -> ReorderRecommendation:
-    lead_demand = forecast_sum(db, product, max(1, product.lead_time_days))
-    stock_val = float(product.current_stock or 0)
-    calculated = max(0, lead_demand + (product.safety_stock or 0) - stock_val)
-    quantity = min(calculated, max(0, (product.maximum_stock or 0) - stock_val)) if product.maximum_stock else calculated
-    explanation = f"Recommended {int(quantity)} {product.unit}(s): forecast demand during the {product.lead_time_days}-day supplier lead time is {lead_demand}, safety stock is {product.safety_stock}, and current stock is {product.current_stock}."
+    lead_time = max(1, int(product.lead_time_days or 0))
+    lead_demand = forecast_sum(db, product, lead_time)
+    on_hand = max(0, int(product.current_stock or 0))
+    incoming = int(db.query(func.coalesce(func.sum(PurchaseOrderItem.quantity), 0))
+                   .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.purchase_order_id)
+                   .filter(PurchaseOrderItem.product_id == product.id,
+                           PurchaseOrder.status.in_(["approved", "ordered"])).scalar() or 0)
+    inventory_position = on_hand + incoming
+
+    # Estimate demand variation only when every calendar day is represented.
+    # A missing row is unknown data, not an inferred zero-sale day.
+    history_days = 90
+    start_day = date.today() - timedelta(days=history_days - 1)
+    rows = db.query(Sale.date, func.sum(Sale.quantity_sold)).filter(
+        Sale.product_id == product.id,
+        Sale.date >= start_day,
+        Sale.date <= date.today(),
+    ).group_by(Sale.date).all()
+    daily_sales = {day: float(quantity or 0) for day, quantity in rows}
+    observed_dates = [start_day + timedelta(days=i) for i in range(history_days)
+                      if start_day + timedelta(days=i) in daily_sales]
+    if len(observed_dates) == history_days:
+        daily_values = [daily_sales[start_day + timedelta(days=i)] for i in range(history_days)]
+        demand_sd = stdev(daily_values)
+        service_level = min(0.999, max(0.5, float(product.target_service_level or 0.95)))
+        z_value = NormalDist().inv_cdf(service_level)
+        calculated_safety = max(0, int(ceil(z_value * demand_sd * sqrt(lead_time))))
+        safety_stock = calculated_safety
+        safety_method = f"computed from {history_days} complete dated sales days, including explicit zero-sale records, and {service_level:.1%} target service level"
+    else:
+        safety_stock = max(0, int(product.safety_stock or 0))
+        safety_method = f"configured safety-stock fallback ({safety_stock}); daily coverage has {len(observed_dates)} of {history_days} dates, so missing days are not treated as zero demand"
+
+    desired_position = lead_demand + safety_stock
+    calculated = max(0, desired_position - inventory_position)
+    supplier = db.get(Supplier, product.supplier_id) if product.supplier_id else None
+    moq = max(1, int(supplier.minimum_order_quantity or 1)) if supplier else 1
+    warnings = []
+    if calculated > 0 and calculated < moq:
+        calculated = moq
+        warnings.append(f"supplier minimum order quantity is {moq}")
+
+    quantity = calculated
+    if product.maximum_stock:
+        capacity = max(0, int(product.maximum_stock) - inventory_position)
+        if quantity > capacity:
+            if calculated > 0 and capacity < moq:
+                warnings.append(f"minimum order quantity {moq} exceeds remaining capacity to maximum stock ({capacity})")
+            else:
+                warnings.append(f"quantity capped at remaining capacity to maximum stock ({capacity})")
+                quantity = capacity
+
+    # Lead-time variability and forecast residual uncertainty are not available
+    # in the current operational schema and are reported rather than invented.
+    warning_text = (" Warnings: " + "; ".join(warnings) + ".") if warnings else ""
+    explanation = (
+        f"Recommended {int(quantity)} {product.unit}(s): lead-time forecast demand is {lead_demand} over {lead_time} day(s); "
+        f"safety stock is {safety_stock} ({safety_method}); on-hand is {on_hand}, incoming approved/ordered quantity is {incoming}, "
+        f"and inventory position is {inventory_position}. Lead-time variability and forecast residual uncertainty are unavailable.{warning_text}"
+    )
     row = db.query(ReorderRecommendation).filter_by(product_id=product.id, status="draft").first()
     if row:
         row.forecast_demand, row.recommended_quantity, row.explanation = lead_demand, int(quantity), explanation
@@ -68,6 +128,11 @@ def refresh_operational_insights(db: Session) -> None:
     for product in db.query(Product).filter(Product.status == "active").all():
         evaluate_expiry(db, product)
         evaluate_waste(db, product)
-        if not product.is_weight_based and (product.reorder_point or 0) > 0 and float(product.current_stock or 0) * 5 < float(product.reorder_point or 0):
-            build_reorder(db, product)
+        if not product.is_weight_based and (product.reorder_point or 0) > 0:
+            incoming = int(db.query(func.coalesce(func.sum(PurchaseOrderItem.quantity), 0))
+                           .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.purchase_order_id)
+                           .filter(PurchaseOrderItem.product_id == product.id,
+                                   PurchaseOrder.status.in_(["approved", "ordered"])).scalar() or 0)
+            if int(product.current_stock or 0) + incoming <= int(product.reorder_point):
+                build_reorder(db, product)
     db.commit()

@@ -4,9 +4,10 @@ from typing import Generator, Optional
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
 from jose import JWTError, jwt
+from sqlalchemy import inspect
 from sqlalchemy.orm import Session, joinedload
 from .config import get_settings
-from .database_manager import get_admin_session, get_local_session, get_master_session
+from .database_manager import get_admin_session, get_local_session, get_master_session, is_single_database_mode
 from .models import AuthSession, Business, User, UserPermission
 from .security import ALGORITHM
 
@@ -53,12 +54,19 @@ def get_current_user(
             detail="Invalid or expired access token."
         )
 
+    admin_db.info["auth_email"] = email
     user = admin_db.query(User).options(joinedload(User.business)).filter(User.email == email, User.is_active.is_(True)).first()
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User account is inactive or missing."
         )
+
+    admin_db.info["auth_email"] = user.email
+    if user.role == "admin":
+        admin_db.info["super_admin"] = True
+    elif user.business_id is not None:
+        admin_db.info["business_id"] = user.business_id
 
     active_session = admin_db.query(AuthSession.id).filter(
         AuthSession.id == session_id,
@@ -186,6 +194,11 @@ def get_local_db(
     Yields a connection pool session to the business's dedicated local database.
     Business isolation is strictly enforced: frontend cannot supply arbitrary database or business_id.
     """
+    if is_single_database_mode():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Local operational data requires a dedicated database for this business.",
+        )
     if user.role == "admin":
         # Admin defaults to local_business_1 or can target selected business
         dbname = "local_business_1"
@@ -193,6 +206,39 @@ def get_local_db(
         dbname = getattr(user, "local_database_name_val", None) or f"local_business_{user.business_id}"
 
     db = get_local_session(dbname)
+    if user.role == "admin":
+        db.info["super_admin"] = True
+    elif user.business_id is not None:
+        db.info["business_id"] = user.business_id
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def get_catalog_business_db(
+    user: User = Depends(get_current_user),
+) -> Generator[Session, None, None]:
+    """Yield a business session for catalog operations that support both topologies."""
+    if user.role == "admin" or user.business_id is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Catalog operations require a business workspace.")
+    if is_single_database_mode():
+        from .db import SessionLocal
+        db = SessionLocal()
+        required_columns = {"brand", "subcategory", "description", "purchase_price", "mrp", "gst_percentage", "barcode", "master_product_id"}
+        product_columns = {column["name"] for column in inspect(db.get_bind()).get_columns("products")}
+        if not required_columns.issubset(product_columns):
+            db.close()
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Shared catalog storage is not migrated yet. Apply Alembic migration 0013_shared_receipts_purchases.",
+            )
+        db.info["business_id"] = user.business_id
+        db.info["auth_email"] = user.email
+    else:
+        dbname = getattr(user, "local_database_name_val", None) or f"local_business_{user.business_id}"
+        db = get_local_session(dbname)
+        db.info["business_id"] = user.business_id
     try:
         yield db
     finally:
@@ -212,6 +258,10 @@ def get_master_db(
         b_type = getattr(user, "business_type_val", "grocery")
 
     db = get_master_session(b_type)
+    if user.role == "admin":
+        db.info["super_admin"] = True
+    elif user.business_id is not None:
+        db.info["business_id"] = user.business_id
     try:
         yield db
     finally:

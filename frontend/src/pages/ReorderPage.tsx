@@ -55,7 +55,7 @@ interface CatalogSearchItem {
   reorder_level: number
   target_stock?: number
   purchase_price: number
-  supplier_id?: number | null
+  supplier_id?: string | null
   supplier_name: string
   unit?: string
   pack_size?: string | null
@@ -104,7 +104,7 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
     'pending' | 'low_stock' | 'expired_stock' | 'expiring_soon' | 'previously_ordered' | 'suggested' | 'frequently_ordered' | 'completed' | 'history'
   >('pending')
   const [busyItem, setBusyItem] = useState<number | null>(null)
-  const [selectedSupplierId, setSelectedSupplierId] = useState<number | null>(null)
+  const [selectedSupplierId, setSelectedSupplierId] = useState<string | null>(null)
   const [successNotice, setSuccessNotice] = useState<string | null>(null)
 
   // Quantity editing state
@@ -177,7 +177,7 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
       const res = await api<ReorderOverview>('/api/reorders/overview')
       setData(res)
       if (res.pending_reorders.length > 0 && !selectedSupplierId) {
-        setSelectedSupplierId(res.pending_reorders[0].supplier_id || 1)
+        setSelectedSupplierId(res.pending_reorders[0].supplier_id || null)
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load reorder overview')
@@ -596,7 +596,11 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
   async function createPurchaseOrder() {
     if (!data || data.pending_reorders.length === 0) return
     const ids = selectedItemIds.length > 0 ? selectedItemIds : data.pending_reorders.map(i => i.id)
-    const supId = selectedSupplierId || (data.pending_reorders[0]?.supplier_id ?? 1)
+    const supId = selectedSupplierId || data.pending_reorders[0]?.supplier_id
+    if (!supId) {
+      alert('Assign a supplier to the selected reorder items before creating a purchase order.')
+      return
+    }
 
     try {
       const res = await api<{ message: string; po_number: string }>('/api/reorders/create-po', {

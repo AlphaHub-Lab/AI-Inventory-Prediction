@@ -1,0 +1,69 @@
+{
+  "experiment_scope": "synthetic_basket_90d_62_train_28_test",
+  "production_eligible": false,
+  "live_database_modified": false,
+  "serving_model_modified": false,
+  "source_baskets": 9835,
+  "distinct_items": 169,
+  "panel_rows": 15210,
+  "date_range": [
+    "2026-09-14",
+    "2026-12-12"
+  ],
+  "train_days": 62,
+  "train_range": [
+    "2026-09-14",
+    "2026-11-14"
+  ],
+  "test_days": 28,
+  "test_range": [
+    "2026-11-15",
+    "2026-12-12"
+  ],
+  "training_feature_rows": 5746,
+  "classification_definition": "Positive when actual quantity >= 1; predicted positive when forecast quantity >= 1.",
+  "assumptions": {
+    "date_assignment": "basket row order evenly assigned across 90 synthetic days",
+    "units": "one unit per item occurrence",
+    "selling_price_inr": 100.0,
+    "promotion_flag": 0,
+    "holiday_flag": 0
+  },
+  "results_28d": {
+    "observations": 4732,
+    "xgboost_regression": {
+      "mae": 1.369805900962584,
+      "rmse": 2.2343877809205703,
+      "mape": 62.767303927954984,
+      "wape": 48.44485443464087,
+      "r2": 0.7595849193720398
+    },
+    "seasonal_baseline_regression": {
+      "mae": 1.2982411969040575,
+      "rmse": 2.1355917895163463,
+      "mape": 55.4208771416557,
+      "wape": 45.91388149289985,
+      "r2": 0.7803753431273893
+    },
+    "xgboost_demand_event": {
+      "accuracy": 0.7939560439560439,
+      "precision": 0.8534421575585521,
+      "recall": 0.8105830805527469,
+      "f1": 0.8314606741573034,
+      "tp": 2405,
+      "fp": 413,
+      "fn": 562,
+      "tn": 1352
+    },
+    "baseline_demand_event": {
+      "accuracy": 0.7732459847844463,
+      "precision": 0.8549475262368815,
+      "recall": 0.7687900235928548,
+      "f1": 0.8095829636202307,
+      "tp": 2281,
+      "fp": 387,
+      "fn": 686,
+      "tn": 1378
+    }
+  }
+}

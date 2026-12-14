@@ -1,20 +1,158 @@
 from datetime import date, timedelta
+from functools import lru_cache
 import math
+import os
+from pathlib import Path
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
+from ..config import get_settings
 from ..models import Forecast, Product, Sale
 from .forecast_model import load_model_bundle, predict_sku_day
 
 
+@lru_cache(maxsize=1)
+def _load_chronos2_pipeline():
+    project_cache = Path(__file__).resolve().parents[3] / ".hf_cache"
+    os.environ.setdefault("HF_HOME", str(project_cache))
+    try:
+        from chronos import Chronos2Pipeline
+    except ImportError as exc:
+        raise RuntimeError("Chronos-2 is selected but optional dependencies are missing; install ml/requirements-chronos.txt") from exc
+    return Chronos2Pipeline.from_pretrained(
+        get_settings().chronos_model_id,
+        device_map=get_settings().chronos_device,
+    )
+
+
+def _chronos_product_forecast(db: Session, product: Product, horizon_days: int):
+    import pandas as pd
+
+    today = date.today()
+    rows = db.query(Sale.date, func.sum(Sale.quantity_sold)).filter(
+        Sale.product_id == product.id,
+        Sale.date >= today - timedelta(days=90),
+        Sale.date <= today,
+    ).group_by(Sale.date).order_by(Sale.date).all()
+    if len(rows) < 28 or (today - rows[-1][0]).days > 7:
+        return None
+    observed = {day: float(quantity) for day, quantity in rows}
+    latest = rows[-1][0]
+    history_dates = [latest - timedelta(days=offset) for offset in range(27, -1, -1)]
+    if any(day not in observed for day in history_dates):
+        return None
+
+    gap_days = (today - latest).days
+    context = pd.DataFrame({
+        "item_id": [str(product.id)] * len(history_dates),
+        "timestamp": pd.to_datetime(history_dates),
+        "target": [observed[day] for day in history_dates],
+    })
+    prediction_length = gap_days + horizon_days
+    forecast = _load_chronos2_pipeline().predict_df(
+        context,
+        prediction_length=prediction_length,
+        quantile_levels=[0.1, 0.5, 0.9],
+        id_column="item_id",
+        timestamp_column="timestamp",
+        target="target",
+    )
+    quantile_columns = []
+    for column in forecast.columns:
+        try:
+            quantile = float(column)
+        except (TypeError, ValueError):
+            continue
+        if 0 <= quantile <= 1:
+            quantile_columns.append((abs(quantile - 0.5), column))
+    if not quantile_columns:
+        raise RuntimeError("Chronos-2 output did not include a median quantile column")
+    median_column = min(quantile_columns)[1]
+    forecast = forecast.sort_values("timestamp")
+    if len(forecast) < prediction_length:
+        raise RuntimeError("Chronos-2 returned fewer forecast steps than requested")
+    selected = forecast.iloc[gap_days:gap_days + horizon_days]
+    predictions = [
+        (today + timedelta(days=index + 1), max(0.0, float(value)))
+        for index, value in enumerate(selected[median_column].tolist())
+    ]
+    if len(predictions) != horizon_days:
+        raise RuntimeError("Chronos-2 forecast horizon is incomplete")
+    version = get_settings().chronos_model_id
+    return predictions, "chronos2_zero_shot", version[:40]
+
+
+@lru_cache(maxsize=1)
+def _load_timesfm25_model():
+    project_cache = Path(__file__).resolve().parents[3] / ".hf_cache"
+    os.environ.setdefault("HF_HOME", str(project_cache))
+    try:
+        import timesfm
+    except ImportError as exc:
+        raise RuntimeError("TimesFM 2.5 is selected but optional dependencies are missing; install ml/requirements-timesfm.txt") from exc
+    model_id = get_settings().timesfm_model_id
+    model = timesfm.TimesFM_2p5_200M_torch.from_pretrained(model_id)
+    model.compile(timesfm.ForecastConfig(
+        max_context=90,
+        max_horizon=256,
+        normalize_inputs=True,
+        per_core_batch_size=1,
+        use_continuous_quantile_head=True,
+        force_flip_invariance=True,
+        infer_is_positive=True,
+        fix_quantile_crossing=True,
+    ))
+    return model
+
+
+def _timesfm_product_forecast(db: Session, product: Product, horizon_days: int):
+    import numpy as np
+
+    today = date.today()
+    rows = db.query(Sale.date, func.sum(Sale.quantity_sold)).filter(
+        Sale.product_id == product.id,
+        Sale.date >= today - timedelta(days=90),
+        Sale.date <= today,
+    ).group_by(Sale.date).order_by(Sale.date).all()
+    if len(rows) < 28 or (today - rows[-1][0]).days > 7:
+        return None
+    observed = {day: float(quantity) for day, quantity in rows}
+    latest = rows[-1][0]
+    history_dates = [latest - timedelta(days=offset) for offset in range(27, -1, -1)]
+    if any(day not in observed for day in history_dates):
+        return None
+    gap_days = (today - latest).days
+    forecast_length = gap_days + horizon_days
+    point_forecast, _ = _load_timesfm25_model().forecast(
+        horizon=forecast_length,
+        inputs=[np.asarray([observed[day] for day in history_dates], dtype=np.float32)],
+    )
+    values = np.asarray(point_forecast)[0].tolist()
+    selected = values[gap_days:gap_days + horizon_days]
+    if len(selected) != horizon_days:
+        raise RuntimeError("TimesFM 2.5 returned fewer forecast steps than requested")
+    predictions = [
+        (today + timedelta(days=index + 1), max(0.0, float(value)))
+        for index, value in enumerate(selected)
+    ]
+    version = get_settings().timesfm_model_id
+    return predictions, "timesfm25_zero_shot", version[:40]
+
+
 def average_daily_sales(db: Session, product_id: int, lookback: int = 28) -> float:
-    start = date.today() - timedelta(days=lookback)
-    total = db.query(func.coalesce(func.sum(Sale.quantity_sold), 0)).filter(
+    start = date.today() - timedelta(days=lookback - 1)
+    total, first_sale_day = db.query(
+        func.coalesce(func.sum(Sale.quantity_sold), 0), func.min(Sale.date),
+    ).filter(
         Sale.product_id == product_id,
         Sale.date >= start,
-    ).scalar()
-    return float(total or 0) / lookback
+        Sale.date <= date.today(),
+    ).one()
+    if first_sale_day is None:
+        return 0.0
+    observed_days = min(lookback, (date.today() - first_sale_day).days + 1)
+    return float(total or 0) / max(1, observed_days)
 
 
 def _trained_product_forecast(db: Session, product: Product, horizon_days: int):
@@ -66,7 +204,15 @@ def _trained_product_forecast(db: Session, product: Product, horizon_days: int):
 
 
 def forecast_product(db: Session, product: Product, horizon_days: int = 7, persist: bool = True) -> list[Forecast]:
-    trained = _trained_product_forecast(db, product, horizon_days)
+    engine = get_settings().forecast_engine
+    if engine == "chronos2":
+        trained = _chronos_product_forecast(db, product, horizon_days)
+    elif engine in {"timesfm25", "timesfm-2.5"}:
+        trained = _timesfm_product_forecast(db, product, horizon_days)
+    elif engine in {"xgboost", "auto"}:
+        trained = _trained_product_forecast(db, product, horizon_days)
+    else:
+        raise ValueError("FORECAST_ENGINE must be xgboost, auto, chronos2, or timesfm25")
     if trained:
         model_predictions, trained_name, trained_version = trained
         predictions = [

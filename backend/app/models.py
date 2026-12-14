@@ -3,32 +3,34 @@ import logging
 from typing import Any, List, Optional
 import uuid
 from sqlalchemy import event
-from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Integer, JSON, Numeric, String, Text, UniqueConstraint, text
-from sqlalchemy.types import UserDefinedType
+from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, Float, ForeignKey, Index, Integer, JSON, Numeric, String, Text, UniqueConstraint, text
+from sqlalchemy.types import TypeDecorator
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship, with_loader_criteria
-from .db import Base
+from .db import Base, apply_database_tenant_context
 
 logger = logging.getLogger("models")
 
 
-class UniversalId(UserDefinedType):
-    """Platform-independent ID type that works transparently with UUID columns in PostgreSQL
-    (e.g., Supabase), INTEGER columns in PostgreSQL/SQLite, and String IDs without forcing casts."""
+class UniversalId(TypeDecorator):
+    """Use native UUIDs on PostgreSQL and preserve flexible IDs on SQLite."""
+    impl = String
     cache_ok = True
 
-    def get_col_spec(self, **kw):
-        return "VARCHAR(64)"
+    def load_dialect_impl(self, dialect):
+        if dialect.name == "postgresql":
+            return dialect.type_descriptor(PG_UUID(as_uuid=False))
+        return dialect.type_descriptor(String(64))
 
-    def bind_processor(self, dialect):
-        def process(value):
-            return value
-        return process
+    def process_bind_param(self, value, dialect):
+        if value is None:
+            return None
+        return str(value) if dialect.name == "postgresql" else value
 
-    def result_processor(self, dialect, coltype):
-        def process(value):
-            return value
-        return process
+    def process_result_value(self, value, dialect):
+        if value is None:
+            return None
+        return str(value) if dialect.name == "postgresql" else value
 
 
 class TimestampMixin:
@@ -154,6 +156,7 @@ class Supplier(BusinessScoped, Base, TimestampMixin):
     name: Mapped[str] = mapped_column(String(150), index=True)
     email: Mapped[str] = mapped_column(String(255), default="")
     phone: Mapped[str] = mapped_column(String(40), default="")
+    gstin: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     lead_time_days: Mapped[int] = mapped_column(Integer, default=3)
     minimum_order_quantity: Mapped[int] = mapped_column(Integer, default=1)
     reliability_score: Mapped[float] = mapped_column(Float, default=0.9)
@@ -166,9 +169,22 @@ class Product(BusinessScoped, Base, TimestampMixin):
     id: Mapped[int] = mapped_column(primary_key=True)
     sku: Mapped[str] = mapped_column(String(50), index=True)
     name: Mapped[str] = mapped_column(String(180), index=True)
+    brand: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    subcategory: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     category_id: Mapped[int] = mapped_column(ForeignKey("categories.id"))
     unit: Mapped[str] = mapped_column(String(30), default="unit")
     price: Mapped[float] = mapped_column(Numeric(12, 2))
+    purchase_price: Mapped[Optional[float]] = mapped_column(Numeric(12, 2), nullable=True)
+    mrp: Mapped[Optional[float]] = mapped_column(Numeric(12, 2), nullable=True)
+    gst_percentage: Mapped[Optional[float]] = mapped_column(Numeric(5, 2), nullable=True)
+    barcode: Mapped[Optional[str]] = mapped_column(String(100), nullable=True, index=True)
+    master_product_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    pack_size: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    size: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    color: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    style: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    variant_name: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)
     supplier_id: Mapped[Any] = mapped_column(UniversalId(), ForeignKey("suppliers.id"))
     manufacturing_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
     expiry_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
@@ -177,6 +193,7 @@ class Product(BusinessScoped, Base, TimestampMixin):
     maximum_stock: Mapped[int] = mapped_column(Integer, default=0)
     reorder_point: Mapped[int] = mapped_column(Integer, default=0)
     safety_stock: Mapped[int] = mapped_column(Integer, default=0)
+    target_service_level: Mapped[float] = mapped_column(Float, default=0.95, server_default="0.95")
     lead_time_days: Mapped[int] = mapped_column(Integer, default=3)
     status: Mapped[str] = mapped_column(String(30), default="active")
     is_weight_based: Mapped[bool] = mapped_column(Boolean, default=False)
@@ -194,7 +211,7 @@ class Product(BusinessScoped, Base, TimestampMixin):
 
 class InventoryBatch(BusinessScoped, Base, TimestampMixin):
     __tablename__ = "inventory_batches"
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[Any] = mapped_column(UniversalId(), primary_key=True, default=lambda: str(uuid.uuid4()))
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"))
     lot_number: Mapped[str] = mapped_column(String(80), index=True)
     quantity: Mapped[int] = mapped_column(Integer)
@@ -205,18 +222,24 @@ class InventoryBatch(BusinessScoped, Base, TimestampMixin):
 
 class InventoryTransaction(BusinessScoped, Base, TimestampMixin):
     __tablename__ = "inventory_transactions"
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[Any] = mapped_column(UniversalId(), primary_key=True, default=lambda: str(uuid.uuid4()))
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), index=True)
     quantity_delta: Mapped[int] = mapped_column(Integer)
+    stock_before: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    stock_after: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     weight_delta_g: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    weight_before_g: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    weight_after_g: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     transaction_type: Mapped[str] = mapped_column(String(30))
+    source: Mapped[str] = mapped_column(String(30), default="api", server_default="legacy")
+    reference_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     note: Mapped[str] = mapped_column(String(500), default="")
     user_id: Mapped[Optional[Any]] = mapped_column(UniversalId(), ForeignKey("users.id"), nullable=True)
 
 
 class Sale(BusinessScoped, Base):
     __tablename__ = "sales"
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[Any] = mapped_column(UniversalId(), primary_key=True, default=lambda: str(uuid.uuid4()))
     date: Mapped[date] = mapped_column(Date, index=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"), index=True)
     quantity_sold: Mapped[int] = mapped_column(Integer)
@@ -227,6 +250,7 @@ class Sale(BusinessScoped, Base):
     channel: Mapped[str] = mapped_column(String(40), default="store")
     location: Mapped[str] = mapped_column(String(100), default="Main Store")
     revenue: Mapped[float] = mapped_column(Numeric(12, 2))
+    data_source: Mapped[str] = mapped_column(String(30), default="manual", server_default="legacy")
 
 
 class CheckoutTransaction(BusinessScoped, Base):
@@ -307,24 +331,135 @@ class ReorderRecommendation(BusinessScoped, Base, TimestampMixin):
     status: Mapped[str] = mapped_column(String(20), default="draft")
 
 
+class ReorderBasketItem(BusinessScoped, Base, TimestampMixin):
+    """Tenant-owned replenishment basket entries used by the shared topology."""
+    __tablename__ = "reorder_basket_items"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    product_id: Mapped[Optional[int]] = mapped_column(ForeignKey("products.id"), nullable=True)
+    supplier_id: Mapped[Optional[Any]] = mapped_column(UniversalId(), ForeignKey("suppliers.id"), nullable=True)
+    product_name: Mapped[str] = mapped_column(String(180))
+    sku: Mapped[str] = mapped_column(String(50), default="")
+    barcode: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    unit: Mapped[str] = mapped_column(String(30), default="unit")
+    suggested_quantity: Mapped[int] = mapped_column(Integer, default=1)
+    selected_quantity: Mapped[int] = mapped_column(Integer, default=1)
+    received_quantity: Mapped[int] = mapped_column(Integer, default=0)
+    purchase_price: Mapped[float] = mapped_column(Numeric(12, 2), default=0)
+    source: Mapped[str] = mapped_column(String(40), default="manual")
+    reason: Mapped[str] = mapped_column(String(300), default="Manual replenishment")
+    notes: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    status: Mapped[str] = mapped_column(String(30), default="pending")
+    product: Mapped[Optional[Product]] = relationship()
+    supplier: Mapped[Optional[Supplier]] = relationship()
+    __table_args__ = (
+        Index("ix_reorder_basket_business_status", "business_id", "status"),
+        Index("ix_reorder_basket_product", "business_id", "product_id"),
+    )
+
+
 class PurchaseOrder(BusinessScoped, Base, TimestampMixin):
     __tablename__ = "purchase_orders"
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[Any] = mapped_column(UniversalId(), primary_key=True, default=lambda: str(uuid.uuid4()))
     supplier_id: Mapped[Any] = mapped_column(UniversalId(), ForeignKey("suppliers.id"))
     status: Mapped[str] = mapped_column(String(20), default="draft")
     expected_delivery: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
     created_by: Mapped[Optional[Any]] = mapped_column(UniversalId(), ForeignKey("users.id"), nullable=True)
     items: Mapped[List["PurchaseOrderItem"]] = relationship(back_populates="purchase_order", cascade="all, delete-orphan")
+    supplier: Mapped["Supplier"] = relationship()
 
 
 class PurchaseOrderItem(BusinessScoped, Base):
     __tablename__ = "purchase_order_items"
-    id: Mapped[int] = mapped_column(primary_key=True)
-    purchase_order_id: Mapped[int] = mapped_column(ForeignKey("purchase_orders.id"))
+    id: Mapped[Any] = mapped_column(UniversalId(), primary_key=True, default=lambda: str(uuid.uuid4()))
+    purchase_order_id: Mapped[Any] = mapped_column(UniversalId(), ForeignKey("purchase_orders.id"))
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"))
     quantity: Mapped[int] = mapped_column(Integer)
+    received_quantity: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     unit_price: Mapped[float] = mapped_column(Numeric(12, 2))
     purchase_order: Mapped["PurchaseOrder"] = relationship(back_populates="items")
+
+
+class Purchase(BusinessScoped, Base, TimestampMixin):
+    """A completed supplier delivery, including deliveries imported from a receipt."""
+    __tablename__ = "supplier_purchases"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    supplier_id: Mapped[Any] = mapped_column(UniversalId(), ForeignKey("suppliers.id"))
+    invoice_number: Mapped[str] = mapped_column(String(100))
+    purchase_date: Mapped[date] = mapped_column(Date)
+    subtotal: Mapped[float] = mapped_column(Numeric(14, 2))
+    gst_amount: Mapped[float] = mapped_column(Numeric(14, 2), default=0)
+    total_amount: Mapped[float] = mapped_column(Numeric(14, 2))
+    payment_status: Mapped[str] = mapped_column(String(30), default="PAID")
+    source: Mapped[str] = mapped_column(String(30), default="receipt_ai")
+    items: Mapped[List["PurchaseItem"]] = relationship(back_populates="purchase", cascade="all, delete-orphan")
+    __table_args__ = (UniqueConstraint("business_id", "supplier_id", "invoice_number", name="uq_purchase_business_invoice"),)
+
+
+class PurchaseItem(BusinessScoped, Base):
+    __tablename__ = "supplier_purchase_items"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    purchase_id: Mapped[int] = mapped_column(ForeignKey("supplier_purchases.id", ondelete="CASCADE"))
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"))
+    product_name: Mapped[str] = mapped_column(String(180))
+    quantity: Mapped[float] = mapped_column(Numeric(12, 3))
+    unit: Mapped[str] = mapped_column(String(30), default="unit")
+    unit_price: Mapped[float] = mapped_column(Numeric(12, 2))
+    mrp: Mapped[Optional[float]] = mapped_column(Numeric(12, 2), nullable=True)
+    gst_percentage: Mapped[Optional[float]] = mapped_column(Numeric(5, 2), nullable=True)
+    line_total: Mapped[float] = mapped_column(Numeric(14, 2))
+    batch_number: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    expiry_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    purchase: Mapped["Purchase"] = relationship(back_populates="items")
+
+
+class ReceiptImport(BusinessScoped, Base, TimestampMixin):
+    __tablename__ = "tenant_receipt_imports"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    file_name: Mapped[str] = mapped_column(String(255))
+    file_hash: Mapped[Optional[str]] = mapped_column(String(64), nullable=True, index=True)
+    duplicate_warning: Mapped[bool] = mapped_column(Boolean, default=False)
+    uploaded_by: Mapped[str] = mapped_column(String(255))
+    supplier_id: Mapped[Optional[Any]] = mapped_column(UniversalId(), ForeignKey("suppliers.id"), nullable=True)
+    supplier_name_extracted: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    invoice_number: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    invoice_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    processing_status: Mapped[str] = mapped_column(String(50), default="review_required")
+    subtotal: Mapped[float] = mapped_column(Numeric(14, 2), default=0)
+    gst_amount: Mapped[float] = mapped_column(Numeric(14, 2), default=0)
+    total_amount: Mapped[float] = mapped_column(Numeric(14, 2), default=0)
+    ai_confidence: Mapped[float] = mapped_column(Numeric(5, 2), default=0)
+    raw_extraction_json: Mapped[dict] = mapped_column(JSON, default=dict)
+    confirmed_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
+    confirmed_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    items: Mapped[List["ReceiptImportItem"]] = relationship(back_populates="receipt", cascade="all, delete-orphan")
+
+
+class ReceiptImportItem(BusinessScoped, Base):
+    __tablename__ = "tenant_receipt_import_items"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    receipt_import_id: Mapped[int] = mapped_column(ForeignKey("tenant_receipt_imports.id", ondelete="CASCADE"), index=True)
+    raw_product_name: Mapped[str] = mapped_column(String(255))
+    matched_product_id: Mapped[Optional[int]] = mapped_column(ForeignKey("products.id"), nullable=True)
+    match_source: Mapped[str] = mapped_column(String(50), default="new_unmatched")
+    master_product_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    quantity: Mapped[float] = mapped_column(Numeric(12, 3), default=1)
+    unit: Mapped[str] = mapped_column(String(30), default="unit")
+    barcode: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    serial_number: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    size: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    color: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    mrp: Mapped[Optional[float]] = mapped_column(Numeric(12, 2), nullable=True)
+    purchase_price: Mapped[Optional[float]] = mapped_column(Numeric(12, 2), nullable=True)
+    gst_percentage: Mapped[Optional[float]] = mapped_column(Numeric(5, 2), nullable=True)
+    batch_number: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    expiry_date: Mapped[Optional[date]] = mapped_column(Date, nullable=True)
+    confidence_score: Mapped[float] = mapped_column(Numeric(5, 2), default=0)
+    confidence_level: Mapped[str] = mapped_column(String(50), default="UNKNOWN")
+    review_status: Mapped[str] = mapped_column(String(50), default="pending")
+    edited_by: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    receipt: Mapped["ReceiptImport"] = relationship(back_populates="items")
+    matched_product: Mapped[Optional["Product"]] = relationship(foreign_keys=[matched_product_id])
 
 
 class KnowledgeDocument(BusinessScoped, Base, TimestampMixin):
@@ -376,7 +511,7 @@ class ModelRun(BusinessScoped, Base, TimestampMixin):
 
 class AuditLog(BusinessScoped, Base):
     __tablename__ = "audit_logs"
-    id: Mapped[int] = mapped_column(primary_key=True)
+    id: Mapped[Any] = mapped_column(UniversalId(), primary_key=True, default=lambda: str(uuid.uuid4()))
     user_id: Mapped[Optional[Any]] = mapped_column(UniversalId(), ForeignKey("users.id"), nullable=True)
     action: Mapped[str] = mapped_column(String(100))
     entity: Mapped[str] = mapped_column(String(100))
@@ -388,18 +523,25 @@ class AuditLog(BusinessScoped, Base):
 @event.listens_for(Session, "do_orm_execute")
 def scope_business_queries(execute_state) -> None:
     session = execute_state.session
+    apply_database_tenant_context(session)
     business_id = session.info.get("business_id")
-    if execute_state.is_select and business_id is not None and not session.info.get("super_admin"):
-        logger.debug("Applying business_id scope (%s) to SELECT query", business_id)
+    is_scoped_statement = execute_state.is_select or execute_state.is_update or execute_state.is_delete
+    if is_scoped_statement and business_id is not None and not session.info.get("super_admin"):
+        logger.debug("Applying business_id scope (%s) to ORM statement", business_id)
         execute_state.statement = execute_state.statement.options(
-            with_loader_criteria(BusinessScoped, lambda row: row.business_id == business_id, include_aliases=True)
+            with_loader_criteria(
+                BusinessScoped,
+                lambda row: row.business_id == business_id,
+                include_aliases=True,
+            )
         )
-    elif execute_state.is_select and business_id is None and not session.info.get("super_admin"):
-        logger.debug("Executing SELECT query without tenant scoping (no business_id on session)")
+    elif is_scoped_statement and business_id is None and not session.info.get("super_admin"):
+        logger.debug("Executing ORM statement without tenant scoping (no business_id on session)")
 
 
 @event.listens_for(Session, "before_flush")
 def assign_business_to_new_records(session: Session, _flush_context, _instances) -> None:
+    apply_database_tenant_context(session)
     business_id = session.info.get("business_id")
     if session.info.get("super_admin"):
         for row in session.new:
@@ -412,11 +554,17 @@ def assign_business_to_new_records(session: Session, _flush_context, _instances)
             if isinstance(row, BusinessScoped) and row.business_id is None and not (isinstance(row, User) and row.role == "admin") and not isinstance(row, AuditLog):
                 logger.warning("Record of type %s created with business_id=None while session has no business context", type(row).__name__)
         return
-    for row in session.new:
+    for row in session.new.union(session.dirty):
         if isinstance(row, BusinessScoped):
             if isinstance(row, User) and row.role == "admin":
                 continue
-            if row.business_id not in (None, business_id):
+            allowed_business_id = (
+                row.business_id in (None, business_id)
+                if row in session.new
+                else row.business_id == business_id
+            )
+            if not allowed_business_id:
                 logger.error("Tenant isolation violation: record business_id %s != session business_id %s on %s", row.business_id, business_id, type(row).__name__)
-                raise ValueError("Cannot create a record for another business")
-            row.business_id = business_id
+                raise ValueError("Cannot write a record for another business")
+            if row in session.new:
+                row.business_id = business_id

@@ -2,16 +2,15 @@ import { FormEvent, useEffect, useMemo, useState } from 'react'
 import { Activity, Database, Download, RefreshCw, ShieldCheck, Trash2, UserPlus, Users } from 'lucide-react'
 import { api } from '../lib/api'
 import type { User } from '../types'
-import LoadingState from '../components/LoadingState'
 import ErrorBoundary from '../components/ErrorBoundary'
 
 type Overview = { counts: Record<string, number>; active_accounts: number; sales_revenue: number; database_engine: string; database_bytes: number | null }
-type Account = { id: number; email: string; full_name: string; role: User['role']; is_active: boolean; created_at: string; business_id: number | null; business_name: string | null; audit_events: number; inventory_movements: number; chat_conversations: number; purchase_orders: number }
+type Account = { id: string; email: string; full_name: string; role: User['role']; is_active: boolean; created_at: string; business_id: string | null; business_name: string | null; audit_events: number; inventory_movements: number; chat_conversations: number; purchase_orders: number }
 type ActivityEvent = { id: number; actor: string; actor_email: string; action: string; entity: string; entity_id: string; details: Record<string, unknown>; created_at: string }
-type BusinessRow = { id: number; name: string; business_type: string; master_database_name: string; local_database_name: string | null; owner_email: string; owner_phone?: string | null; owner_personal_email?: string | null; phone?: string | null; address?: string | null; is_active: boolean; created_at: string; accounts: number; products: number; sales: number }
-type AlertRow = { id: string; severity: 'critical' | 'warning' | 'info'; business_id: number; business_name: string; kind: string; count: number }
+type BusinessRow = { id: string; name: string; business_type: string; master_database_name: string; local_database_name: string | null; owner_email: string; owner_phone?: string | null; owner_personal_email?: string | null; phone?: string | null; address?: string | null; is_active: boolean; created_at: string; accounts: number; products: number; sales: number }
+type AlertRow = { id: string; severity: 'critical' | 'warning' | 'info'; business_id: string; business_name: string; kind: string; count: number }
 type AdminTab = 'overview' | 'businesses' | 'accounts' | 'alerts' | 'activity'
-type Draft = { role: User['role']; is_active: boolean; business_id: number | null }
+type Draft = { role: User['role']; is_active: boolean; business_id: string | null }
 
 const resources: [string, string][] = [
   ['businesses', 'Business workspaces'], ['products', 'Products'], ['sales', 'Sales transactions'], ['inventory_movements', 'Inventory movements'], ['batches', 'Inventory batches'],
@@ -35,7 +34,7 @@ export default function AdminPage({ currentUser }: { currentUser: User }) {
   const [businesses, setBusinesses] = useState<BusinessRow[]>([])
   const [events, setEvents] = useState<ActivityEvent[]>([])
   const [alerts, setAlerts] = useState<AlertRow[]>([])
-  const [drafts, setDrafts] = useState<Record<number, Draft>>({})
+  const [drafts, setDrafts] = useState<Record<string, Draft>>({})
   const [query, setQuery] = useState('')
   const [showCreate, setShowCreate] = useState(false)
   const [showBusinessForm, setShowBusinessForm] = useState(false)
@@ -82,17 +81,33 @@ function sanitizeError(e: unknown, fallback: string): string {
       ])
 
       if (resSummary.status === 'fulfilled') setOverview(resSummary.value)
+      else setOverview(null)
       if (resUsers.status === 'fulfilled') {
         setAccounts(resUsers.value)
         setDrafts(Object.fromEntries(resUsers.value.map(user => [user.id, { role: user.role, is_active: user.is_active, business_id: user.business_id }])))
+      } else {
+        // Do not leave actionable account rows visible after a failed refresh.
+        setAccounts([])
+        setDrafts({})
       }
       if (resActivity.status === 'fulfilled') setEvents(resActivity.value)
+      else setEvents([])
       if (resBusinesses.status === 'fulfilled') setBusinesses(resBusinesses.value)
+      else setBusinesses([])
       if (resAlerts.status === 'fulfilled') setAlerts(resAlerts.value)
+      else setAlerts([])
 
-      const failures = [resSummary, resUsers, resActivity, resBusinesses, resAlerts].filter(r => r.status === 'rejected') as PromiseRejectedResult[]
+      const checks: Array<[string, PromiseSettledResult<unknown>]> = [
+        ['overview', resSummary],
+        ['accounts', resUsers],
+        ['activity log', resActivity],
+        ['business workspaces', resBusinesses],
+        ['alerts', resAlerts],
+      ]
+      const failures = checks.filter((entry): entry is [string, PromiseRejectedResult] => entry[1].status === 'rejected')
       if (failures.length > 0) {
-        setError(sanitizeError(failures[0].reason, 'Some administrator services are temporarily unavailable.'))
+        const names = failures.map(([name]) => name).join(', ')
+        setError(`${names} did not load. ${sanitizeError(failures[0][1].reason, 'Administrator services are temporarily unavailable.')}`)
       }
     } catch (e) {
       setError(sanitizeError(e, 'Could not load administrator data.'))
@@ -109,7 +124,7 @@ function sanitizeError(e: unknown, fallback: string): string {
     const formElement = event.currentTarget; const form = new FormData(formElement)
     try {
       const role = String(form.get('role'))
-      await api('/api/users', { method: 'POST', body: JSON.stringify({ full_name: String(form.get('full_name')).trim(), email: String(form.get('email')).trim(), password: String(form.get('password')), role, business_id: role === 'admin' ? null : Number(form.get('business_id')) }) })
+      await api('/api/users', { method: 'POST', body: JSON.stringify({ full_name: String(form.get('full_name')).trim(), email: String(form.get('email')).trim(), password: String(form.get('password')), role, business_id: role === 'admin' ? null : String(form.get('business_id')) }) })
       formElement.reset(); setShowCreate(false); setNotice('Account created.'); await load()
     } catch (e) { setError(e instanceof Error ? e.message : 'Could not create account.') }
     finally { setBusy(false) }
@@ -232,8 +247,6 @@ function sanitizeError(e: unknown, fallback: string): string {
 
   const totalRecords = overview ? Object.entries(overview.counts).filter(([key]) => key !== 'accounts').reduce((sum, [, count]) => sum + count, 0) : 0
 
-  if (pageLoading) return <LoadingState label="Loading administrator workspace…" />
-
   return <ErrorBoundary><div className="admin-page">
     <header className="page-header">
       <div><p className="eyebrow">CENTRAL ACCESS · CROSS-BUSINESS OVERSIGHT</p><h1>Super Administrator</h1><p>Oversee every business workspace, account, resource, and operational alert.</p></div>
@@ -243,6 +256,7 @@ function sanitizeError(e: unknown, fallback: string): string {
         <button className="secondary-button" onClick={() => { setBusy(true); void load().finally(() => setBusy(false)) }} disabled={busy}><RefreshCw size={15} className={busy ? 'animate-spin' : ''}/>Refresh</button>
       </div>
     </header>
+    {pageLoading && <p role="status" className="subtle-text">Loading administrator data…</p>}
     {error && <div className="error-state" role="alert">{error}</div>}{notice && <div className="studio-notice" role="status">{notice}<button className="text-action" onClick={() => setNotice('')}>Dismiss</button></div>}
     {overview && <section className="admin-kpis">
       <article className="admin-stat"><span className="admin-stat-icon"><Users size={17}/></span><div><small>Business workspaces</small><strong>{overview.counts.businesses}</strong><span>{businesses.filter(b => b.is_active).length} active branches</span></div></article>
@@ -267,7 +281,7 @@ function sanitizeError(e: unknown, fallback: string): string {
         </form>}
         <div className="table-wrap"><table className="admin-table business-table"><thead><tr><th>Business</th><th>Type / master catalog</th><th>Local database</th><th>Owner email</th><th>Accounts</th><th>Products</th><th>Sales</th><th>Status</th><th/></tr></thead><tbody>
           {businesses.map(business => <tr key={business.id}><td><strong>{business.name}</strong><small>Created {readableDate(business.created_at)}</small></td><td><select aria-label={`Business type for ${business.name}`} value={business.business_type} disabled={busy} onChange={event => void setBusinessType(business, event.target.value)}><option value="medical">Medical</option><option value="grocery">Grocery</option><option value="restaurant">Restaurant</option><option value="stationery">Stationery</option><option value="dairy">Dairy</option></select><small>{business.master_database_name}</small></td><td>{business.local_database_name || 'Not configured'}</td><td>{business.owner_email}<small>{business.owner_phone || 'Owner phone not provided'}</small><small>{business.phone || business.address || 'Business contact details not provided'}</small></td><td>{business.accounts}</td><td>{business.products}</td><td>{business.sales}</td><td><span className={business.is_active ? 'business-state active' : 'business-state disabled'}>{business.is_active ? 'Active' : 'Suspended'}</span></td><td><div className="admin-account-actions"><button className="row-action" disabled={busy} onClick={() => toggleBusiness(business)}>{business.is_active ? 'Suspend' : 'Reactivate'}</button><button className="row-action delete-account-action" disabled={busy} onClick={() => void deleteBusiness(business)} aria-label={`Delete business ${business.name}`}><Trash2 size={13}/><span>Delete</span></button></div></td></tr>)}
-          {!businesses.length && <tr><td colSpan={9} className="empty-row">No business workspaces yet. Add a business to create its owner account.</td></tr>}
+          {!businesses.length && <tr><td colSpan={9} className="empty-row">{pageLoading ? 'Loading business workspaces…' : 'No business workspaces yet. Add a business to create its owner account.'}</td></tr>}
         </tbody></table></div>
       </div>}
       {tab === 'accounts' && <div className="admin-section">
@@ -277,19 +291,19 @@ function sanitizeError(e: unknown, fallback: string): string {
         </form>}
         <div className="table-toolbar admin-toolbar"><label className="search"><Users size={15}/><input aria-label="Search accounts" placeholder="Search name, email, role" value={query} onChange={e => setQuery(e.target.value)}/></label><span>{visibleAccounts.length} accounts</span></div>
         <div className="table-wrap"><table className="admin-table"><thead><tr><th>Account</th><th>Business</th><th>Role</th><th>Activity</th><th>Stock moves</th><th>Assistant</th><th>Orders</th><th>Access</th><th>Actions</th></tr></thead><tbody>
-          {visibleAccounts.map(account => { const draft = drafts[account.id] || { role: account.role, is_active: account.is_active, business_id: account.business_id }; const isSelf = account.id === currentUser.id; return <tr key={account.id}><td><strong>{account.full_name}</strong><small>{account.email}</small><small>Joined {readableDate(account.created_at)}</small></td><td><select aria-label={`Business for ${account.email}`} value={draft.business_id ?? ''} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, business_id: e.target.value ? Number(e.target.value) : null } }))}><option value="">Central</option>{businesses.map(b => <option value={b.id} key={b.id}>{b.name}</option>)}</select></td><td><select aria-label={`Role for ${account.email}`} value={draft.role} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, role: e.target.value as User['role'] } }))}><option value="associate">Associate</option><option value="business_owner">Business owner</option><option value="admin">Administrator</option></select></td><td>{account.audit_events}</td><td>{account.inventory_movements}</td><td>{account.chat_conversations}</td><td>{account.purchase_orders}</td><td><label className="access-toggle"><input type="checkbox" checked={draft.is_active} disabled={isSelf} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, is_active: e.target.checked } }))}/><span>{draft.is_active ? 'Active' : 'Disabled'}</span></label></td><td><div className="admin-account-actions"><button className="row-action" disabled={busy || isSelf || (draft.role === account.role && draft.is_active === account.is_active && draft.business_id === account.business_id)} onClick={() => saveAccount(account)} title={isSelf ? 'Your own access cannot be changed here' : 'Save access changes'}>Save</button><button className="row-action delete-account-action" disabled={busy || isSelf} onClick={() => void deleteAccount(account)} title={isSelf ? 'You cannot delete your own account' : `Permanently delete ${account.email}`} aria-label={`Delete account ${account.email}`}><Trash2 size={13}/><span>Delete</span></button></div></td></tr> })}
-          {!visibleAccounts.length && <tr><td colSpan={9} className="empty-row">No matching accounts.</td></tr>}
+          {visibleAccounts.map(account => { const draft = drafts[account.id] || { role: account.role, is_active: account.is_active, business_id: account.business_id }; const isSelf = account.id === currentUser.id; return <tr key={account.id}><td><strong>{account.full_name}</strong><small>{account.email}</small><small>Joined {readableDate(account.created_at)}</small></td><td><select aria-label={`Business for ${account.email}`} value={draft.business_id ?? ''} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, business_id: e.target.value || null } }))}><option value="">Central</option>{businesses.map(b => <option value={b.id} key={b.id}>{b.name}</option>)}</select></td><td><select aria-label={`Role for ${account.email}`} value={draft.role} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, role: e.target.value as User['role'] } }))}><option value="associate">Associate</option><option value="business_owner">Business owner</option><option value="admin">Administrator</option></select></td><td>{account.audit_events}</td><td>{account.inventory_movements}</td><td>{account.chat_conversations}</td><td>{account.purchase_orders}</td><td><label className="access-toggle"><input type="checkbox" checked={draft.is_active} disabled={isSelf} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, is_active: e.target.checked } }))}/><span>{draft.is_active ? 'Active' : 'Disabled'}</span></label></td><td><div className="admin-account-actions"><button className="row-action" disabled={busy || isSelf || (draft.role === account.role && draft.is_active === account.is_active && draft.business_id === account.business_id)} onClick={() => saveAccount(account)} title={isSelf ? 'Your own access cannot be changed here' : 'Save access changes'}>Save</button><button className="row-action delete-account-action" disabled={busy || isSelf} onClick={() => void deleteAccount(account)} title={isSelf ? 'You cannot delete your own account' : `Permanently delete ${account.email}`} aria-label={`Delete account ${account.email}`}><Trash2 size={13}/><span>Delete</span></button></div></td></tr> })}
+          {!visibleAccounts.length && <tr><td colSpan={9} className="empty-row">{pageLoading ? 'Loading accounts…' : 'No matching accounts.'}</td></tr>}
         </tbody></table></div>
       </div>}
       {tab === 'alerts' && <div className="admin-section">
         <div className="admin-section-heading"><div><h2>Central alerts</h2><p>Current stock, expiry, purchasing, and workspace status signals across all businesses.</p></div><span className={alerts.length ? 'alert-count has-alerts' : 'alert-count'}>{alerts.length ? `${alerts.length} active alerts` : 'All clear'}</span></div>
-        <div className="admin-alert-list">{alerts.map(alert => <article className={`admin-alert ${alert.severity}`} key={alert.id}><span className="alert-severity"/><div><strong>{alert.kind}</strong><small>{alert.business_name} · {alert.count} {alert.count === 1 ? 'item' : 'items'}</small></div><span className="alert-pill">{alert.severity}</span></article>)}{!alerts.length && <div className="empty-state">No business alerts right now.</div>}</div>
+        <div className="admin-alert-list">{alerts.map(alert => <article className={`admin-alert ${alert.severity}`} key={alert.id}><span className="alert-severity"/><div><strong>{alert.kind}</strong><small>{alert.business_name} · {alert.count} {alert.count === 1 ? 'item' : 'items'}</small></div><span className="alert-pill">{alert.severity}</span></article>)}{!alerts.length && <div className="empty-state">{pageLoading ? 'Loading alerts…' : 'No business alerts right now.'}</div>}</div>
       </div>}
       {tab === 'activity' && <div className="admin-section">
         <div className="admin-section-heading"><div><h2>Audit log</h2><p>Recent account actions and data changes recorded by the application.</p></div><button className="secondary-button" onClick={exportActivity} disabled={!events.length}><Download size={15}/>Export CSV</button></div>
         <div className="table-wrap"><table className="admin-table activity-table"><thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Resource</th><th>Reference</th><th>Details</th></tr></thead><tbody>
           {events.map(event => <tr key={event.id}><td>{readableDate(event.created_at)}</td><td><strong>{event.actor}</strong><small>{event.actor_email || 'System generated'}</small></td><td><span className="audit-action">{event.action.replaceAll('_', ' ')}</span></td><td>{event.entity.replaceAll('_', ' ')}</td><td>#{event.entity_id}</td><td className="audit-details" title={JSON.stringify(event.details)}>{Object.keys(event.details).length ? JSON.stringify(event.details) : '—'}</td></tr>)}
-          {!events.length && <tr><td colSpan={6} className="empty-row">No audit events have been recorded.</td></tr>}
+          {!events.length && <tr><td colSpan={6} className="empty-row">{pageLoading ? 'Loading audit events…' : 'No audit events have been recorded.'}</td></tr>}
         </tbody></table></div>
         <p className="admin-footnote"><Activity size={15}/><span>Showing the latest {events.length} events (up to 100). Export downloads this visible set.</span></p>
       </div>}

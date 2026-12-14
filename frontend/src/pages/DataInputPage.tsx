@@ -38,8 +38,9 @@ export default function DataInputPage() {
   async function createProduct(e: FormEvent<HTMLFormElement>) {
     e.preventDefault(); start(); const formElement = e.currentTarget; const f = new FormData(formElement)
     const minimum = Number(f.get('minimum'))
+    const serviceLevel = Number(f.get('service_level'))
     try {
-      const created = await api<{ sku: string }>('/api/products', { method: 'POST', body: JSON.stringify({ name: f.get('name'), category_id: Number(f.get('category')), supplier_id: Number(f.get('supplier')), price: Number(f.get('price')), current_stock: Number(f.get('stock')), minimum_stock: minimum, maximum_stock: Math.max(200, Number(f.get('stock'))), reorder_point: minimum, safety_stock: minimum, lead_time_days: 3, unit: 'unit', status: 'active' }) })
+      const created = await api<{ sku: string }>('/api/products', { method: 'POST', body: JSON.stringify({ name: f.get('name'), category_id: Number(f.get('category')), supplier_id: String(f.get('supplier')), price: Number(f.get('price')), current_stock: Number(f.get('stock')), minimum_stock: minimum, maximum_stock: Math.max(200, Number(f.get('stock'))), reorder_point: minimum, safety_stock: minimum, target_service_level: serviceLevel / 100, lead_time_days: 3, unit: 'unit', status: 'active' }) })
       formElement.reset(); await done(`Product added with SKU ${created.sku}.`)
     } catch (err) { fail(err) }
   }
@@ -94,9 +95,11 @@ export default function DataInputPage() {
     if (name === null || name.trim().length < 2) return
     const value = window.prompt(`Selling price for ${name}`, String(product.price))
     if (value === null || !Number.isFinite(Number(value)) || Number(value) <= 0) return
+    const serviceLevel = window.prompt('Target service level (50–99.9%)', String(Math.round((product.target_service_level ?? 0.95) * 1000) / 10))
+    if (serviceLevel === null || !Number.isFinite(Number(serviceLevel)) || Number(serviceLevel) < 50 || Number(serviceLevel) > 99.9) return
     start()
     try {
-      await api(`/api/products/${product.id}`, { method: 'PUT', body: JSON.stringify({ sku: product.sku, name: name.trim(), category_id: product.category_id, supplier_id: product.supplier_id, price: Number(value), current_stock: product.current_stock, minimum_stock: product.minimum_stock || 0, maximum_stock: product.maximum_stock || 200, reorder_point: product.reorder_point, safety_stock: product.safety_stock || 0, lead_time_days: product.lead_time_days || 3, unit: product.unit, status: product.status }) })
+      await api(`/api/products/${product.id}`, { method: 'PUT', body: JSON.stringify({ sku: product.sku, name: name.trim(), category_id: product.category_id, supplier_id: product.supplier_id, price: Number(value), current_stock: product.current_stock, minimum_stock: product.minimum_stock || 0, maximum_stock: product.maximum_stock || 200, reorder_point: product.reorder_point, safety_stock: product.safety_stock || 0, target_service_level: Number(serviceLevel) / 100, lead_time_days: product.lead_time_days || 3, unit: product.unit, status: product.status }) })
       await done('Product price updated.')
     } catch (err) { fail(err) }
   }
@@ -117,6 +120,7 @@ export default function DataInputPage() {
             <label>Category<select name="category" required>{categories.map(c => <option value={c.id} key={c.id}>{c.name}</option>)}</select></label><label>Supplier<select name="supplier" required>{suppliers.map(s => <option value={s.id} key={s.id}>{s.name}</option>)}</select></label>
             <label>Unit cost price (₹)<input name="cost" type="number" min="0" step="0.01" placeholder="0.00"/></label><label>Selling price (₹)<input name="price" type="number" min="0.01" step="0.01" required placeholder="0.00"/></label>
             <label>Initial stock quantity<input name="stock" type="number" min="0" required defaultValue="0"/></label><label>Minimum reorder threshold<input name="minimum" type="number" min="0" required defaultValue="10"/></label>
+            <label>Target service level (%)<input name="service_level" type="number" min="50" max="99.9" step="0.1" defaultValue="95" required/><small>Higher targets reserve more safety stock when sales history supports the estimate.</small></label>
           </div><div className="form-footer"><span>Fields marked by the browser as required must be completed.</span><button className="primary-button" disabled={busy}><PackagePlus size={16}/>{busy ? 'Saving…' : 'Save product'}</button></div>
         </form>}
         {tab === 'sale' && <form onSubmit={recordSale}>

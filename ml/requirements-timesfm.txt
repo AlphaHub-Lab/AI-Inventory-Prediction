@@ -1,0 +1,2 @@
+# Optional local TimesFM 2.5 PyTorch inference; includes PyTorch runtime.
+timesfm[torch]>=2.0.2,<3.0

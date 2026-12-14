@@ -4,41 +4,62 @@ Restricted operational exception: Available to Administrator, Business Owner,
 and Associate (only when receipt permissions are explicitly granted).
 """
 
-import os
-from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
+from typing import List, Optional
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import text
+from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session
 
-from ..database_manager import get_admin_session, get_local_session, get_master_session
-from ..dependencies import get_admin_db, get_current_user, get_local_db, get_master_db, require_receipt_ai
-from ..models import User
+from ..db import get_db
+from ..dependencies import get_current_user, get_master_db, require_receipt_ai
+from ..models import ReceiptImport, User
 from ..rate_limit import limiter
 from ..services.receipt_service import (
-    execute_atomic_receipt_confirmation,
-    extract_text_from_pdf,
-    match_items_with_catalogs,
+    compute_file_hash,
+    extract_text_from_image,
+    extract_text_from_pdf_with_ocr,
     parse_receipt_text_or_vision,
-    save_receipt_import,
     validate_receipt_file
+)
+from ..services.shared_receipts import (
+    confirm_shared_receipt,
+    match_shared_products,
+    save_shared_receipt,
+    serialize_receipt,
 )
 
 router = APIRouter(prefix="/api/receipts", tags=["Receipt AI"])
 
 
+def _set_receipt_tenant(db: Session, user: User) -> None:
+    if user.role == "admin" or user.business_id is None:
+        raise HTTPException(403, "Select an active business workspace before using receipts.")
+    db.info["business_id"] = user.business_id
+    inspector = inspect(db.get_bind())
+    required_tables = {
+        "tenant_receipt_imports", "tenant_receipt_import_items",
+        "supplier_purchases", "supplier_purchase_items",
+    }
+    required_product_columns = {"purchase_price", "mrp", "gst_percentage", "barcode"}
+    if not required_tables.issubset(set(inspector.get_table_names())) or not required_product_columns.issubset(
+        {column["name"] for column in inspector.get_columns("products")}
+    ):
+        raise HTTPException(503, "Shared receipt storage is not migrated yet. Apply Alembic migration 0013_shared_receipts_purchases.")
+
+
 class ReceiptItemUpdate(BaseModel):
     id: Optional[int] = None
-    raw_product_name: str
+    raw_product_name: str = Field(min_length=2, max_length=255)
     matched_product_id: Optional[int] = None
     master_product_id: Optional[str] = None
-    quantity: float = Field(gt=0, default=1.0)
+    quantity: float = Field(gt=0)
     unit: str = "unit"
     barcode: Optional[str] = None
     serial_number: Optional[str] = None
-    purchase_price: float = Field(ge=0, default=0.0)
-    mrp: Optional[float] = None
-    gst_percentage: float = Field(ge=0, le=100, default=5.0)
+    purchase_price: float = Field(gt=0)
+    selling_price: Optional[float] = Field(default=None, gt=0)
+    mrp: Optional[float] = Field(default=None, ge=0)
+    gst_percentage: Optional[float] = Field(default=None, ge=0, le=100)
     batch_number: Optional[str] = None
     expiry_date: Optional[str] = None
     confidence_score: Optional[float] = 0.0
@@ -47,10 +68,10 @@ class ReceiptItemUpdate(BaseModel):
 
 
 class ReceiptConfirmPayload(BaseModel):
-    supplier_name: str
+    supplier_name: str = Field(min_length=2, max_length=150)
     supplier_gstin: Optional[str] = None
-    invoice_number: str
-    invoice_date: Optional[str] = None
+    invoice_number: str = Field(min_length=1, max_length=100)
+    invoice_date: str = Field(min_length=10, max_length=10)
     items: List[ReceiptItemUpdate]
 
 
@@ -60,42 +81,49 @@ async def upload_and_process_receipt(
     request: Request,
     file: UploadFile = File(...),
     user: User = Depends(require_receipt_ai),
-    local_db: Session = Depends(get_local_db),
+    shared_db: Session = Depends(get_db),
     master_db: Session = Depends(get_master_db),
 ):
     """
-    Upload a receipt image, PDF, CSV, Excel, or text invoice.
-    Validates file, extracts text/data via OCR/Vision/Spreadsheet pipeline,
-    fuzzy-matches products against Local and Master databases (with Barcode priority),
+    Upload an image, PDF, CSV, Excel, or text invoice.
+    Validates file, extracts image text locally with Tesseract, PDF text, or structured data,
+    matches products against the current business catalog,
     and stages the receipt in review_required status for human verification.
     """
     file_bytes = await file.read()
     ext = validate_receipt_file(file, file_bytes)
 
-    # Extract text if PDF, or let parser handle layout heuristics
+    # Extract text locally for image uploads; no hosted OCR service is called.
     raw_text = ""
-    if ext == ".pdf":
-        raw_text = extract_text_from_pdf(file_bytes)
+    if ext in {".jpg", ".jpeg", ".png", ".webp"}:
+        raw_text = extract_text_from_image(file_bytes)
+    elif ext == ".pdf":
+        raw_text = extract_text_from_pdf_with_ocr(file_bytes)
+        if not raw_text.strip():
+            raise HTTPException(422, "No readable text was found in this PDF. Check scan quality or enter receipt details manually.")
 
     business_type = getattr(user, "business_type_val", "grocery") or "grocery"
     parsed_data = parse_receipt_text_or_vision(raw_text, file.filename or "receipt", business_type, file_bytes=file_bytes)
+    parsed_data["file_hash"] = compute_file_hash(file_bytes)
 
-    # Multi-signal matching against local DB and master DB
-    matched_items = match_items_with_catalogs(parsed_data["items"], local_db, master_db)
+    _set_receipt_tenant(shared_db, user)
+    # Tenant products are scoped in the shared session; master catalog is read-only.
+    matched_items = match_shared_products(parsed_data["items"], shared_db, master_db)
 
-    # Save to local database in review_required state
-    import_id = save_receipt_import(
-        local_db=local_db,
+    # Save to shared tenant tables in review_required state
+    import_id = save_shared_receipt(
+        db=shared_db,
         filename=file.filename or "uploaded_receipt",
         uploaded_by=user.email,
-        parsed_data=parsed_data,
-        matched_items=matched_items
+        parsed=parsed_data,
+        items=matched_items,
     )
 
     return {
         "import_id": import_id,
         "file_name": file.filename,
         "processing_status": "review_required",
+        "duplicate_warning": bool(parsed_data.get("duplicate_warning")),
         "supplier": {
             "name": parsed_data.get("supplier_name"),
             "gstin": parsed_data.get("supplier_gstin"),
@@ -110,6 +138,7 @@ async def upload_and_process_receipt(
             "grand_total": parsed_data.get("grand_total"),
         },
         "items": matched_items,
+        "extraction_warning": "No line items were extracted. Add the verified invoice items manually before confirming." if not matched_items else None,
         "message": "Receipt processed successfully. Please review and verify items before confirmation."
     }
 
@@ -117,98 +146,26 @@ async def upload_and_process_receipt(
 @router.get("")
 def list_receipt_imports(
     user: User = Depends(require_receipt_ai),
-    local_db: Session = Depends(get_local_db)
+    shared_db: Session = Depends(get_db)
 ):
     """List all receipt imports with statuses and totals for the current business."""
-    rows = local_db.execute(text("""
-        SELECT id, file_name, uploaded_by, supplier_name_extracted,
-               invoice_number, invoice_date, processing_status,
-               subtotal, gst_amount, total_amount, ai_confidence,
-               created_at, confirmed_at, confirmed_by
-        FROM receipt_imports
-        ORDER BY created_at DESC
-        LIMIT 50
-    """)).fetchall()
-
-    return [{
-        "id": r[0],
-        "file_name": r[1],
-        "uploaded_by": r[2],
-        "supplier_name": r[3],
-        "invoice_number": r[4],
-        "invoice_date": r[5].isoformat() if r[5] else None,
-        "processing_status": r[6],
-        "subtotal": float(r[7] or 0),
-        "gst_amount": float(r[8] or 0),
-        "total_amount": float(r[9] or 0),
-        "ai_confidence": float(r[10] or 0),
-        "created_at": r[11].isoformat() if r[11] else None,
-        "confirmed_at": r[12].isoformat() if r[12] else None,
-        "confirmed_by": r[13],
-    } for r in rows]
+    _set_receipt_tenant(shared_db, user)
+    receipts = shared_db.scalars(select(ReceiptImport).order_by(ReceiptImport.created_at.desc()).limit(50)).all()
+    return [{key: value for key, value in serialize_receipt(row).items() if key != "items"} for row in receipts]
 
 
 @router.get("/{import_id}")
 def get_receipt_import_detail(
     import_id: int,
     user: User = Depends(require_receipt_ai),
-    local_db: Session = Depends(get_local_db)
+    shared_db: Session = Depends(get_db)
 ):
     """Retrieve detailed receipt extraction with line items and confidence scores for human verification."""
-    imp = local_db.execute(text("""
-        SELECT id, file_name, uploaded_by, supplier_name_extracted,
-               invoice_number, invoice_date, processing_status,
-               subtotal, gst_amount, total_amount, ai_confidence, created_at
-        FROM receipt_imports
-        WHERE id = :id
-    """), {"id": import_id}).fetchone()
-
-    if not imp:
+    _set_receipt_tenant(shared_db, user)
+    receipt = shared_db.scalar(select(ReceiptImport).where(ReceiptImport.id == import_id))
+    if not receipt:
         raise HTTPException(404, "Receipt import not found")
-
-    items = local_db.execute(text("""
-        SELECT id, raw_product_name, matched_product_id, match_source,
-               master_product_id, quantity, unit, mrp, purchase_price,
-               gst_percentage, batch_number, expiry_date, confidence_score,
-               confidence_level, review_status, barcode, serial_number
-        FROM receipt_import_items
-        WHERE receipt_import_id = :id
-        ORDER BY id ASC
-    """), {"id": import_id}).fetchall()
-
-    return {
-        "id": imp[0],
-        "file_name": imp[1],
-        "uploaded_by": imp[2],
-        "supplier_name": imp[3],
-        "invoice_number": imp[4],
-        "invoice_date": imp[5].isoformat() if imp[5] else None,
-        "processing_status": imp[6],
-        "subtotal": float(imp[7] or 0),
-        "gst_amount": float(imp[8] or 0),
-        "total_amount": float(imp[9] or 0),
-        "ai_confidence": float(imp[10] or 0),
-        "created_at": imp[11].isoformat() if imp[11] else None,
-        "items": [{
-            "id": i[0],
-            "raw_product_name": i[1],
-            "matched_product_id": i[2],
-            "match_source": i[3],
-            "master_product_id": i[4],
-            "quantity": float(i[5] or 1),
-            "unit": i[6] or "unit",
-            "mrp": float(i[7]) if i[7] is not None else None,
-            "purchase_price": float(i[8] or 0),
-            "gst_percentage": float(i[9] or 0),
-            "batch_number": i[10],
-            "expiry_date": i[11].isoformat() if i[11] else None,
-            "confidence_score": float(i[12] or 0),
-            "confidence_level": i[13],
-            "review_status": i[14],
-            "barcode": i[15],
-            "serial_number": i[16],
-        } for i in items]
-    }
+    return serialize_receipt(receipt)
 
 
 @router.post("/{import_id}/confirm")
@@ -218,7 +175,8 @@ def confirm_and_import(
     import_id: int,
     payload: ReceiptConfirmPayload,
     user: User = Depends(require_receipt_ai),
-    local_db: Session = Depends(get_local_db)
+    shared_db: Session = Depends(get_db),
+    master_db: Session = Depends(get_master_db),
 ):
     """
     Human verification confirmation step!
@@ -232,10 +190,12 @@ def confirm_and_import(
     - Writes audit log
     Rolls back cleanly on any failure.
     """
-    result = execute_atomic_receipt_confirmation(
+    _set_receipt_tenant(shared_db, user)
+    result = confirm_shared_receipt(
+        db=shared_db,
         import_id=import_id,
         user_email=user.email,
-        confirmation_payload=payload.model_dump(),
-        local_db=local_db
+        payload=payload.model_dump(),
+        master_db=master_db,
     )
     return result

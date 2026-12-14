@@ -1,0 +1,5 @@
+# Optional local Chronos-2 inference. Install into the API environment when
+# FORECAST_ENGINE=chronos2 is selected.
+chronos-forecasting>=2.0,<3.0
+pandas>=2.2.3
+pyarrow>=18.0.0

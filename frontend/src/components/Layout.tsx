@@ -35,7 +35,7 @@ interface NavLinkItem {
 const allLinks: NavLinkItem[] = [
   { key: 'dashboard', label: 'Overview', icon: BarChart3 },
   { key: 'products', label: 'Products & Master Catalog', icon: Package },
-  { key: 'receipts', label: 'AI Receipt Scanner', icon: Receipt, receiptAi: true },
+  { key: 'receipts', label: 'Receipt Intake', icon: Receipt, receiptAi: true },
   { key: 'reorders', label: 'Reorder Replenishment', icon: ShoppingCart },
   { key: 'inventory', label: 'Inventory & Batches', icon: Warehouse },
   { key: 'checkout', label: 'POS Checkout', icon: ShoppingCart },

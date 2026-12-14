@@ -41,10 +41,10 @@ def upgrade() -> None:
         op.create_check_constraint("ck_users_supported_role", "users", "role IN ('admin', 'business_owner', 'associate')")
     op.execute(sa.text("DELETE FROM roles WHERE name NOT IN ('admin', 'business_owner', 'associate')"))
     op.execute(sa.text("""
-        INSERT INTO roles(name, description) VALUES
-          ('admin', 'Administrator application role'),
-          ('business_owner', 'Business Owner application role'),
-          ('associate', 'Associate application role')
+        INSERT INTO roles(id, name, description) VALUES
+          (gen_random_uuid()::text, 'admin', 'Administrator application role'),
+          (gen_random_uuid()::text, 'business_owner', 'Business Owner application role'),
+          (gen_random_uuid()::text, 'associate', 'Associate application role')
         ON CONFLICT (name) DO NOTHING
     """))
     if "user_permissions" not in inspect(bind).get_table_names():

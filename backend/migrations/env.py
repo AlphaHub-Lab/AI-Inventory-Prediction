@@ -5,7 +5,9 @@ from app.db import Base, _sqlalchemy_database_url
 import app.models  # noqa: F401 - register model metadata
 
 config = context.config
-config.set_main_option("sqlalchemy.url", _sqlalchemy_database_url(get_settings().database_url))
+settings = get_settings()
+migration_url = settings.migration_database_url.get_secret_value() if settings.migration_database_url else settings.database_url
+config.set_main_option("sqlalchemy.url", _sqlalchemy_database_url(migration_url))
 if config.config_file_name:
     fileConfig(config.config_file_name)
 target_metadata = Base.metadata

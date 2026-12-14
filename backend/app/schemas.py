@@ -99,7 +99,7 @@ class SupplierInput(BaseModel):
 
 
 class SupplierRead(SupplierInput, ORMModel):
-    id: int
+    id: str
 
 
 class CategoryInput(BaseModel):
@@ -131,7 +131,7 @@ class ProductInput(BaseModel):
     category_id: int
     unit: str = "unit"
     price: float = Field(gt=0)
-    supplier_id: int
+    supplier_id: str
     manufacturing_date: date | None = None
     expiry_date: date | None = None
     current_stock: int = Field(ge=0)
@@ -139,6 +139,7 @@ class ProductInput(BaseModel):
     maximum_stock: int = Field(ge=0)
     reorder_point: int = Field(ge=0)
     safety_stock: int = Field(ge=0)
+    target_service_level: float = Field(default=0.95, ge=0.5, le=0.999)
     lead_time_days: int = Field(default=3, ge=0)
     status: str = "active"
     is_weight_based: bool = False
@@ -275,13 +276,24 @@ class POItemInput(BaseModel):
 
 
 class PurchaseOrderInput(BaseModel):
-    supplier_id: int
+    supplier_id: str
     expected_delivery: date | None = None
     items: list[POItemInput] = Field(min_length=1)
 
 
 class StatusUpdate(BaseModel):
-    status: str = Field(pattern="^(draft|approved|ordered|received|cancelled)$")
+    status: str = Field(pattern="^(draft|approved|ordered|cancelled)$")
+
+
+class POReceiveLine(BaseModel):
+    item_id: str = Field(min_length=1, max_length=64)
+    received_quantity: int = Field(gt=0)
+    lot_number: str = Field(min_length=1, max_length=80)
+    expiry_date: date | None = None
+
+
+class POReceiveInput(BaseModel):
+    items: list[POReceiveLine] = Field(min_length=1)
 
 
 class ChatRequest(BaseModel):
@@ -306,7 +318,7 @@ class BatchInput(BaseModel):
 
 
 class BulkBatchInput(BaseModel):
-    batches: list[BatchInput] = Field(min_length=1)
+    batches: list[BatchInput] = Field(min_length=1, max_length=100)
 
 
 class ConvertReordersInput(BaseModel):

@@ -1,7 +1,7 @@
 """
 Administrator Multi-Tenant Management Router
 Handles:
-- Dynamic business provisioning with dedicated physical PostgreSQL local database
+- Business provisioning in shared or dedicated PostgreSQL topology
 - Master catalog inspection across all 5 business types (medical, grocery, restaurant, stationery, dairy)
 - Database registry monitoring
 - Central audit logs
@@ -15,9 +15,9 @@ from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from ..database_manager import get_admin_session, get_master_session, provision_new_business_database
+from ..database_manager import get_admin_session, get_master_session, is_single_database_mode, master_database_name_for, provision_new_business_database
 from ..dependencies import get_admin_db, get_current_user, require_roles
-from ..models import AuditLog, Business, DatabaseRegistry, User
+from ..models import AuditLog, Business, Category, DatabaseRegistry, Supplier, User
 from ..security import hash_password
 from ..rate_limit import limiter
 
@@ -39,7 +39,7 @@ class BusinessCreateExtended(BaseModel):
 
 @router.post("/businesses", status_code=201)
 @limiter.limit("5/minute")
-def create_business_with_dedicated_database(
+def create_business_workspace(
     request: Request,
     body: BusinessCreateExtended,
     user: User = Depends(require_roles("admin")),
@@ -47,19 +47,16 @@ def create_business_with_dedicated_database(
 ):
     """
     Administrator creates a new business.
-    Workflow:
-    Business -> Select business_type -> Select corresponding master database ->
-    CREATE DEDICATED PHYSICAL LOCAL DATABASE (local_business_<id>) on PostgreSQL server ->
-    Apply full 19-table schema & default supplier -> Register in database_registry ->
-    Create Business Owner account.
+    Shared mode creates tenant-keyed workspace records without requiring CREATE DATABASE.
+    Dedicated mode provisions a physical per-business operational database.
     """
     if admin_db.query(User).filter_by(email=body.owner_email).first():
         raise HTTPException(409, "An account with this owner email already exists.")
 
     b_type = body.business_type.lower().strip()
-    master_db_name = f"master_{b_type}"
+    master_db_name = master_database_name_for(b_type)
 
-    # 1. Insert into admin_db.businesses
+    # 1. Insert the workspace in the application database.
     business = Business(
         name=body.name.strip(),
         owner_email=body.owner_email,
@@ -70,20 +67,20 @@ def create_business_with_dedicated_database(
     admin_db.add(business)
     admin_db.flush()
 
-    local_db_name = f"local_business_{business.id}"
-    business.local_database_name = local_db_name
-
-    # 2. Physically create and provision local database on PostgreSQL cluster
-    try:
-        provision_new_business_database(
-            business_id=business.id,
-            business_type=b_type,
-            business_name=business.name,
-            owner_email=business.owner_email
-        )
-    except Exception as e:
-        admin_db.rollback()
-        raise HTTPException(500, f"Failed to provision physical local database '{local_db_name}': {str(e)}")
+    local_db_name = None
+    if not is_single_database_mode():
+        local_db_name = f"local_business_{business.id}"
+        business.local_database_name = local_db_name
+        try:
+            provision_new_business_database(
+                business_id=business.id,
+                business_type=b_type,
+                business_name=business.name,
+                owner_email=business.owner_email
+            )
+        except Exception as e:
+            admin_db.rollback()
+            raise HTTPException(503, f"Failed to provision isolated local database '{local_db_name}'. Check database topology and CREATE DATABASE privileges.") from e
 
     # 3. Create Business Owner account
     owner = User(
@@ -95,15 +92,18 @@ def create_business_with_dedicated_database(
         is_active=True
     )
     admin_db.add(owner)
+    admin_db.add(Category(name="General", is_grocery=b_type == "grocery", business_id=business.id))
+    admin_db.add(Supplier(name="Default Supplier", email=body.owner_email, business_id=business.id))
 
-    # 4. Register in database_registry
-    admin_db.add(DatabaseRegistry(
-        database_name=local_db_name,
-        database_type="local",
-        business_type=b_type,
-        business_id=business.id,
-        status="active"
-    ))
+    # 4. Register a physical database only when using dedicated topology.
+    if local_db_name:
+        admin_db.add(DatabaseRegistry(
+            database_name=local_db_name,
+            database_type="local",
+            business_type=b_type,
+            business_id=business.id,
+            status="active"
+        ))
 
     # 5. Record central audit log
     admin_db.add(AuditLog(
@@ -123,7 +123,7 @@ def create_business_with_dedicated_database(
     admin_db.commit()
 
     return {
-        "message": f"Business '{business.name}' created with physical database '{local_db_name}'.",
+        "message": f"Business '{business.name}' created in the shared application database." if is_single_database_mode() else f"Business '{business.name}' created with physical database '{local_db_name}'.",
         "id": business.id,
         "name": business.name,
         "business_type": business.business_type,

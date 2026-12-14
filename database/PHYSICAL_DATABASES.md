@@ -19,10 +19,12 @@ The design creates one `local_business_<business_id>` database per business. The
 
 ## Backend status and limitations
 
-The backend `.env` points to `admin_db`, and Alembic migrations there are at `0007_database_registry`. Business, inventory, and transaction API data routing to `master_*` and `local_business_*` is not yet implemented; the existing API still uses the central application models. Do not treat the physical master/local databases as fully wired into application workflows until that routing and per-business database provisioning are implemented.
+The backend runtime connects to database `postgres` with `DATABASE_TOPOLOGY=auto`, which selects shared-database mode. This differs from the older configuration described in the table above; the presence of physical `admin_db` and `master_*` databases does not mean application traffic is routed to `admin_db`. Business provisioning and core inventory APIs use the tenant-keyed shared application models. Master catalog reads route to their per-type `master_*` database.
+
+Receipt intake, imported store products, and the reorder basket use tenant-scoped shared models. Migrations `0013_shared_receipts_purchases` and `0014_shared_reorder_basket` are applied to the live `postgres` application database (current Alembic revision `0014_shared_reorder_basket`). The runtime login is a non-superuser with `NOBYPASSRLS`; an unscoped query to the RLS-forced `products` and `reorder_basket_items` tables returned no rows. Read-only access to the `catalog` schema is granted in all five `master_*` databases; `master_grocery` connectivity was verified with 106 catalog products. Shared-mode API startup skips automatic DDL and seeding; use the separate migration URL for schema upgrades.
 
 The older `database/migrations/*.sql` files bootstrap the former schema-per-type layout inside the single `postgres` database. They are not the provisioning mechanism for the physical database layout above. Those legacy schemas remain in `postgres` and were left intact to avoid deleting existing catalog or store data.
 
 ## Connection configuration
 
-Keep the backend connection string in the ignored project `.env` file as `DATABASE_URL`, targeting `admin_db` through the Supabase session pooler. Use the separate target database name only for trusted backend connections. Never expose database credentials in frontend code, logs, or source control.
+Keep the runtime connection in the ignored project `.env` file as `DATABASE_URL`, targeting `postgres` through the Supabase session pooler with the restricted `stockwise_app.<project-ref>` role. `MIGRATION_DATABASE_URL` holds the owner/admin connection for explicit Alembic commands only; never expose it to the running API. Never expose database credentials in frontend code, logs, or source control.

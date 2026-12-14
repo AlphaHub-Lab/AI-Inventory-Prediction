@@ -26,7 +26,7 @@ type Category = {
   minimum_weight_g?: number
   maximum_weight_g?: number
 }
-type Supplier = { id: number; name: string }
+type Supplier = { id: string; name: string }
 
 export default function ProductsPage() {
   const [products, setProducts] = useState<Product[]>([])
@@ -35,6 +35,7 @@ export default function ProductsPage() {
   const [query, setQuery] = useState('')
   const [showProductForm, setShowProductForm] = useState(false)
   const [showBatchModal, setShowBatchModal] = useState(false)
+  const [batchLineCount, setBatchLineCount] = useState(1)
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null)
   const [productBatches, setProductBatches] = useState<InventoryBatch[]>([])
   const [loadingProducts, setLoadingProducts] = useState(true)
@@ -55,7 +56,7 @@ export default function ProductsPage() {
   const [importPurchasePrice, setImportPurchasePrice] = useState<number>(75)
   const [importStock, setImportStock] = useState<number>(20)
   const [importReorderLevel, setImportReorderLevel] = useState<number>(10)
-  const [importSupplierId, setImportSupplierId] = useState<number | undefined>(undefined)
+  const [importSupplierId, setImportSupplierId] = useState<string | undefined>(undefined)
 
   const selectedCategory = categories.find((c) => String(c.id) === categoryId) || categories[0]
 
@@ -145,7 +146,7 @@ export default function ProductsPage() {
     const body = {
       name: String(form.get('name')),
       category_id: Number(form.get('category')),
-      supplier_id: Number(form.get('supplier')),
+      supplier_id: String(form.get('supplier')),
       price: Number(form.get('price')),
       minimum_stock: Number(form.get('minimum') ?? form.get('reorder')),
       maximum_stock: Number(form.get('maximum') ?? form.get('reorder')),
@@ -187,18 +188,19 @@ export default function ProductsPage() {
     event.preventDefault()
     setError('')
     const form = new FormData(event.currentTarget)
-    const productId = Number(form.get('product_id'))
-    const body = {
-      product_id: productId,
-      lot_number: String(form.get('lot_number')),
-      quantity: Number(form.get('quantity')),
-      received_date: String(form.get('received_date') || new Date().toISOString().slice(0, 10)),
-      expiry_date: form.get('expiry_date') ? String(form.get('expiry_date')) : null
-    }
+    const batches = Array.from({ length: batchLineCount }, (_, index) => ({
+      product_id: Number(form.get(`product_id_${index}`)),
+      lot_number: String(form.get(`lot_number_${index}`)),
+      quantity: Number(form.get(`quantity_${index}`)),
+      received_date: String(form.get(`received_date_${index}`) || new Date().toISOString().slice(0, 10)),
+      expiry_date: form.get(`expiry_date_${index}`) ? String(form.get(`expiry_date_${index}`)) : null
+    }))
+    const productId = batches[0]?.product_id
     try {
-      await api('/api/inventory/batches', { method: 'POST', body: JSON.stringify(body) })
+      await api('/api/inventory/batches', { method: 'POST', body: JSON.stringify({ batches }) })
       setShowBatchModal(false)
-      setSuccess(`Batch ${body.lot_number} received successfully. Stock updated.`)
+      setBatchLineCount(1)
+      setSuccess(`${batches.length} inventory batch(es) received successfully. Stock and batch history updated.`)
       load()
       if (selectedProduct && selectedProduct.id === productId) {
         openProductDetail(selectedProduct)
@@ -402,7 +404,7 @@ export default function ProductsPage() {
                 Assigned Supplier
                 <select
                   value={importSupplierId || ''}
-                  onChange={(e) => setImportSupplierId(Number(e.target.value))}
+                  onChange={(e) => setImportSupplierId(e.target.value || undefined)}
                 >
                   {suppliers.map((s) => (
                     <option key={s.id} value={s.id}>
@@ -683,40 +685,27 @@ export default function ProductsPage() {
         <div className="modal-backdrop">
           <div className="modal">
             <div className="modal-header">
-              <h2>Receive Inventory Batch</h2>
+              <h2>Receive Inventory Batches</h2>
               <button className="icon-button" onClick={() => setShowBatchModal(false)}>
                 <X size={17} />
               </button>
             </div>
             <form onSubmit={handleReceiveBatch}>
-              <label>
-                Product
-                <select name="product_id" required>
-                  {products.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.sku})
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Lot / Batch Number
-                <input name="lot_number" required placeholder="LOT-2026-001" />
-              </label>
-              <label>
-                Quantity
-                <input name="quantity" type="number" min="1" required />
-              </label>
-              <label>
-                Expiry Date
-                <input name="expiry_date" type="date" />
-              </label>
+              {Array.from({ length: batchLineCount }, (_, index) => <fieldset key={index} style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}>
+                <legend>Batch {index + 1}</legend>
+                <label>Product<select name={`product_id_${index}`} required defaultValue={selectedProduct?.id ?? products[0]?.id ?? ''}>{products.map((p) => <option key={p.id} value={p.id}>{p.name} ({p.sku})</option>)}</select></label>
+                <label>Lot / Batch Number<input name={`lot_number_${index}`} required placeholder="LOT-2026-001" /></label>
+                <label>Quantity<input name={`quantity_${index}`} type="number" min="1" required /></label>
+                <label>Received Date<input name={`received_date_${index}`} type="date" defaultValue={new Date().toISOString().slice(0, 10)} required /></label>
+                <label>Expiry Date<input name={`expiry_date_${index}`} type="date" /></label>
+              </fieldset>)}
+              <button type="button" className="secondary-button" disabled={batchLineCount >= 20} onClick={() => setBatchLineCount(count => Math.min(20, count + 1))}>Add another batch</button>
               <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
                 <button type="button" className="secondary-button" onClick={() => setShowBatchModal(false)}>
                   Cancel
                 </button>
                 <button type="submit" className="primary-button">
-                  Record Batch
+                  Record {batchLineCount > 1 ? `${batchLineCount} batches` : 'Batch'}
                 </button>
               </div>
             </form>

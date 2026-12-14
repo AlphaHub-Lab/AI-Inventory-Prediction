@@ -2,7 +2,6 @@ import React, { useEffect, useRef, useState } from 'react'
 import {
   AlertCircle,
   AlertTriangle,
-  Camera,
   CheckCircle2,
   Clock,
   Download,
@@ -42,7 +41,6 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
   const [items, setItems] = useState<ReceiptItem[]>([])
 
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const cameraInputRef = useRef<HTMLInputElement>(null)
 
   async function fetchReceipts() {
     setLoading(true)
@@ -67,9 +65,9 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
     try {
       const res = await api<ReceiptImport>(`/api/receipts/${id}`)
       setActiveImport(res)
-      setSupplierName(res.supplier_name || 'Vendor')
-      setInvoiceNumber(res.invoice_number || `INV-${res.id}`)
-      setInvoiceDate(res.invoice_date || new Date().toISOString().split('T')[0])
+      setSupplierName(res.supplier_name || '')
+      setInvoiceNumber(res.invoice_number || '')
+      setInvoiceDate(res.invoice_date || '')
       setItems(res.items || [])
       setActiveView('review')
     } catch (err) {
@@ -133,17 +131,18 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
     setItems((prev) => [
       ...prev,
       {
-        raw_product_name: 'New Item',
+        raw_product_name: '',
         quantity: 1,
         unit: 'unit',
-        purchase_price: 10,
-        mrp: 15,
-        gst_percentage: 5,
-        batch_number: `LOT-${Date.now().toString().slice(-6)}`,
+        purchase_price: 0,
+        selling_price: null,
+        mrp: null,
+        gst_percentage: null,
+        batch_number: null,
         expiry_date: null,
-        confidence_score: 100,
-        confidence_level: 'HIGH',
-        review_status: 'verified',
+        confidence_score: 0,
+        confidence_level: 'UNKNOWN',
+        review_status: 'pending',
         match_source: 'new_unmatched'
       }
     ])
@@ -151,6 +150,13 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
 
   async function handleConfirmImport() {
     if (!activeImport) return
+    if (supplierName.trim().length < 2) { setError('Enter the verified supplier name before confirming.'); return }
+    if (!invoiceNumber.trim()) { setError('Enter the verified invoice number before confirming.'); return }
+    if (!invoiceDate) { setError('Enter the invoice date before confirming.'); return }
+    if (items.some(item => item.raw_product_name.trim().length < 2)) { setError('Enter a product name for every line before confirming.'); return }
+    if (items.some(item => item.quantity <= 0)) { setError('Enter a quantity greater than zero for every line before confirming.'); return }
+    if (items.some(item => item.purchase_price <= 0)) { setError('Enter a verified unit cost greater than zero for every line before confirming.'); return }
+    if (items.some(item => item.match_source !== 'local' && !(Number(item.selling_price) > 0))) { setError('Enter a verified selling price for every item that will be added to the local catalog.'); return }
     setConfirming(true)
     setError(null)
 
@@ -200,10 +206,10 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
             <span className="p-2 rounded-lg bg-emerald-500/10 text-emerald-400 border border-emerald-500/20">
               <FileCheck2 size={22} />
             </span>
-            <h1 className="text-2xl font-bold tracking-tight text-white">AI Receipt & Invoice Ingestion Studio</h1>
+            <h1 className="text-2xl font-bold tracking-tight text-white">Receipt & Invoice Intake Studio</h1>
           </div>
           <p className="text-sm text-slate-400 mt-1">
-            Automated OCR extraction, Local/Master catalog fuzzy matching, human verification, and atomic inventory update.
+            Invoice text extraction, catalog matching, human review, and atomic inventory update.
           </p>
         </div>
 
@@ -280,7 +286,7 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
             <div className="space-y-1">
               <h3 className="text-lg font-semibold text-white">Upload Purchase Receipt or Supplier Invoice</h3>
               <p className="text-sm text-slate-400 max-w-md mx-auto">
-                Drag and drop your receipt image (JPG, PNG, WEBP) or PDF invoice here, or browse files from your device.
+                Upload a receipt image or scanned PDF for local OCR, or a CSV, Excel, JSON, or TXT invoice.
               </p>
             </div>
 
@@ -292,37 +298,14 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
                 className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-sm transition shadow-lg shadow-indigo-600/25 flex items-center gap-2"
               >
                 <FileText size={17} />
-                <span>{uploading ? 'Processing OCR…' : 'Select Invoice File'}</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => cameraInputRef.current?.click()}
-                disabled={uploading}
-                className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 font-medium text-sm transition flex items-center gap-2"
-              >
-                <Camera size={17} />
-                <span>Camera Capture</span>
+                <span>{uploading ? 'Parsing invoice…' : 'Select Invoice File'}</span>
               </button>
             </div>
 
             <input
               ref={fileInputRef}
               type="file"
-              accept=".jpg,.jpeg,.png,.webp,.pdf"
-              className="hidden"
-              onChange={(e) => {
-                if (e.target.files && e.target.files[0]) {
-                  handleFileUpload(e.target.files[0])
-                }
-              }}
-            />
-
-            <input
-              ref={cameraInputRef}
-              type="file"
-              accept="image/*"
-              capture="environment"
+              accept=".jpg,.jpeg,.png,.webp,.pdf,.csv,.xlsx,.xls,.txt,.json"
               className="hidden"
               onChange={(e) => {
                 if (e.target.files && e.target.files[0]) {
@@ -334,9 +317,7 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
             <div className="text-xs text-slate-500 flex items-center gap-3 pt-2">
               <span>Max file size: 15MB</span>
               <span>•</span>
-              <span>Magic byte verified</span>
-              <span>•</span>
-              <span>Encrypted server storage</span>
+              <span>Supported file types validated</span>
             </div>
           </div>
 
@@ -345,10 +326,10 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
             <div className="p-4 rounded-xl bg-slate-850 border border-slate-700/60">
               <div className="text-sm font-semibold text-white flex items-center gap-2">
                 <span className="p-1 rounded bg-indigo-500/20 text-indigo-400">1</span>
-                AI Text & Field Extraction
+                Text & Field Parsing
               </div>
               <p className="text-xs text-slate-400 mt-2">
-                The optical recognition pipeline extracts vendor details, invoice number, items, prices, taxes, and expiry dates without hallucination.
+                Images and scanned PDF pages use local Tesseract OCR. Review extracted supplier and line items before confirming; OCR may misread text. Scanned PDFs are limited to 10 pages.
               </p>
             </div>
 
@@ -399,6 +380,12 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
               <span>{confirming ? 'Executing Atomic Transaction…' : 'Confirm & Import into Inventory'}</span>
             </button>
           </div>
+
+          {items.length === 0 && (
+            <div role="status" className="p-4 rounded-xl bg-amber-950/40 border border-amber-500/30 text-sm text-amber-100">
+              No line items were extracted from this file. Add the verified invoice items manually before confirming the receipt.
+            </div>
+          )}
 
           {/* Header Metadata (Editable) */}
           <div className="p-5 rounded-xl bg-slate-850 border border-slate-700/60 space-y-4">
@@ -476,6 +463,7 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
                     <th className="py-3 px-3">Catalog Match</th>
                     <th className="py-3 px-3">Qty</th>
                     <th className="py-3 px-3">Unit Cost (₹)</th>
+                    <th className="py-3 px-3">Selling Price (₹)</th>
                     <th className="py-3 px-3">MRP (₹)</th>
                     <th className="py-3 px-3">GST %</th>
                     <th className="py-3 px-3">Batch & Expiry</th>
@@ -540,6 +528,19 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
                           />
                         </td>
 
+                        {/* Selling price for new local catalog products */}
+                        <td className="py-2.5 px-3 w-24">
+                          {item.match_source === 'local' ? <span className="text-xs text-slate-500">Catalog price</span> : <input
+                            type="number"
+                            min="0.01"
+                            step="0.01"
+                            value={item.selling_price ?? ''}
+                            onChange={(e) => updateItem(idx, 'selling_price', e.target.value ? Number(e.target.value) : null)}
+                            className="w-20 px-2 py-1 rounded bg-slate-900/80 border border-slate-700 text-white text-xs font-mono"
+                            placeholder="Required"
+                          />}
+                        </td>
+
                         {/* MRP */}
                         <td className="py-2.5 px-3 w-24">
                           <input
@@ -556,8 +557,8 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
                         <td className="py-2.5 px-3 w-20">
                           <input
                             type="number"
-                            value={item.gst_percentage}
-                            onChange={(e) => updateItem(idx, 'gst_percentage', Number(e.target.value))}
+                            value={item.gst_percentage ?? ''}
+                            onChange={(e) => updateItem(idx, 'gst_percentage', e.target.value ? Number(e.target.value) : null)}
                             className="w-16 px-2 py-1 rounded bg-slate-900/80 border border-slate-700 text-white text-xs font-mono"
                           />
                         </td>

@@ -71,7 +71,12 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
   }
 
   if (loading && !data) return <LoadingState label="Loading business overview…" />
-  if (error && !data) return <div className="error-state">{error}</div>
+  if (error && !data) return (
+    <div className="error-state" role="alert">
+      <span>{error}</span>
+      <button className="secondary-button" onClick={() => void loadData(daysFilter, selectedCategory)}>Retry</button>
+    </div>
+  )
   if (!data) return null
 
   const k = data.kpis

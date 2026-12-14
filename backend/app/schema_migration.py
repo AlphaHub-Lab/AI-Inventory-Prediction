@@ -125,6 +125,7 @@ PG_COLUMN_UPDATES = [
     "ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS cost_price NUMERIC(12,2) DEFAULT 0;",
     "ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS manufacturing_date DATE;",
     "ALTER TABLE inventory_batches ADD COLUMN IF NOT EXISTS status VARCHAR(50) DEFAULT 'active';",
+    "ALTER TABLE inventory_batches ALTER COLUMN lot_number DROP NOT NULL;",
     "ALTER TABLE inventory_batches ALTER COLUMN received_date SET DEFAULT CURRENT_DATE;",
     "ALTER TABLE inventory_batches ALTER COLUMN received_date DROP NOT NULL;",
     "ALTER TABLE inventory_batches ALTER COLUMN created_at SET DEFAULT NOW();",
@@ -343,6 +344,8 @@ def _run_sql_isolated(engine: Engine, stmt: str, desc: str = "") -> bool:
     """Execute a single SQL statement in an isolated transaction so failures never abort subsequent statements."""
     try:
         with engine.begin() as conn:
+            if engine.dialect.name.lower() == "postgresql":
+                conn.execute(text("SELECT set_config('app.super_admin', 'true', true)"))
             conn.execute(text(stmt))
         return True
     except Exception as exc:
@@ -396,6 +399,7 @@ def ensure_schema_compatibility(engine: Engine, is_local_db: bool = False) -> No
         for dbname, dbtype, btype in reg_names:
             try:
                 with engine.begin() as conn:
+                    conn.execute(text("SELECT set_config('app.super_admin', 'true', true)"))
                     conn.execute(text("""
                         INSERT INTO database_registry (database_name, database_type, business_type, status, created_at)
                         VALUES (:dbname, :dbtype, :btype, 'active', NOW())
@@ -515,6 +519,8 @@ def ensure_schema_compatibility(engine: Engine, is_local_db: bool = False) -> No
     for role_name in ["admin", "business_owner", "associate"]:
         try:
             with engine.begin() as conn:
+                if dialect_name == "postgresql":
+                    conn.execute(text("SELECT set_config('app.super_admin', 'true', true)"))
                 role_id = str(uuid.uuid4())
                 if dialect_name == "postgresql":
                     conn.execute(text("""
@@ -532,6 +538,8 @@ def ensure_schema_compatibility(engine: Engine, is_local_db: bool = False) -> No
     # 9. Ensure at least one active Super Administrator user exists
     try:
         with engine.begin() as conn:
+            if dialect_name == "postgresql":
+                conn.execute(text("SELECT set_config('app.super_admin', 'true', true)"))
             admin_exists = conn.execute(text("SELECT 1 FROM users WHERE role = 'admin' LIMIT 1")).fetchone()
             if not admin_exists:
                 admin_pw = hash_password("Admin123!")
@@ -549,23 +557,6 @@ def ensure_schema_compatibility(engine: Engine, is_local_db: bool = False) -> No
                     """), {"id": admin_id, "pw": admin_pw})
     except Exception as exc:
         logger.warning("Admin user seed warning: %s", exc)
-
-    # 10. Stamp alembic_version to head if alembic table exists
-    if dialect_name == "postgresql":
-        _run_sql_isolated(engine, """
-            CREATE TABLE IF NOT EXISTS alembic_version (
-                version_num VARCHAR(32) NOT NULL PRIMARY KEY
-            );
-        """, "create_alembic_version")
-        try:
-            with engine.begin() as conn:
-                current_rev = conn.execute(text("SELECT version_num FROM alembic_version LIMIT 1")).scalar()
-                if not current_rev:
-                    conn.execute(text("INSERT INTO alembic_version (version_num) VALUES ('0008_checkout_business_details');"))
-                else:
-                    conn.execute(text("UPDATE alembic_version SET version_num = '0008_checkout_business_details';"))
-        except Exception as exc:
-            logger.warning("Alembic version stamp notice: %s", exc)
 
     logger.info("Database schema compatibility check completed successfully.")
 

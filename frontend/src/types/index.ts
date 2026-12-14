@@ -1,17 +1,17 @@
 export type User = {
-  id: number
+  id: string
   email: string
   full_name: string
   role: 'admin' | 'business_owner' | 'associate'
   is_active: boolean
-  business_id?: number | null
+  business_id?: string | null
   business_name?: string | null
   business_type?: 'medical' | 'grocery' | 'restaurant' | 'food' | 'stationery' | 'dairy' | 'clothing' | 'others' | string | null
   permissions?: string[]
 }
 
 export type InventoryBatch = {
-  id: number
+  id: string
   product_id: number
   product_name?: string
   lot_number: string
@@ -32,7 +32,7 @@ export type Product = {
   category?: string
   subcategory?: string
   category_is_grocery?: boolean
-  supplier_id?: number
+  supplier_id?: string
   supplier_name?: string
   price: number
   selling_price?: number
@@ -44,6 +44,7 @@ export type Product = {
   reorder_point: number
   reorder_level?: number
   safety_stock?: number
+  target_service_level?: number
   lead_time_days?: number
   expiry_date?: string | null
   unit: string
@@ -95,8 +96,9 @@ export type ReceiptItem = {
   barcode?: string | null
   serial_number?: string | null
   purchase_price: number
+  selling_price?: number | null
   mrp?: number | null
-  gst_percentage: number
+  gst_percentage?: number | null
   batch_number?: string | null
   expiry_date?: string | null
   confidence_score: number
@@ -157,7 +159,7 @@ export type ReorderItem = {
   purchase_price?: number
   previous_price?: number
   selling_price?: number
-  supplier_id?: number | null
+  supplier_id?: string | null
   supplier_name?: string | null
   last_order_quantity?: number
   last_order_date?: string | null
@@ -193,7 +195,7 @@ export type PendingReorderItem = {
   barcode?: string | null
   category?: string | null
   brand?: string | null
-  supplier_id?: number
+  supplier_id?: string | null
   supplier_name: string
   current_stock: number
   reorder_level: number
@@ -262,7 +264,7 @@ export type ReorderOverview = {
   completed_reorders: {
     id: number
     po_number: string
-    supplier_id?: number
+    supplier_id?: string
     supplier_name: string
     status: string
     total_amount: number
@@ -332,12 +334,12 @@ export type WholesalerDocResponse = {
 }
 
 export type AssociateUser = {
-  id: number
+  id: string
   full_name: string
   email: string
   is_active: boolean
   role: string
-  business_id: number
+  business_id: string
   created_at?: string | null
   permissions: string[]
 }

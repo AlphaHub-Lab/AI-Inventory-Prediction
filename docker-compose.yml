@@ -5,22 +5,51 @@ services:
       POSTGRES_DB: inventory
       POSTGRES_USER: inventory
       POSTGRES_PASSWORD: inventory
+      APP_DATABASE_PASSWORD: ${APP_DATABASE_PASSWORD:-inventory_app_dev_only}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U inventory -d inventory"]
       interval: 5s
       timeout: 5s
       retries: 10
+    ports:
+      - "127.0.0.1:5432:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
+      - ./database/init:/docker-entrypoint-initdb.d:ro
   backend:
     build: ./backend
     env_file: .env
     environment:
-      DATABASE_URL: postgresql+psycopg://inventory:inventory@db:5432/inventory
+      DATABASE_URL: postgresql+psycopg://inventory_app:${APP_DATABASE_PASSWORD:-inventory_app_dev_only}@db:5432/inventory
+      DATABASE_TOPOLOGY: dedicated
+      SKIP_ALEMBIC_STARTUP: "0"
+      STOCKWISE_MODEL_DIR: /workspace/model-artifacts
+      HF_HOME: /workspace/hf-cache
     depends_on:
       db:
         condition: service_healthy
     ports: ["8000:8000"]
+    volumes:
+      - ./ml/artifacts:/workspace/model-artifacts:ro
+      - ./.hf_cache:/workspace/hf-cache
+  forecast-scheduler:
+    build: ./backend
+    env_file: .env
+    environment:
+      DATABASE_URL: ${SCHEDULER_DATABASE_URL:-postgresql+psycopg://inventory_app:${APP_DATABASE_PASSWORD:-inventory_app_dev_only}@db:5432/inventory}
+      DATABASE_TOPOLOGY: ${DATABASE_TOPOLOGY:-dedicated}
+      SKIP_ALEMBIC_STARTUP: "1"
+      STOCKWISE_MODEL_DIR: /workspace/model-artifacts
+      HF_HOME: /workspace/hf-cache
+      FORECAST_ENGINE: ${SCHEDULED_FORECAST_ENGINE:-auto}
+    command: ["python", "-m", "app.jobs.scheduled_forecasts"]
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes:
+      - ./ml/artifacts:/workspace/model-artifacts:ro
+      - ./.hf_cache:/workspace/hf-cache
   frontend:
     build: ./frontend
     depends_on: [backend]

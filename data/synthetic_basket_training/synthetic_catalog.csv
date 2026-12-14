@@ -1,0 +1,170 @@
+Product_ID,Product_Name,Category,Supplier,Quantity_in_Stock,Reorder_Level,Selling_Price_INR,record_origin
+GROC-0001,Instant food products,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0002,UHT-milk,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0003,abrasive cleaner,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0004,artif. sweetener,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0005,baby cosmetics,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0006,baby food,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0007,bags,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0008,baking powder,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0009,bathroom cleaner,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0010,beef,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0011,berries,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0012,beverages,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0013,bottled beer,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0014,bottled water,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0015,brandy,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0016,brown bread,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0017,butter,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0018,butter milk,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0019,cake bar,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0020,candles,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0021,candy,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0022,canned beer,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0023,canned fish,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0024,canned fruit,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0025,canned vegetables,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0026,cat food,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0027,cereals,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0028,chewing gum,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0029,chicken,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0030,chocolate,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0031,chocolate marshmallow,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0032,citrus fruit,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0033,cleaner,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0034,cling film/bags,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0035,cocoa drinks,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0036,coffee,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0037,condensed milk,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0038,cooking chocolate,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0039,cookware,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0040,cream,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0041,cream cheese,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0042,curd,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0043,curd cheese,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0044,decalcifier,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0045,dental care,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0046,dessert,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0047,detergent,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0048,dish cleaner,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0049,dishes,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0050,dog food,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0051,domestic eggs,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0052,female sanitary products,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0053,finished products,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0054,fish,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0055,flour,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0056,flower (seeds),Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0057,flower soil/fertilizer,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0058,frankfurter,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0059,frozen chicken,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0060,frozen dessert,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0061,frozen fish,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0062,frozen fruits,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0063,frozen meals,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0064,frozen potato products,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0065,frozen vegetables,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0066,fruit/vegetable juice,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0067,grapes,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0068,hair spray,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0069,ham,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0070,hamburger meat,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0071,hard cheese,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0072,herbs,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0073,honey,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0074,house keeping products,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0075,hygiene articles,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0076,ice cream,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0077,instant coffee,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0078,jam,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0079,ketchup,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0080,kitchen towels,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0081,kitchen utensil,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0082,light bulbs,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0083,liqueur,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0084,liquor,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0085,liquor (appetizer),Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0086,liver loaf,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0087,long life bakery product,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0088,make up remover,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0089,male cosmetics,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0090,margarine,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0091,mayonnaise,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0092,meat,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0093,meat spreads,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0094,misc. beverages,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0095,mustard,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0096,napkins,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0097,newspapers,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0098,nut snack,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0099,nuts/prunes,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0100,oil,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0101,onions,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0102,organic products,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0103,organic sausage,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0104,other vegetables,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0105,packaged fruit/vegetables,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0106,pasta,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0107,pastry,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0108,pet care,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0109,photo/film,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0110,pickled vegetables,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0111,pip fruit,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0112,popcorn,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0113,pork,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0114,potato products,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0115,potted plants,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0116,preservation products,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0117,processed cheese,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0118,prosecco,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0119,pudding powder,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0120,ready soups,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0121,red/blush wine,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0122,rice,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0123,roll products,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0124,rolls/buns,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0125,root vegetables,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0126,rubbing alcohol,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0127,rum,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0128,salad dressing,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0129,salt,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0130,salty snack,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0131,sauces,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0132,sausage,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0133,seasonal products,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0134,semi-finished bread,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0135,shopping bags,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0136,skin care,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0137,sliced cheese,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0138,snack products,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0139,soap,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0140,soda,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0141,soft cheese,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0142,softener,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0143,sound storage medium,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0144,soups,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0145,sparkling wine,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0146,specialty bar,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0147,specialty cheese,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0148,specialty chocolate,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0149,specialty fat,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0150,specialty vegetables,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0151,spices,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0152,spread cheese,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0153,sugar,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0154,sweet spreads,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0155,syrup,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0156,tea,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0157,tidbits,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0158,toilet cleaner,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0159,tropical fruit,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0160,turkey,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0161,vinegar,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0162,waffles,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0163,whipped/sour cream,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0164,whisky,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0165,white bread,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0166,white wine,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0167,whole milk,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0168,yogurt,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder
+GROC-0169,zwieback,Synthetic Grocery,Synthetic basket supplier,0,0,100.0,synthetic_placeholder

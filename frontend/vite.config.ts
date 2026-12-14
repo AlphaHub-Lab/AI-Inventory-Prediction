@@ -4,7 +4,8 @@ import react from '@vitejs/plugin-react'
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, '.')
-  const backendTarget = env.BACKEND_URL || env.VITE_API_URL || 'http://127.0.0.1:8000'
+  const runtimeEnv = (globalThis as typeof globalThis & { process?: { env?: Record<string, string | undefined> } }).process?.env || {}
+  const backendTarget = env.BACKEND_URL || runtimeEnv.BACKEND_URL || env.VITE_API_URL || runtimeEnv.VITE_API_URL || 'http://127.0.0.1:8000'
   const apiProxy = {
     '/api': { target: backendTarget, changeOrigin: true },
     '/health': { target: backendTarget, changeOrigin: true },
@@ -19,7 +20,8 @@ export default defineConfig(({ mode }) => {
     preview: { proxy: apiProxy },
     test: {
       environment: 'jsdom',
-      setupFiles: './src/test-setup.ts'
+      setupFiles: './src/test-setup.ts',
+      include: ['src/**/*.test.{ts,tsx}']
     }
   } as any
 })
