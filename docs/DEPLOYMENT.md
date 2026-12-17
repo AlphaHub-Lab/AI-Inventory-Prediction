@@ -10,6 +10,14 @@ Compose runs PostgreSQL, the API, the frontend, and a separate daily forecast sc
 
 The API runtime uses `DATABASE_URL` with a non-superuser `NOBYPASSRLS` role. For Supabase's shared pooler, the username format is `<role>.<project-ref>`. The scheduler uses `SCHEDULER_DATABASE_URL` when set. Explicit Alembic commands can use `MIGRATION_DATABASE_URL` with an owner/admin connection; do not expose that variable to the runtime deployment. The scheduler sets its service context to enumerate active businesses, then applies each business ID to its forecast session.
 
+## Netlify frontend with hosted FastAPI backend
+
+Netlify deploys the Vite frontend from `frontend/`. The existing FastAPI backend is Python and cannot run directly in Netlify's Node.js server runtime. `render.yaml` defines a Render Python web service for the API; connect the repository to Render as a Blueprint and apply the file. Its initial `free` plan is for validation and sleeps after 15 minutes without traffic, so the first request after idle can take about a minute. Upgrade the API service to an always-on plan before relying on it for production use.
+
+When creating the Render service, provide `DATABASE_URL` using the restricted runtime database role and `CORS_ORIGINS` using the exact Netlify site origin (for example, `https://your-site.netlify.app`). Render generates `SECRET_KEY`. Do not add `MIGRATION_DATABASE_URL` to the runtime service. From a trusted shell with the project dependencies installed, apply migrations with the privileged connection and provision the first admin as described below.
+
+After Render deploys, check `https://<render-service>.onrender.com/health`. In the Netlify site's environment variables, set `VITE_API_URL` to `https://<render-service>.onrender.com` without a trailing slash, make it available to Builds, and trigger a new frontend deploy. The browser then calls the Render API directly; `vercel.json` is not used by Netlify.
+
 Configure `FORECAST_SCHEDULE_HOUR`, `FORECAST_SCHEDULE_TIMEZONE`, and `FORECAST_HORIZON_DAYS` to change the schedule. `SCHEDULED_FORECAST_ENGINE=auto` uses a trained XGBoost artifact when its optional runtime dependencies and artifact are available, then falls back to the seasonal baseline. Select `chronos2` or `timesfm25` only after installing the matching optional requirements and arranging model-weight caching and adequate compute for the scheduler container.
 
 To run a one-time generation, use `docker compose run --rm forecast-scheduler python -m app.jobs.scheduled_forecasts --once`. The run logs per-product failures and continues with other products. Forecast writes are upserted by product, forecast date, and model name.
