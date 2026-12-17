@@ -1,7 +1,6 @@
 {
   "name": "inventory-intelligence-web",
   "private": true,
-  "packageManager": "pnpm@10.34.6",
   "version": "1.0.0",
   "type": "module",
   "scripts": {
