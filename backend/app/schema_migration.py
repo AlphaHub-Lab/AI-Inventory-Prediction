@@ -6,6 +6,7 @@ never experience missing column or missing table runtime errors.
 """
 
 import logging
+import os
 import uuid
 from sqlalchemy import inspect, text
 from sqlalchemy.engine import Engine
@@ -535,26 +536,32 @@ def ensure_schema_compatibility(engine: Engine, is_local_db: bool = False) -> No
         except Exception as exc:
             logger.warning("Roles seeding warning: %s", exc)
 
-    # 9. Ensure at least one active Super Administrator user exists
+    # 9. Optionally bootstrap a Super Administrator from deployment secrets.
+    # Never provision a production administrator with a password committed to source.
     try:
-        with engine.begin() as conn:
-            if dialect_name == "postgresql":
-                conn.execute(text("SELECT set_config('app.super_admin', 'true', true)"))
-            admin_exists = conn.execute(text("SELECT 1 FROM users WHERE role = 'admin' LIMIT 1")).fetchone()
-            if not admin_exists:
-                admin_pw = hash_password("Admin123!")
-                admin_id = str(uuid.uuid4())
+        admin_email = os.getenv("BOOTSTRAP_ADMIN_EMAIL", "").strip().lower()
+        admin_password = os.getenv("BOOTSTRAP_ADMIN_PASSWORD", "")
+        admin_name = os.getenv("BOOTSTRAP_ADMIN_FULL_NAME", "System Administrator").strip() or "System Administrator"
+        if admin_email and admin_password:
+            with engine.begin() as conn:
                 if dialect_name == "postgresql":
-                    conn.execute(text("""
-                        INSERT INTO users (id, email, full_name, password_hash, role, is_active, created_at, updated_at)
-                        VALUES (:id, 'admin@inventory.example.com', 'System Administrator', :pw, 'admin', TRUE, NOW(), NOW())
-                        ON CONFLICT (email) DO NOTHING;
-                    """), {"id": admin_id, "pw": admin_pw})
-                else:
-                    conn.execute(text("""
-                        INSERT OR IGNORE INTO users (id, email, full_name, password_hash, role, is_active, created_at, updated_at)
-                        VALUES (:id, 'admin@inventory.example.com', 'System Administrator', :pw, 'admin', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                    """), {"id": admin_id, "pw": admin_pw})
+                    conn.execute(text("SELECT set_config('app.super_admin', 'true', true)"))
+                admin_exists = conn.execute(text("SELECT 1 FROM users WHERE role = 'admin' LIMIT 1")).fetchone()
+                email_exists = conn.execute(text("SELECT 1 FROM users WHERE lower(email) = :email LIMIT 1"), {"email": admin_email}).fetchone()
+                if not admin_exists and not email_exists:
+                    admin_id = str(uuid.uuid4())
+                    admin_pw = hash_password(admin_password)
+                    if dialect_name == "postgresql":
+                        conn.execute(text("""
+                            INSERT INTO users (id, email, full_name, password_hash, role, is_active, created_at, updated_at)
+                            VALUES (:id, :email, :name, :pw, 'admin', TRUE, NOW(), NOW())
+                            ON CONFLICT (email) DO NOTHING;
+                        """), {"id": admin_id, "email": admin_email, "name": admin_name, "pw": admin_pw})
+                    else:
+                        conn.execute(text("""
+                            INSERT OR IGNORE INTO users (id, email, full_name, password_hash, role, is_active, created_at, updated_at)
+                            VALUES (:id, :email, :name, :pw, 'admin', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                        """), {"id": admin_id, "email": admin_email, "name": admin_name, "pw": admin_pw})
     except Exception as exc:
         logger.warning("Admin user seed warning: %s", exc)
 

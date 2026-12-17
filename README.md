@@ -68,6 +68,8 @@ Open `http://localhost:5173`; API documentation is at `http://localhost:8000/doc
 
 Seed accounts:
 
+These credentials are for local demo seeding only. Do not use them in production. To provision a production administrator, follow [First administrator account](docs/DEPLOYMENT.md#first-administrator-account).
+
 | Role | Email | Password |
 | --- | --- | --- |
 | Administrator | `admin@inventory.example.com` | `Admin123!` |

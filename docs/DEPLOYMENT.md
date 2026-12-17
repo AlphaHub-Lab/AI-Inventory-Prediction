@@ -26,6 +26,10 @@ The daily scheduler logs retrospective accuracy after generation. The Model Eval
 
 API schema and interactive docs are available at `/docs` when the backend is running. For database topology, migrations, and row-level security, see [PHYSICAL_DATABASES.md](../database/PHYSICAL_DATABASES.md).
 
+## First administrator account
+
+Production deployments do not use the development demo accounts. After applying the database migrations, set `BOOTSTRAP_ADMIN_EMAIL`, `BOOTSTRAP_ADMIN_FULL_NAME`, and `BOOTSTRAP_ADMIN_PASSWORD` as temporary secrets in the backend environment, then run `python -m app.bootstrap_admin` from `backend`. The command creates the first administrator, or updates the password when that same administrator already exists. It refuses to create a second bootstrap administrator or promote an existing non-admin account. Remove the bootstrap password from the environment after provisioning; never commit it to Git.
+
 ## Validation commands
 
 ```powershell
