@@ -1,5 +1,6 @@
 const API_ROOT = import.meta.env.VITE_API_URL || ''
-const API_TIMEOUT_MS = 8_000
+// Render's free web service can need close to a minute to wake after inactivity.
+const API_TIMEOUT_MS = 65_000
 let desktopApiRoot: Promise<string> | undefined
 
 function apiRoot(): Promise<string> {
@@ -124,7 +125,7 @@ export async function apiResponse(path: string, init: RequestInit = {}): Promise
 
     if (!message && text) {
       if (text.includes('FUNCTION_INVOCATION_FAILED')) {
-        message = 'Serverless backend failed to start. Please verify DATABASE_URL and SECRET_KEY are configured in your Vercel Project Settings (Settings > Environment Variables).'
+        message = 'The backend failed to start. Please check the Render service logs and environment variables.'
       } else if (!text.includes('<html') && text.length < 250) {
         message = text
       }
@@ -136,7 +137,7 @@ export async function apiResponse(path: string, init: RequestInit = {}): Promise
         : response.status === 401
         ? 'Incorrect email or password.'
         : response.status === 500 || response.status === 503
-        ? 'Database connection error. Please verify DATABASE_URL is configured in your Vercel Project Settings.'
+        ? 'Database connection error. Please check the Render service DATABASE_URL configuration.'
         : `The request failed (${response.status}). Please try again.`
 
     throw new Error(message || fallback)
