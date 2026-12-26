@@ -1,4 +1,5 @@
-from datetime import date, timedelta
+from ..dates import business_today
+from datetime import timedelta
 from math import ceil, sqrt
 from statistics import NormalDist, stdev
 from sqlalchemy.orm import Session
@@ -9,11 +10,13 @@ from ..models import (ExpiryAlert, Product, PurchaseOrder,
                       PurchaseOrderItem, ReorderRecommendation, Sale, Supplier,
                       WastePrediction)
 
+_NOT_LOADED = object()
 
-def evaluate_expiry(db: Session, product: Product) -> ExpiryAlert | None:
+
+def evaluate_expiry(db: Session, product: Product, *, existing=_NOT_LOADED) -> ExpiryAlert | None:
     if not product.expiry_date:
         return None
-    remaining = (product.expiry_date - date.today()).days
+    remaining = (product.expiry_date - business_today()).days
     if remaining < 0:
         severity, action = "expired", "Remove from sale and record compliant disposal or donation."
     elif remaining <= 1:
@@ -24,18 +27,21 @@ def evaluate_expiry(db: Session, product: Product) -> ExpiryAlert | None:
         severity, action = "within_7_days", "Monitor closely and consider a promotion."
     else:
         return None
-    alert = db.query(ExpiryAlert).filter_by(product_id=product.id, expiry_date=product.expiry_date, status="open").first()
+    alert = (db.query(ExpiryAlert).filter_by(product_id=product.id, expiry_date=product.expiry_date, status="open").first()
+             if existing is _NOT_LOADED else existing)
     if not alert:
         alert = ExpiryAlert(business_id=product.business_id, product_id=product.id, severity=severity, expiry_date=product.expiry_date, recommendation=action)
         db.add(alert)
     return alert
 
 
-def evaluate_waste(db: Session, product: Product) -> WastePrediction | None:
+def evaluate_waste(db: Session, product: Product, *, velocity: float | None = None, existing=_NOT_LOADED) -> WastePrediction | None:
     if not product.expiry_date:
         return None
-    shelf_days = max(0, (product.expiry_date - date.today()).days)
-    demand = int(round(average_daily_sales(db, product.id) * shelf_days))
+    shelf_days = max(0, (product.expiry_date - business_today()).days)
+    if velocity is None:
+        velocity = average_daily_sales(db, product.id)
+    demand = int(round(velocity * shelf_days))
     stock_val = float(product.current_stock or 0)
     at_risk = max(0.0, stock_val - demand)
     if at_risk <= 0:
@@ -46,7 +52,8 @@ def evaluate_waste(db: Session, product: Product) -> WastePrediction | None:
         risk = "MEDIUM"
     action = {"LOW": "Continue monitoring sell-through.", "MEDIUM": "Promote or transfer stock to improve sell-through.", "HIGH": "Stop ordering; discount, prioritize selling, transfer, or donate if eligible."}[risk]
     estimated_val = round(float(at_risk) * float(product.price or 0), 2)
-    existing = db.query(WastePrediction).filter_by(product_id=product.id, calculated_for=date.today()).first()
+    if existing is _NOT_LOADED:
+        existing = db.query(WastePrediction).filter_by(product_id=product.id, calculated_for=business_today()).first()
     if existing:
         existing.risk_level, existing.units_at_risk, existing.estimated_value, existing.recommendation = risk, int(at_risk), estimated_val, action
         return existing
@@ -85,11 +92,11 @@ def build_reorder(db: Session, product: Product, *, commit: bool = True) -> Reor
     # Estimate demand variation only when every calendar day is represented.
     # A missing row is unknown data, not an inferred zero-sale day.
     history_days = 90
-    start_day = date.today() - timedelta(days=history_days - 1)
+    start_day = business_today() - timedelta(days=history_days - 1)
     rows = db.query(Sale.date, func.sum(Sale.quantity_sold)).filter(
         Sale.product_id == product.id,
         Sale.date >= start_day,
-        Sale.date <= date.today(),
+        Sale.date <= business_today(),
     ).group_by(Sale.date).all()
     daily_sales = {day: float(quantity or 0) for day, quantity in rows}
     observed_dates = [start_day + timedelta(days=i) for i in range(history_days)
@@ -143,13 +150,36 @@ def build_reorder(db: Session, product: Product, *, commit: bool = True) -> Reor
 
 
 def refresh_operational_insights(db: Session) -> None:
-    for product in db.query(Product).filter(Product.status == "active").all():
-        evaluate_expiry(db, product)
-        evaluate_waste(db, product)
-        if not product.is_weight_based and (product.reorder_point or 0) > 0:
-            incoming = _incoming_po_quantity(db, product.id)
-            if is_low_stock(int(product.current_stock or 0) + incoming, product.reorder_point, bool(product.is_weight_based)) or (
-                int(product.current_stock or 0) + incoming <= int(product.reorder_point)
-            ):
+    products = db.query(Product).filter(Product.status == "active").all()
+    today = business_today()
+    start = today - timedelta(days=27)
+    # Bound IN lists and preload shared inputs once per batch.
+    for offset in range(0, len(products), 500):
+        batch = products[offset:offset + 500]
+        ids = [product.id for product in batch]
+        alerts = {(row.product_id, row.expiry_date): row for row in db.query(ExpiryAlert).filter(
+            ExpiryAlert.product_id.in_(ids), ExpiryAlert.status == "open"
+        ).all()}
+        wastes = {row.product_id: row for row in db.query(WastePrediction).filter(
+            WastePrediction.product_id.in_(ids), WastePrediction.calculated_for == today
+        ).all()}
+        sales = {product_id: (quantity, first_day) for product_id, quantity, first_day in db.query(
+            Sale.product_id, func.sum(Sale.quantity_sold), func.min(Sale.date)
+        ).filter(Sale.product_id.in_(ids), Sale.date >= start, Sale.date <= today).group_by(Sale.product_id).all()}
+        incoming_rows = db.query(
+            PurchaseOrderItem.product_id,
+            func.sum(case((PurchaseOrderItem.quantity > func.coalesce(PurchaseOrderItem.received_quantity, 0),
+                           PurchaseOrderItem.quantity - func.coalesce(PurchaseOrderItem.received_quantity, 0)), else_=0))
+        ).join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.purchase_order_id).filter(
+            PurchaseOrderItem.product_id.in_(ids), PurchaseOrder.status.in_(["approved", "ordered", "partially_received"])
+        ).group_by(PurchaseOrderItem.product_id).all()
+        incoming_by_product = dict(incoming_rows)
+        for product in batch:
+            quantity, first_day = sales.get(product.id, (0, None))
+            velocity = float(quantity or 0) / max(1, (today - first_day).days + 1) if first_day else 0.0
+            evaluate_expiry(db, product, existing=alerts.get((product.id, product.expiry_date)))
+            evaluate_waste(db, product, velocity=velocity, existing=wastes.get(product.id))
+            incoming = int(incoming_by_product.get(product.id, 0) or 0)
+            if is_low_stock(int(product.current_stock or 0) + incoming, product.reorder_point, bool(product.is_weight_based)):
                 build_reorder(db, product, commit=False)
     db.commit()

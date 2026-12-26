@@ -32,7 +32,7 @@ export default function WholesalerModal({
   onConfirm
 }: WholesalerModalProps) {
   const fileInputRef = useRef<HTMLInputElement>(null)
-  const readyCount = data ? data.items.filter((i) => i.status === 'matched').length : 0
+  const readyCount = data ? data.items.filter((i) => i.status === 'matched' && Number.isFinite(i.quantity) && i.quantity > 0).length : 0
 
   return (
     <Modal
@@ -82,6 +82,8 @@ export default function WholesalerModal({
 
       {!data && (
         <div
+          role="button" tabIndex={0} aria-label="Choose delivery file"
+          onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); fileInputRef.current?.click() } }}
           onClick={() => fileInputRef.current?.click()}
           className="border-2 border-dashed border-slate-200 hover:border-blue-500 rounded-2xl p-8 text-center cursor-pointer bg-white hover:bg-slate-50 transition group"
         >

@@ -9,6 +9,7 @@ from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship, with_loader_criteria
 from sqlalchemy.orm.exc import DetachedInstanceError
 from .db import Base, apply_database_tenant_context
+from .dates import business_today
 
 logger = logging.getLogger("models")
 
@@ -314,7 +315,7 @@ class WastePrediction(BusinessScoped, Base, TimestampMixin):
     units_at_risk: Mapped[int] = mapped_column(Integer)
     estimated_value: Mapped[float] = mapped_column(Numeric(12, 2))
     recommendation: Mapped[str] = mapped_column(String(500))
-    calculated_for: Mapped[date] = mapped_column(Date, default=date.today)
+    calculated_for: Mapped[date] = mapped_column(Date, default=business_today)
 
 
 class ExpiryAlert(BusinessScoped, Base, TimestampMixin):

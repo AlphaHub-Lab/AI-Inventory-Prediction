@@ -1,3 +1,4 @@
+import { handleTabNavigation } from '../lib/tabNavigation'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
@@ -618,7 +619,7 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
         </button>
       </div>
 
-      <div className="flex border-b border-slate-200 overflow-x-auto space-x-2 [scrollbar-width:none]" role="tablist" aria-label="Reorder sections">
+      <div className="flex border-b border-slate-200 overflow-x-auto space-x-2 [scrollbar-width:none]" role="tablist" onKeyDown={handleTabNavigation} aria-label="Reorder sections">
         <button type="button" role="tab" id="tab-pending" aria-controls="panel-pending" aria-selected={activeTab === 'pending'} onClick={() => setActiveTab('pending')} className={tabClass('pending', 'border-indigo-500 text-indigo-400')}>
           <ShoppingCart size={15} /><span>Reorder Stock Table ({summary.total_reorders})</span>
         </button>

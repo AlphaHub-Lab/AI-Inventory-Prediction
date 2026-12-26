@@ -1,4 +1,5 @@
 """Deterministic development & demo data. Run with: python -m app.seed"""
+from .dates import business_today
 from datetime import date, timedelta
 from decimal import Decimal
 import logging
@@ -161,7 +162,7 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
         }
 
     # 7. Seed 30 demo products
-    today = date.today()
+    today = business_today()
     product_rows = []
     for index, (name, category_name, price, stock, reorder, maximum, shelf_life) in enumerate(PRODUCTS, start=1):
         product = db.query(Product).filter_by(sku=f"INV-{index:03d}", business_id=business.id).first()

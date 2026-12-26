@@ -1,3 +1,4 @@
+from ..dates import business_today
 from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from io import StringIO
@@ -11,12 +12,12 @@ import secrets
 import smtplib
 import uuid
 from email.message import EmailMessage
-from math import ceil, isfinite
+from math import ceil
 from decimal import Decimal, ROUND_HALF_UP
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
-from sqlalchemy import String, case, cast, func, or_, select, text, update
+from sqlalchemy import Numeric, String, case, cast, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 from ..config import cookie_params, get_settings, is_production_env
@@ -480,7 +481,7 @@ def admin_dashboard(
     db: Session = Depends(get_db),
     _: User = Depends(require_roles("admin")),
 ):
-    end = end or date.today()
+    end = end or business_today()
     start = start or (end - timedelta(days=30))
     if start > end:
         raise HTTPException(422, "Start date must be before end date")
@@ -494,8 +495,16 @@ def admin_dashboard(
         products_query = products_query.filter(Product.business_id == business_id)
     if category:
         products_query = products_query.join(Category).filter(Category.name == category)
-    products = products_query.all()
-    product_ids = [product.id for product in products]
+    product_ids = products_query.with_entities(Product.id).subquery()
+    product_scope = Product.id.in_(select(product_ids.c.id))
+    product_count, low_stock, inventory_value = products_query.with_entities(
+        func.count(Product.id),
+        func.coalesce(func.sum(case((
+            Product.is_weight_based.is_(False) & (Product.reorder_point > 0) &
+            (Product.current_stock * 5 < Product.reorder_point), 1
+        ), else_=0)), 0),
+        func.coalesce(func.sum(Product.current_stock * Product.price), 0),
+    ).one()
 
     sales_query = db.query(Sale).join(Product, Sale.product_id == Product.id).filter(Sale.date >= start, Sale.date <= end)
     if business_id is not None:
@@ -511,14 +520,13 @@ def admin_dashboard(
         category_rows = category_rows.filter(Category.name == category)
     category_rows = category_rows.group_by(Category.name).order_by(func.sum(Sale.revenue).desc()).all()
 
-    product_scope = Product.id.in_(product_ids) if product_ids else False
-    low_stock = sum(not product.is_weight_based and (product.reorder_point or 0) > 0 and float(product.current_stock or 0) * 5 < float(product.reorder_point or 0) for product in products)
     expected_demand = db.query(func.coalesce(func.sum(Sale.quantity_sold), 0)).join(Product, Sale.product_id == Product.id).filter(
         Sale.date >= end - timedelta(days=27), Sale.date <= end, product_scope
     ).scalar() or 0
     expected_demand = round(float(expected_demand) / 4)
-    waste_query = db.query(func.coalesce(func.sum(WastePrediction.estimated_value), 0)).filter(WastePrediction.calculated_for == date.today(), WastePrediction.product_id.in_(product_ids) if product_ids else False)
-    inventory_value = sum(float(product.current_stock or 0) * float(product.price or 0) for product in products)
+    waste_query = db.query(func.coalesce(func.sum(WastePrediction.estimated_value), 0)).filter(
+        WastePrediction.calculated_for == business_today(), WastePrediction.product_id.in_(select(product_ids.c.id))
+    )
     reorder_query = db.query(func.count(ReorderRecommendation.id)).join(Product, ReorderRecommendation.product_id == Product.id).filter(ReorderRecommendation.status == "draft", product_scope)
     accounts_query = db.query(User).filter(User.is_active.is_(True))
     if business_id is not None:
@@ -564,9 +572,9 @@ def admin_dashboard(
         "kpis": {
             "businesses": sum(1 for b in business_rows if b.is_active),
             "accounts": accounts_query.count(),
-            "products": len(products), "low_stock": low_stock, "revenue": revenue,
+            "products": int(product_count), "low_stock": int(low_stock), "revenue": revenue,
             "recommended_orders": reorder_query.scalar() or 0, "expected_demand": expected_demand,
-            "predicted_waste_value": float(waste_query.scalar() or 0), "inventory_value": inventory_value,
+            "predicted_waste_value": float(waste_query.scalar() or 0), "inventory_value": float(inventory_value or 0),
         },
         "sales_trend": [{"date": day, "revenue": float(amount or 0), "units": int(units or 0)} for day, amount, units in trend_rows],
         "category_sales": [{"name": name, "value": float(amount or 0)} for name, amount in category_rows],
@@ -774,7 +782,7 @@ def update_business_status(business_id: str, body: BusinessStatusUpdate, db: Ses
 @api.get("/admin/notifications", tags=["administrator"])
 def admin_notifications(db: Session = Depends(get_db), _: User = Depends(require_roles("admin"))):
     alerts = []
-    cutoff = date.today() + timedelta(days=7)
+    cutoff = business_today() + timedelta(days=7)
     businesses = db.query(Business).order_by(Business.name).all()
     low_stock_counts = dict(
         db.query(Product.business_id, func.count(Product.id))
@@ -1196,6 +1204,13 @@ def list_products(q: str | None = None, category_id: int | None = None, low_stoc
     return {"items": [product_data(p) for p in rows], "total": total, "page": page, "page_size": page_size}
 
 
+def _next_product_sku(db: Session, business_id: Any) -> str:
+    last_serial = db.query(func.max(cast(func.substr(Product.sku, 5), Numeric(50, 0)))).filter(
+        Product.business_id == business_id, Product.sku.regexp_match(r"(?i)^SKU-[0-9]+$"),
+    ).scalar()
+    return f"SKU-{int(last_serial or 0) + 1:04d}"
+
+
 @api.post("/products", status_code=201, tags=["products"])
 def create_product(body: ProductInput, db: Session = Depends(get_db), user: User = Depends(require_permission("inventory.create"))):
     supplier_id = _parse_id(db, body.supplier_id, "supplier_id")
@@ -1205,9 +1220,7 @@ def create_product(body: ProductInput, db: Session = Depends(get_db), user: User
     business_id = user.business_id
     if business_id is not None:
         db.query(Business).filter(Business.id == business_id).with_for_update().first()
-    existing_skus = db.query(Product.sku).filter(Product.business_id == business_id).all()
-    serials = [int(match.group(1)) for (sku,) in existing_skus if sku and (match := re.fullmatch(r"SKU-(\d+)", sku, re.IGNORECASE))]
-    sku = f"SKU-{max(serials, default=0) + 1:04d}"
+    sku = _next_product_sku(db, business_id)
     values = body.model_dump(exclude={"sku"})
     values["supplier_id"] = supplier_id
     item = Product(**{**values, "sku": sku}); db.add(item); db.flush()
@@ -1363,7 +1376,7 @@ def list_batches(product_id: int | None = None, limit: int = Query(500, ge=1, le
     if product_id:
         query = query.filter_by(product_id=product_id)
     batches = query.order_by(InventoryBatch.expiry_date.asc().nullslast()).limit(limit).all()
-    today = date.today()
+    today = business_today()
     return [{
         "id": b.id,
         "product_id": b.product_id,
@@ -1480,7 +1493,7 @@ def complete_checkout(body: CheckoutInput, db: Session = Depends(get_db), user: 
                     raise HTTPException(422, f"{product.name} is out of stock")
                 if quantities[product_id] > product.current_stock:
                     raise HTTPException(422, f"Insufficient stock for {product.name}. Available: {product.current_stock}; requested: {quantities[product_id]}")
-            if product.expiry_date and product.expiry_date < date.today():
+            if product.expiry_date and product.expiry_date < business_today():
                 raise HTTPException(422, f"{product.name} is expired and cannot be sold")
             products[product_id] = product
 
@@ -1534,14 +1547,14 @@ def complete_checkout(body: CheckoutInput, db: Session = Depends(get_db), user: 
                 weight_g = selected_weights[product_id]
                 new_weight = db.execute(update(Product).where(Product.id == product_id, Product.weight_stock_g >= weight_g,
                                   Product.status == "active", Product.category_id.in_(db.query(Category.id).filter(Category.is_grocery.is_(True))), Product.is_weight_based.is_(True),
-                                  or_(Product.expiry_date.is_(None), Product.expiry_date >= date.today()))
+                                  or_(Product.expiry_date.is_(None), Product.expiry_date >= business_today()))
                                   .values(weight_stock_g=Product.weight_stock_g - weight_g)
                                   .returning(Product.weight_stock_g).execution_options(synchronize_session=False)).scalar_one_or_none()
                 if new_weight is not None:
                     weight_snapshots[product_id] = (int(new_weight) + weight_g, int(new_weight))
             else:
                 new_stock = db.execute(update(Product).where(Product.id == product_id, Product.current_stock >= quantity,
-                                  Product.status == "active", or_(Product.expiry_date.is_(None), Product.expiry_date >= date.today()))
+                                  Product.status == "active", or_(Product.expiry_date.is_(None), Product.expiry_date >= business_today()))
                                   .values(current_stock=Product.current_stock - quantity)
                                   .returning(Product.current_stock).execution_options(synchronize_session=False)).scalar_one_or_none()
                 if new_stock is not None:
@@ -1575,7 +1588,7 @@ def complete_checkout(body: CheckoutInput, db: Session = Depends(get_db), user: 
                 weight_unit=line["weight_unit"],
             ))
             db.add(Sale(
-                date=date.today(),
+                date=business_today(),
                 product_id=line["product_id"],
                 quantity_sold=line["quantity"],
                 unit_price=float(line["unit_price"]),
@@ -1742,7 +1755,9 @@ def create_sale(body: SaleInput, db: Session = Depends(get_db), user: User = Dep
     if product.current_stock < body.quantity_sold: raise HTTPException(422, "Insufficient stock")
     stock_before = product.current_stock
     product.current_stock -= body.quantity_sold
-    sale = Sale(**body.model_dump(), revenue=round(body.quantity_sold * body.unit_price * (1-body.discount), 2))
+    revenue = (Decimal(body.quantity_sold) * Decimal(str(body.unit_price)) *
+               (Decimal(1) - Decimal(str(body.discount)))).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    sale = Sale(**body.model_dump(), revenue=revenue)
     db.add(sale); db.flush()
     record_inventory_movement(db, product, transaction_type="sale", user=user,
                               quantity_before=stock_before, quantity_after=product.current_stock,
@@ -1811,8 +1826,9 @@ def _import_sales_rows(raw: bytes, db: Session, user: User):
     for offset in range(0, len(ids), 500):
         for product in db.query(Product).filter(Product.id.in_(ids[offset:offset + 500])).all():
             products[str(product.id)] = product
-    inserted = 0
+    pending = []
     errors = []
+    error_count = 0
     for line, row in rows:
         if line - 1 > MAX_SALES_IMPORT_ROWS:
             raise HTTPException(422, f"CSV exceeds maximum allowed row count ({MAX_SALES_IMPORT_ROWS})")
@@ -1822,9 +1838,9 @@ def _import_sales_rows(raw: bytes, db: Session, user: User):
             quantity = int(row["quantity_sold"])
             if not product:
                 raise ValueError("Unknown product_id")
-            unit_price = float(row["unit_price"])
-            discount = float(row.get("discount", 0))
-            if quantity <= 0 or not isfinite(unit_price) or unit_price < 0 or not isfinite(discount) or not 0 <= discount <= 1:
+            unit_price = Decimal(str(row["unit_price"]))
+            discount = Decimal(str(row.get("discount") or 0))
+            if quantity <= 0 or not unit_price.is_finite() or unit_price < 0 or not discount.is_finite() or not 0 <= discount <= 1:
                 raise ValueError("Quantity must be positive, price non-negative, and discount between 0 and 1")
             sale = Sale(
                 business_id=product.business_id,
@@ -1832,30 +1848,35 @@ def _import_sales_rows(raw: bytes, db: Session, user: User):
                 product_id=product.id,
                 quantity_sold=quantity,
                 unit_price=unit_price,
-                discount=discount,
+                discount=float(discount),
                 promotion=parse_csv_flag(row.get("promotion")),
                 holiday=parse_csv_flag(row.get("holiday")),
                 channel=row.get("channel", "store"),
                 location=row.get("location", "Main Store"),
-                revenue=round(quantity * unit_price * (1 - discount), 2),
+                revenue=(quantity * unit_price * (1 - discount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP),
                 data_source="csv_import",
             )
-            db.add(sale)
-            inserted += 1
-        except (KeyError, ValueError, TypeError, HTTPException) as exc:
-            errors.append({"line": line, "error": str(exc.detail if isinstance(exc, HTTPException) else exc)})
-    audit(db, user, "import", "sales", "csv", {"inserted": inserted, "errors": len(errors)})
+            pending.append(sale)
+        except (KeyError, ValueError, TypeError, ArithmeticError, HTTPException) as exc:
+            error_count += 1
+            if len(errors) < 100:
+                errors.append({"line": line, "error": str(exc.detail if isinstance(exc, HTTPException) else exc)})
+    if error_count:
+        return {"inserted": 0, "total_errors": error_count, "errors": errors}
+    db.add_all(pending)
+    inserted = len(pending)
+    audit(db, user, "import", "sales", "csv", {"inserted": inserted, "errors": 0})
     db.commit()
-    return {"inserted": inserted, "total_errors": len(errors), "errors": errors[:100]}
+    return {"inserted": inserted, "total_errors": 0, "errors": []}
 
 
 @api.get("/forecasts/{product_id}/series", tags=["forecasts"])
 def forecast_series(product_id: int, history_days: int = Query(30, ge=7, le=365), db: Session = Depends(get_db), _: User = Depends(require_permission("ai.forecast"))):
     product = db.get(Product, product_id)
     if not product: raise HTTPException(404, "Product not found")
-    start = date.today() - timedelta(days=history_days)
+    start = business_today() - timedelta(days=history_days)
     actual = db.query(Sale.date, func.sum(Sale.quantity_sold)).filter(Sale.product_id == product_id, Sale.date >= start).group_by(Sale.date).order_by(Sale.date).all()
-    forecast = db.query(Forecast).filter(Forecast.product_id == product_id, Forecast.forecast_date > date.today()).order_by(Forecast.forecast_date).all()
+    forecast = db.query(Forecast).filter(Forecast.product_id == product_id, Forecast.forecast_date > business_today()).order_by(Forecast.forecast_date).all()
     return {"product": product.name, "actual": [{"date": d, "quantity": q} for d, q in actual], "forecast": [{"date": f.forecast_date, "quantity": f.predicted_quantity} for f in forecast]}
 
 
@@ -1866,56 +1887,67 @@ def refresh_insights(db: Session = Depends(get_db), _: User = Depends(require_ro
 
 @api.get("/dashboard", tags=["analytics"])
 def dashboard(start: date | None = None, end: date | None = None, category_id: int | None = None, db: Session = Depends(get_db), _: User = Depends(require_permission("reports.view"))):
-    end = end or date.today(); start = start or (end - timedelta(days=30))
+    end = end or business_today(); start = start or (end - timedelta(days=30))
     if start > end:
         raise HTTPException(400, "Start date must be on or before end date")
     product_query = db.query(Product).filter(Product.status == "active")
-    if category_id:
+    if category_id is not None:
         product_query = product_query.filter(Product.category_id == category_id)
-    products = product_query.all()
-    ids = [p.id for p in products]
-    product_scope = Sale.product_id.in_(ids) if ids else False
-    sales_query = db.query(Sale).filter(Sale.date >= start, Sale.date <= end, product_scope)
-    revenue = float(sales_query.with_entities(func.coalesce(func.sum(Sale.revenue), 0)).scalar())
-    forecast_end = date.today() + timedelta(days=7)
-    forecast_totals = dict(db.query(
+    product_ids = product_query.with_entities(Product.id).subquery()
+    scope = select(product_ids.c.id)
+    today = business_today()
+    total_products, low_stock, expiring, inventory_value = product_query.with_entities(
+        func.count(Product.id),
+        func.coalesce(func.sum(case((_low_stock_filters()[0] & _low_stock_filters()[1] & _low_stock_filters()[2], 1), else_=0)), 0),
+        func.coalesce(func.sum(case((Product.expiry_date <= today + timedelta(days=7), 1), else_=0)), 0),
+        func.coalesce(func.sum(Product.current_stock * Product.price), 0),
+    ).one()
+    sales_query = db.query(Sale).filter(Sale.date >= start, Sale.date <= end, Sale.product_id.in_(scope))
+    revenue = float(sales_query.with_entities(func.coalesce(func.sum(Sale.revenue), 0)).scalar() or 0)
+    forecast_totals = db.query(
         Forecast.product_id, func.sum(Forecast.predicted_quantity)
     ).filter(
-        Forecast.product_id.in_(ids) if ids else False,
-        Forecast.forecast_date > date.today(),
-        Forecast.forecast_date <= forecast_end,
-    ).group_by(Forecast.product_id).all())
-    recent_sales = dict(db.query(
+        Forecast.product_id.in_(scope),
+        Forecast.forecast_date > today, Forecast.forecast_date <= today + timedelta(days=7),
+    ).group_by(Forecast.product_id).subquery()
+    recent_sales = db.query(
         Sale.product_id, func.sum(Sale.quantity_sold)
     ).filter(
-        product_scope,
-        Sale.date >= date.today() - timedelta(days=28),
-        Sale.date <= date.today(),
-    ).group_by(Sale.product_id).all())
-    expected = ceil(sum(
-        float(forecast_totals[product_id]) if product_id in forecast_totals
-        else float(recent_sales.get(product_id, 0) or 0) / 4
-        for product_id in ids
-    ))
-    wastes = db.query(WastePrediction).filter(WastePrediction.calculated_for == date.today(), WastePrediction.product_id.in_(ids) if ids else False).all()
-    reorders = db.query(ReorderRecommendation).filter(ReorderRecommendation.status == "draft", ReorderRecommendation.product_id.in_(ids) if ids else False).count()
-    trend = db.query(Sale.date, func.sum(Sale.revenue).label("revenue"), func.sum(Sale.quantity_sold).label("units")).filter(Sale.date >= start, Sale.date <= end, product_scope).group_by(Sale.date).order_by(Sale.date).all()
-    by_category_query = db.query(Category.name, func.sum(Sale.revenue)).join(Product, Product.category_id == Category.id).join(Sale, Sale.product_id == Product.id).filter(Sale.date >= start, Sale.date <= end, product_scope)
-    if category_id:
-        by_category_query = by_category_query.filter(Category.id == category_id)
-    by_category = by_category_query.group_by(Category.name).all()
+        Sale.product_id.in_(scope),
+        Sale.date >= today - timedelta(days=28), Sale.date <= today,
+    ).group_by(Sale.product_id).subquery()
+    expected = ceil(float(db.query(func.coalesce(func.sum(
+        func.coalesce(forecast_totals.c[1], recent_sales.c[1] / 4.0, 0)
+    ), 0)).select_from(Product)
+      .outerjoin(forecast_totals, forecast_totals.c.product_id == Product.id)
+      .outerjoin(recent_sales, recent_sales.c.product_id == Product.id)
+      .filter(Product.id.in_(scope)).scalar() or 0))
+    waste_value = db.query(func.coalesce(func.sum(WastePrediction.estimated_value), 0)).filter(
+        WastePrediction.calculated_for == today, WastePrediction.product_id.in_(scope)
+    ).scalar()
+    reorders = db.query(ReorderRecommendation).filter(
+        ReorderRecommendation.status == "draft", ReorderRecommendation.product_id.in_(scope)
+    ).count()
+    trend = sales_query.with_entities(
+        Sale.date, func.sum(Sale.revenue), func.sum(Sale.quantity_sold)
+    ).group_by(Sale.date).order_by(Sale.date).all()
+    by_category = db.query(Category.name, func.sum(Sale.revenue)).join(
+        Product, Product.category_id == Category.id
+    ).join(Sale, Sale.product_id == Product.id).filter(
+        Sale.date >= start, Sale.date <= end, Product.id.in_(scope)
+    ).group_by(Category.name).all()
     return {
         "last_updated": _utcnow(),
         "range": {"start": start, "end": end},
         "kpis": {
-            "total_products": len(products),
-            "low_stock_products": sum(not p.is_weight_based and (p.reorder_point or 0) > 0 and float(p.current_stock or 0) * 5 < float(p.reorder_point or 0) for p in products),
-            "expiring_soon_products": sum(bool(p.expiry_date and p.expiry_date <= date.today() + timedelta(days=7)) for p in products),
-            "predicted_waste_value": round(sum(float(w.estimated_value or 0) for w in wastes), 2),
+            "total_products": int(total_products),
+            "low_stock_products": int(low_stock),
+            "expiring_soon_products": int(expiring),
+            "predicted_waste_value": round(float(waste_value or 0), 2),
             "expected_demand": expected,
             "recommended_orders": reorders,
             "revenue": round(revenue, 2),
-            "inventory_value": round(sum(float(p.current_stock or 0) * float(p.price or 0) for p in products), 2),
+            "inventory_value": round(float(inventory_value or 0), 2),
         },
         "sales_trend": [{"date": d, "revenue": float(r), "units": int(u)} for d, r, u in trend],
         "category_sales": [{"name": n, "value": float(v)} for n, v in by_category],
@@ -1960,7 +1992,7 @@ def list_forecasts(
     db: Session = Depends(get_db),
     _: User = Depends(require_permission("ai.forecast"))
 ):
-    today = date.today()
+    today = business_today()
     end_date = today + timedelta(days=horizon_days)
     query = db.query(Forecast).filter(Forecast.forecast_date > today, Forecast.forecast_date <= end_date)
     if product_id:
@@ -1972,8 +2004,6 @@ def list_forecasts(
         p_obj = db.get(Product, product_id)
         if p_obj:
             rows = forecast_product(db, p_obj, horizon_days, persist=False)
-    elif not rows:
-        rows = db.query(Forecast).order_by(Forecast.forecast_date.desc()).limit(300).all()
 
     product_ids = {f.product_id for f in rows}
     products = {p.id: p for p in db.query(Product).filter(Product.id.in_(product_ids)).all()} if product_ids else {}
@@ -2037,7 +2067,7 @@ def generate_forecasts(
 
 @api.get("/waste", tags=["waste"])
 def list_waste(risk: str | None = None, db: Session = Depends(get_db), _: User = Depends(require_permission("ai.waste_analysis"))):
-    query = db.query(WastePrediction).filter(WastePrediction.calculated_for == date.today())
+    query = db.query(WastePrediction).filter(WastePrediction.calculated_for == business_today())
     if risk:
         query = query.filter(WastePrediction.risk_level == risk.upper())
     rows = query.order_by(WastePrediction.estimated_value.desc()).all()
@@ -2059,9 +2089,9 @@ def list_waste(risk: str | None = None, db: Session = Depends(get_db), _: User =
 
 @api.get("/expiry", tags=["expiry"])
 def list_expiry(days: int = Query(7, ge=0, le=365), db: Session = Depends(get_db), _: User = Depends(require_permission("inventory.view"))):
-    cutoff = date.today() + timedelta(days=days)
+    cutoff = business_today() + timedelta(days=days)
     rows = db.query(Product).filter(Product.expiry_date.is_not(None), Product.expiry_date <= cutoff).order_by(Product.expiry_date).all()
-    return [{"product_id": p.id, "product_name": p.name, "expiry_date": p.expiry_date, "days_remaining": (p.expiry_date-date.today()).days, "status": "expired" if p.expiry_date < date.today() else "expiring", "current_stock": p.current_stock} for p in rows]
+    return [{"product_id": p.id, "product_name": p.name, "expiry_date": p.expiry_date, "days_remaining": (p.expiry_date-business_today()).days, "status": "expired" if p.expiry_date < business_today() else "expiring", "current_stock": p.current_stock} for p in rows]
 
 
 @api.get("/reorders", tags=["reorders"])
@@ -2109,8 +2139,10 @@ def what_if(body: WhatIfRequest, db: Session = Depends(get_db), _: User = Depend
     demand = round(normal_demand * demand_multiplier)
     current_stock_val = float(product.current_stock or 0)
     order = max(0, demand + (product.safety_stock or 0) - current_stock_val)
-    shelf = max(0, (product.expiry_date - date.today()).days) if product.expiry_date else 365
-    shelf_demand = round(_forecast_sum_readonly(db, product, min(30, shelf)) * demand_multiplier) if shelf > 0 else 0
+    shelf = max(0, (product.expiry_date - business_today()).days) if product.expiry_date else 365
+    shelf_span = min(30, shelf)
+    shelf_base = normal_demand if shelf_span == max(1, lead_time) else (_forecast_sum_readonly(db, product, shelf_span) if shelf_span > 0 else 0)
+    shelf_demand = round(shelf_base * demand_multiplier)
     waste_units = max(0.0, current_stock_val - shelf_demand)
     return {
         "product": product.name,
@@ -2158,7 +2190,7 @@ def create_po(body: PurchaseOrderInput, db: Session = Depends(get_db), user: Use
     supplier_id = _parse_id(db, body.supplier_id, "supplier_id")
     supplier = db.get(Supplier, supplier_id)
     if not supplier: raise HTTPException(422, "Supplier does not exist")
-    po = PurchaseOrder(supplier_id=supplier.id, expected_delivery=body.expected_delivery or date.today()+timedelta(days=supplier.lead_time_days), created_by=user.id)
+    po = PurchaseOrder(supplier_id=supplier.id, expected_delivery=body.expected_delivery or business_today()+timedelta(days=supplier.lead_time_days), created_by=user.id)
     db.add(po); db.flush()
     for item in body.items:
         product = db.get(Product, item.product_id)
@@ -2201,7 +2233,7 @@ def convert_reorders_to_pos(body: ConvertReordersInput, db: Session = Depends(ge
     created_pos = []
     for supplier_id, rec_pairs in by_supplier.items():
         supplier = suppliers[supplier_id]
-        delivery = date.today() + timedelta(days=supplier.lead_time_days)
+        delivery = business_today() + timedelta(days=supplier.lead_time_days)
         po = PurchaseOrder(supplier_id=supplier_id, expected_delivery=delivery, created_by=user.id, status="draft")
         db.add(po)
         db.flush()
@@ -2251,7 +2283,7 @@ def receive_po(po_id: str, body: POReceiveInput, db: Session = Depends(get_db), 
             lot = line.lot_number
             stock_before = product.current_stock
             product.current_stock += line.received_quantity
-            batch = InventoryBatch(product_id=product.id, lot_number=lot, quantity=line.received_quantity, received_date=date.today(), expiry_date=line.expiry_date)
+            batch = InventoryBatch(product_id=product.id, lot_number=lot, quantity=line.received_quantity, received_date=business_today(), expiry_date=line.expiry_date)
             db.add(batch)
             db.flush()
             if line.expiry_date and (not product.expiry_date or line.expiry_date < product.expiry_date):

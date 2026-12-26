@@ -72,6 +72,38 @@ def test_reorder_formula_is_explainable(operations_db):
     assert "safety stock" in recommendation.explanation
 
 
+def test_insight_refresh_batches_product_inputs(operations_db):
+    from sqlalchemy import event
+    from app.models import ExpiryAlert, Sale, WastePrediction
+    from app.services.operations import refresh_operational_insights
+
+    db = operations_db
+    original = db.get(Product, db.info["product_id"])
+    original.expiry_date = date.today() + timedelta(days=2)
+    extra = Product(business_id=original.business_id, category_id=original.category_id,
+                    supplier_id=original.supplier_id, sku="SKU-BATCHED", name="Second product",
+                    price=10, current_stock=10, reorder_point=0, expiry_date=original.expiry_date, status="active")
+    db.add(extra)
+    db.flush()
+    db.add(Sale(business_id=original.business_id, product_id=extra.id, date=date.today(),
+                quantity_sold=2, unit_price=10, revenue=20))
+    db.commit()
+    statements = []
+    engine = db.get_bind()
+    def record_select(_conn, _cursor, statement, _parameters, _context, _many):
+        if statement.lstrip().upper().startswith("SELECT"):
+            statements.append(statement)
+    event.listen(engine, "before_cursor_execute", record_select)
+    try:
+        refresh_operational_insights(db)
+    finally:
+        event.remove(engine, "before_cursor_execute", record_select)
+    assert len(statements) <= 7
+    assert db.query(ExpiryAlert).count() == 2
+    assert db.query(WastePrediction).count() == 2
+    assert db.query(WastePrediction).filter_by(product_id=extra.id).one().units_at_risk == 6
+
+
 def test_batch_receiving_and_po_workflows(operations_db):
     db = operations_db
     user = db.get(User, db.info["admin_id"])

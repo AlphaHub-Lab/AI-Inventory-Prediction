@@ -1,3 +1,4 @@
+import { handleTabNavigation } from '../lib/tabNavigation'
 import { FormEvent, useEffect, useMemo, useState } from 'react'
 import { FileUp, PackagePlus, Search, ShoppingCart, SlidersHorizontal, Trash2, Plus, ArrowDownToLine, X } from 'lucide-react'
 import { api } from '../lib/api'
@@ -318,7 +319,7 @@ export default function DataInputPage() {
     {notice && <div className="studio-notice" role="status">{notice}<button type="button" className="text-action" onClick={() => setNotice('')}>Dismiss</button></div>}
     {error && <div className="error-state" role="alert">{error}</div>}
     <section className="studio-workspace">
-      <div className="studio-tabs" role="tablist" aria-label="Data actions">{tabs.map(({ key, label, icon: Icon }) => <button type="button" key={key} id={`studio-tab-${key}`} role="tab" aria-selected={tab === key} aria-controls={`studio-panel-${key}`} className={tab === key ? 'studio-tab active' : 'studio-tab'} onClick={() => { setTab(key); setError(''); setNotice('') }}><Icon size={16}/><span>{label}</span></button>)}</div>
+      <div className="studio-tabs" role="tablist" onKeyDown={handleTabNavigation} aria-label="Data actions">{tabs.map(({ key, label, icon: Icon }) => <button type="button" key={key} id={`studio-tab-${key}`} role="tab" aria-selected={tab === key} aria-controls={`studio-panel-${key}`} className={tab === key ? 'studio-tab active' : 'studio-tab'} onClick={() => { setTab(key); setError(''); setNotice('') }}><Icon size={16}/><span>{label}</span></button>)}</div>
       <div className="studio-form-area">
         {tab === 'product' && <form role="tabpanel" id="studio-panel-product" aria-labelledby="studio-tab-product" onSubmit={createProduct}>
           <div className="form-title"><div><h2>Add a product</h2><p>New catalog records are available immediately across Stockwise.</p></div></div>

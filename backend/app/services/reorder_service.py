@@ -11,6 +11,7 @@ import io
 import logging
 import math
 import uuid
+from ..dates import business_today
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Sequence
@@ -734,7 +735,7 @@ def format_reorder_csv_rows(
             record.append(csv_safe(row.get("pack_size") or ""))
         writer.writerow(record)
 
-    return output.getvalue(), f"reorder-stock-{date.today().isoformat()}.csv"
+    return output.getvalue(), f"reorder-stock-{business_today().isoformat()}.csv"
 
 
 # ---------------------------------------------------------------------------
@@ -941,7 +942,7 @@ def build_shared_overview(db: Session, user: User) -> dict[str, Any]:
         for p in products
         if is_low_stock(p.current_stock, p.reorder_point, bool(p.is_weight_based))
     ]
-    today = date.today()
+    today = business_today()
     expired: list[dict[str, Any]] = []
     expiring: list[dict[str, Any]] = []
     if capability["features"].get("expiry", False):
@@ -1090,6 +1091,8 @@ def build_shared_history(
     status: str | None = None,
     limit: int = 50,
     offset: int = 0,
+    include_reorders: bool = True,
+    include_receipts: bool = True,
 ) -> dict[str, Any]:
     conditions = []
     if status:
@@ -1114,7 +1117,7 @@ def build_shared_history(
         )
         .unique()
         .all()
-    )
+    ) if include_reorders else []
     reorders = [
         {
             **serialize_shared_basket_row(row),
@@ -1125,7 +1128,7 @@ def build_shared_history(
         }
         for row in rows
     ]
-    receiving_rows = build_shared_receiving_history(db, q=q, limit=limit, offset=offset)
+    receiving_rows = build_shared_receiving_history(db, q=q, limit=limit, offset=offset) if include_receipts else []
     return {
         "reorders": reorders,
         "receiving_history": receiving_rows,
@@ -1154,7 +1157,7 @@ def sync_shared_reorder_basket(db: Session, user: User, business_id: str) -> dic
     expired_qty_by_product: dict[int, int] = {}
     expiring_qty_by_product: dict[int, int] = {}
     if supports_expiry:
-        today = date.today()
+        today = business_today()
         warn_days = capability.get("expiry_warning_days", 7)
         warning_date = today + timedelta(days=warn_days)
         expiring_batches = db.scalars(
@@ -1431,7 +1434,7 @@ def receive_shared_stock(
                     product_id=product.id,
                     lot_number=batch,
                     quantity=qty,
-                    received_date=date.today(),
+                    received_date=business_today(),
                     expiry_date=expiry_date,
                 )
             )
@@ -1572,7 +1575,7 @@ def reorder_from_previous_purchase(
         business_id=business_id,
         supplier_id=supplier.id,
         status=REORDER_STATUS_DRAFT,
-        expected_delivery=date.today() + timedelta(days=PREVIOUS_PO_DELIVERY_DAYS),
+        expected_delivery=business_today() + timedelta(days=PREVIOUS_PO_DELIVERY_DAYS),
         created_by=user_id,
     )
     total_amount = Decimal("0")
@@ -1700,7 +1703,7 @@ def process_shared_wholesaler_upload(
         "duplicate_delivery_warning": "This file was uploaded before." if parsed.get("duplicate_warning") else None,
         "supplier_name": parsed.get("supplier_name") or "",
         "invoice_number": parsed.get("invoice_number") or "",
-        "invoice_date": str(parsed.get("invoice_date") or date.today().isoformat())[:10],
+        "invoice_date": str(parsed.get("invoice_date") or business_today().isoformat())[:10],
         "subtotal": parsed.get("subtotal") or 0,
         "total_amount": parsed.get("grand_total") or 0,
         "items_count": len(items),
@@ -1788,7 +1791,7 @@ def confirm_shared_wholesaler_upload(
     )
     master_db = open_master_db_safe(business_type) if needs_master else None
     try:
-        invoice_date_val = payload.get("invoice_date") or receipt.invoice_date or date.today()
+        invoice_date_val = payload.get("invoice_date") or receipt.invoice_date or business_today()
         result = confirm_shared_receipt(
             db,
             import_id=receipt.id,

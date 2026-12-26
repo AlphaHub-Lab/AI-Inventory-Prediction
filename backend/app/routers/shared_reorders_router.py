@@ -237,13 +237,16 @@ def export_csv(
 def history(
     q: str | None = None,
     status: str | None = None,
+    include_reorders: bool = True,
+    include_receipts: bool = True,
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
     user: User = Depends(require_permission(REORDER_PERMISSION_VIEW)),
     db: Session = Depends(get_db),
 ):
     set_tenant_context(db, user)
-    return build_shared_history(db, q=q, status=status, limit=limit, offset=offset)
+    return build_shared_history(db, q=q, status=status, limit=limit, offset=offset,
+                                include_reorders=include_reorders, include_receipts=include_receipts)
 
 
 @router.post("/upload-wholesaler")

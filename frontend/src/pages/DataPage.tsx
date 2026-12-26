@@ -273,15 +273,17 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
     const formData = new FormData()
     formData.append('file', fileInput.files[0])
     void runAction(async () => {
-      const res = await api<{ inserted: number; errors: unknown[] }>('/api/sales/import', { method: 'POST', body: formData })
+      const res = await api<{ inserted: number; total_errors: number; errors: unknown[] }>('/api/sales/import', { method: 'POST', body: formData })
       const errs = Array.isArray(res.errors) ? res.errors : []
       setShowImportModal(false)
       await load()
-      if (errs.length > 0) {
+      const totalErrors = res.total_errors ?? errs.length
+      if (totalErrors > 0) {
         const preview = errs.slice(0, 5).map((item) => (typeof item === 'string' ? item : JSON.stringify(item))).join(' | ')
-        setError(`Import errors (${errs.length}): ${preview}${errs.length > 5 ? ` (+${errs.length - 5} more)` : ''}`)
+        setError(`Import failed. No rows were inserted. Errors (${totalErrors}): ${preview}${totalErrors > 5 ? ` (+${totalErrors - 5} more)` : ''}`)
+        return
       }
-      return `CSV imported: ${res.inserted} sales row${res.inserted === 1 ? '' : 's'} inserted.${errs.length ? ` ${errs.length} row(s) had errors.` : ''}`
+      return `CSV imported: ${res.inserted} sales row${res.inserted === 1 ? '' : 's'} inserted.`
     })
   }
 

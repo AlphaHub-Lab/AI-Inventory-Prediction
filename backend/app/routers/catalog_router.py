@@ -3,6 +3,7 @@
 import json
 import logging
 import uuid
+from ..dates import business_today
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Optional
@@ -245,7 +246,7 @@ def import_master_product(
             lot = body.batch_number or f"LOT-IMP-{uuid.uuid4().hex[:6].upper()}"
             local_db.add(InventoryBatch(
                 business_id=business_id, product_id=product.id, lot_number=lot[:80],
-                quantity=int(stock_dec), received_date=date.today(), expiry_date=expiry_date,
+                quantity=int(stock_dec), received_date=business_today(), expiry_date=expiry_date,
             ))
             local_db.add(InventoryTransaction(
                 business_id=business_id, product_id=product.id, quantity_delta=int(stock_dec),

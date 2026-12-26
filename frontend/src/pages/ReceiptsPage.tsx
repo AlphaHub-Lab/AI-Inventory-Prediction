@@ -1,3 +1,4 @@
+import { handleTabNavigation } from '../lib/tabNavigation'
 import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, CheckCircle2, Clock, FileCheck2, FileText, Upload, X } from 'lucide-react'
 import { api, apiResponse } from '../lib/api'
@@ -281,7 +282,7 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Receipt intake views">
+        <div className="flex flex-wrap items-center gap-2" role="tablist" onKeyDown={handleTabNavigation} aria-label="Receipt intake views">
           <button
             type="button"
             role="tab"

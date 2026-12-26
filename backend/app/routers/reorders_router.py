@@ -22,6 +22,7 @@ import math
 import re
 import json
 import uuid
+from ..dates import business_today
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
@@ -201,7 +202,7 @@ def sync_reorder_stock(local_db: Session, business_type: str = "grocery") -> int
 
         # Fetch products expiring soon within warning period
         if warning_days > 0:
-            cutoff_date = date.today() + timedelta(days=warning_days)
+            cutoff_date = business_today() + timedelta(days=warning_days)
             expiring_rows = local_db.execute(text("""
                 SELECT ib.product_id,
                        COALESCE(SUM(ib.quantity), 0) as expiring_qty,
@@ -531,7 +532,7 @@ def get_reorder_overview(
         # Expiring Soon
         warning_days = cap.get("expiry_warning_days", 7)
         if warning_days > 0:
-            cutoff = date.today() + timedelta(days=warning_days)
+            cutoff = business_today() + timedelta(days=warning_days)
             soon_rows = local_db.execute(text("""
                 SELECT p.id, p.sku, p.barcode, p.product_name, p.brand, p.category, p.current_stock,
                        p.reorder_level, p.purchase_price, p.supplier_id, s.name as supplier_name,
@@ -630,7 +631,7 @@ def get_reorder_overview(
     } for r in freq_rows]
 
     # 6. Recently Ordered Items (last 30 days)
-    cutoff_date = date.today() - timedelta(days=30)
+    cutoff_date = business_today() - timedelta(days=30)
     rec_rows = local_db.execute(text("""
         SELECT DISTINCT ON (p.id) p.id, p.sku, p.barcode, p.product_name, pur.purchase_date,
                pi.quantity, pi.unit_price, s.name as supplier_name, pur.id as purchase_id, p.unit, p.size, p.color
@@ -1406,7 +1407,7 @@ def _process_wholesaler_document(file, file_bytes, user, local_db, master_db):
         "duplicate_delivery_warning": dup_delivery_warning,
         "supplier_name": supplier_name,
         "invoice_number": invoice_number,
-        "invoice_date": extracted_data.get("invoice_date", date.today().isoformat()),
+        "invoice_date": extracted_data.get("invoice_date", business_today().isoformat()),
         "subtotal": extracted_data.get("subtotal", 0.0),
         "total_amount": extracted_data.get("total_amount", 0.0),
         "items_count": len(matched_items),
@@ -1848,6 +1849,8 @@ def get_reorder_and_receiving_history(
     status: Optional[str] = Query(None, description="Filter reorder status"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
+    include_reorders: bool = True,
+    include_receipts: bool = True,
     user: User = Depends(require_permission(REORDER_PERMISSION_VIEW)),
     local_db: Session = Depends(get_local_db)
 ):
@@ -1882,7 +1885,7 @@ def get_reorder_and_receiving_history(
         ORDER BY rl.updated_at DESC
         LIMIT :limit OFFSET :offset
     """
-    reorder_rows = local_db.execute(text(reorder_sql), params).fetchall()
+    reorder_rows = local_db.execute(text(reorder_sql), params).fetchall() if include_reorders else []
 
     reorders_list = [{
         "id": r[0],
@@ -1921,7 +1924,7 @@ def get_reorder_and_receiving_history(
         ORDER BY it.timestamp DESC
         LIMIT :limit OFFSET :offset
     """
-    recv_rows = local_db.execute(text(recv_sql), params).fetchall()
+    recv_rows = local_db.execute(text(recv_sql), params).fetchall() if include_receipts else []
 
     receipts_list = [{
         "id": r[0],
@@ -1948,6 +1951,7 @@ def get_reorder_and_receiving_history(
     return {
         "reorders": reorders_list,
         "receipts": receipts_list,
+        "receiving_history": receipts_list,
         "count_reorders": len(reorders_list),
         "count_receipts": len(receipts_list)
     }
@@ -2018,7 +2022,7 @@ def create_purchase_order_from_reorder(
         "sid": body.supplier_id,
         "status": REORDER_STATUS_DRAFT,
         "tot": round(total_amount, 2),
-        "exp": body.expected_delivery if body.expected_delivery else (date.today() + timedelta(days=DEFAULT_PO_DELIVERY_DAYS)).isoformat(),
+        "exp": body.expected_delivery if body.expected_delivery else (business_today() + timedelta(days=DEFAULT_PO_DELIVERY_DAYS)).isoformat(),
         "user": user.email,
     })
     po_id = po_res.fetchone()[0]
@@ -2102,7 +2106,7 @@ def reorder_from_previous_purchase(
         "sid": pur[1],
         "status": REORDER_STATUS_DRAFT,
         "tot": round(total_amount, 2),
-        "exp": (date.today() + timedelta(days=PREVIOUS_PO_DELIVERY_DAYS)).isoformat(),
+        "exp": (business_today() + timedelta(days=PREVIOUS_PO_DELIVERY_DAYS)).isoformat(),
         "user": user.email
     })
     po_id = po_res.fetchone()[0]

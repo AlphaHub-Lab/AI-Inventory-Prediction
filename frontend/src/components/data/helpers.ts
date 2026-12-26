@@ -13,6 +13,12 @@ export type SystemInfo = {
   rate_limiting: string
   auth_security: string
   version: string
+  forecast_engine_status?: {
+    requested_engine: string
+    active_engine: string
+    fallback_active: boolean
+    fallback_reason: string | null
+  }
 }
 
 export type WhatIfResult = {

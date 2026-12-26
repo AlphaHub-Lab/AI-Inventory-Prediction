@@ -1,3 +1,4 @@
+import { parseApiDate } from '../../lib/format'
 import { AlertCircle, CheckCircle2, Plus, Trash2 } from 'lucide-react'
 import { formatINR, safeDateLabel } from '../../lib/format'
 import type { ReceiptItem } from '../../types'
@@ -69,7 +70,7 @@ export default function ReceiptReviewPanel({
 
   const confirmedAtLabel = (() => {
     if (!activeImport.confirmed_at) return ''
-    const parsed = new Date(activeImport.confirmed_at)
+    const parsed = parseApiDate(activeImport.confirmed_at)
     return Number.isNaN(parsed.getTime()) ? '' : parsed.toLocaleString('en-IN')
   })()
 

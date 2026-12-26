@@ -1,3 +1,5 @@
+import { handleTabNavigation } from '../lib/tabNavigation'
+import { parseApiDate } from '../lib/format'
 import { FormEvent, useEffect, useMemo, useState } from 'react'
 import { Activity, Database, Download, RefreshCw, ShieldCheck, Trash2, UserPlus, Users, X } from 'lucide-react'
 import { api } from '../lib/api'
@@ -18,7 +20,7 @@ const resources: [string, string][] = [
   ['forecasts', 'Forecast records'], ['reorder_recommendations', 'Reorder recommendations'], ['waste_predictions', 'Waste predictions'], ['expiry_alerts', 'Expiry alerts'],
   ['knowledge_documents', 'Knowledge documents'], ['knowledge_chunks', 'Knowledge chunks'], ['chat_conversations', 'Assistant conversations'], ['chat_messages', 'Assistant messages'], ['audit_events', 'Audit events'], ['model_runs', 'Model runs'],
 ]
-function readableDate(value: string) { const date = new Date(value); return Number.isNaN(date.valueOf()) ? value : date.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) }
+function readableDate(value: string) { const date = parseApiDate(value); return Number.isNaN(date.valueOf()) ? value : date.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' }) }
 function formatBytes(bytes: number | null) {
   if (bytes === null) return 'Unavailable'
   if (bytes < 1024) return `${bytes} B`
@@ -285,7 +287,7 @@ function sanitizeError(e: unknown, fallback: string): string {
       <article className="admin-stat"><span className="admin-stat-icon"><Database size={17}/></span><div><small>Database footprint</small><strong>{formatBytes(overview.database_bytes)}</strong><span>{overview.database_engine.toUpperCase()}</span></div></article>
     </section>}
     <section className="admin-workspace">
-      <div className="admin-tabs" role="tablist" aria-label="Administrator sections">
+      <div className="admin-tabs" role="tablist" onKeyDown={handleTabNavigation} aria-label="Administrator sections">
         {([['overview', 'Overview'], ['businesses', 'Businesses'], ['accounts', 'Accounts & access'], ['alerts', `Alerts${alerts.length ? ` · ${alerts.length}` : ''}`], ['activity', 'Audit log']] as [AdminTab, string][]).map(([key, label]) => <button type="button" key={key} id={`admin-tab-${key}`} role="tab" aria-selected={tab === key} aria-controls={`admin-panel-${key}`} className={tab === key ? 'admin-tab active' : 'admin-tab'} onClick={() => setTab(key)}>{label}</button>)}
       </div>
       {tab === 'overview' && <div className="admin-section" role="tabpanel" id="admin-panel-overview" aria-labelledby="admin-tab-overview">

@@ -13,6 +13,17 @@ export default defineConfig(({ mode }) => {
 
   return {
     plugins: [react()],
+    build: {
+      rollupOptions: {
+        output: {
+          manualChunks(id: string) {
+            if (id.includes('node_modules/recharts/')) return 'vendor-charts'
+            if (id.includes('node_modules/lucide-react/')) return 'vendor-icons'
+            if (id.includes('node_modules/react-dom/') || id.includes('node_modules/react/')) return 'vendor-react'
+          },
+        },
+      },
+    },
     server: {
       port: 5173,
       proxy: apiProxy,

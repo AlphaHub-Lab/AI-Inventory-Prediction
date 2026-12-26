@@ -11,9 +11,16 @@ export function formatINR(value: number | string | null | undefined, maximumFrac
   })}`
 }
 
+/** API timestamps without an offset are stored in UTC. Date-only values remain calendar dates. */
+export function parseApiDate(value: string | Date): Date {
+  if (value instanceof Date) return value
+  const normalized = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/.test(value) ? value + 'Z' : value
+  return new Date(normalized)
+}
+
 export function safeDateLabel(value: unknown, locale = 'en-IN'): string {
   if (value == null || value === '') return '—'
-  const date = value instanceof Date ? value : new Date(String(value))
+  const date = value instanceof Date ? value : parseApiDate(String(value))
   if (Number.isNaN(date.getTime())) return '—'
   return date.toLocaleDateString(locale)
 }

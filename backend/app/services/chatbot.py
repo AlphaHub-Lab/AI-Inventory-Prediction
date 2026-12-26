@@ -4,6 +4,7 @@ Quantitative replies originate from tool functions below.  A production LLM adap
 turn those validated results into richer prose, but it never receives permission to
 invent a number.
 """
+from ..dates import business_today
 from datetime import date, timedelta
 import asyncio
 import logging
@@ -129,7 +130,7 @@ def tool_inventory(db: Session, message: str) -> tuple[str, dict]:
     product = find_product(db, message)
     if product:
         return f"{product.name} has {product.current_stock} {product.unit}(s) in stock. Its reorder point is {product.reorder_point}.", {"product_id": product.id, "current_stock": product.current_stock}
-    totals = db.query(func.count(Product.id), func.coalesce(func.sum(Product.current_stock), 0), func.coalesce(func.sum(Product.current_stock * Product.price), 0)).one()
+    totals = db.query(func.count(Product.id), func.coalesce(func.sum(Product.current_stock), 0), func.coalesce(func.sum(Product.current_stock * Product.price), 0)).filter(Product.status == "active").one()
     return f"There are {totals[0]} active product records with {int(totals[1])} units worth ₹{float(totals[2]):,.2f} in stock.", {"product_count": totals[0], "units": int(totals[1]), "value": float(totals[2])}
 
 
@@ -146,8 +147,6 @@ def tool_low_stock(db: Session) -> tuple[str, dict]:
         .all()
     )
     products = [p for p in candidates if is_low_stock(p.current_stock, p.reorder_point, bool(p.is_weight_based))]
-    if not products:
-        products = candidates
     if not products:
         return "No active products are currently below their reorder threshold.", {"products": []}
     labels = [f"{p.name} ({p.current_stock}/{p.reorder_point})" for p in products[:8]]
@@ -167,7 +166,7 @@ def tool_forecast(db: Session, message: str) -> tuple[str, dict]:
 def tool_expiry(db: Session, message: str) -> tuple[str, dict]:
     days_match = re.search(r"(?:within|next)\s*(\d+)\s*day", message.lower())
     days = int(days_match.group(1)) if days_match else 7
-    today = date.today()
+    today = business_today()
     rows = db.query(Product).filter(Product.expiry_date.is_not(None), Product.expiry_date <= today + timedelta(days=days)).order_by(Product.expiry_date).all()
     if not rows:
         return f"No products have an expiry date within the next {days} days.", {"products": []}
@@ -226,7 +225,7 @@ def tool_reorder(db: Session, message: str) -> tuple[str, dict]:
 
 
 def tool_revenue(db: Session) -> tuple[str, dict]:
-    start = date.today().replace(day=1)
+    start = business_today().replace(day=1)
     total = float(db.query(func.coalesce(func.sum(Sale.revenue), 0)).filter(Sale.date >= start).scalar())
     result = db.query(Product.name, func.sum(Sale.revenue).label("revenue")).join(Sale, Sale.product_id == Product.id).filter(Sale.date >= start).group_by(Product.name).order_by(func.sum(Sale.revenue).desc()).first()
     if not result:

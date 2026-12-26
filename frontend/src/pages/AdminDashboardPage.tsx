@@ -1,3 +1,4 @@
+import { parseApiDate } from '../lib/format'
 import { useEffect, useState } from 'react'
 import { Activity, AlertTriangle, Building2, Database, IndianRupee, PackageCheck, RefreshCw, ShieldCheck, Users, X } from 'lucide-react'
 import { CartesianGrid, Cell, Legend, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
@@ -106,7 +107,7 @@ export default function AdminDashboardPage({ onNavigate }: { onNavigate: (page: 
       <div>
         <p className="eyebrow">CENTRAL OPERATIONS · SUPER ADMINISTRATOR</p>
         <h1>Cross-business overview</h1>
-        <p>{selectedBusiness ? `${selectedBusiness.name} workspace` : 'Live signals across every business workspace'}{data ? ` · Updated ${new Date(data.last_updated).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : ''}</p>
+        <p>{selectedBusiness ? `${selectedBusiness.name} workspace` : 'Live signals across every business workspace'}{data ? ` · Updated ${parseApiDate(data.last_updated).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : ''}</p>
       </div>
       <div className="header-actions">
         <button type="button" className="secondary-button" onClick={() => setConfirmSeed(true)} disabled={loading} title="Seed complete demo workspace, products, suppliers, and sales history"><Database size={15}/>Seed demo data</button>

@@ -8,7 +8,7 @@ services:
     rootDir: backend
     dockerfilePath: ./Dockerfile
     dockerContext: .
-    dockerCommand: sh -c "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*'"
+    dockerCommand: sh -c "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*' --timeout-keep-alive 65"
     # Paid plans only (Starter+): uncomment after providing a privileged migration URL or running migrations separately.
     # preDeployCommand: alembic upgrade head
     # Optional XGBoost forecasting runtime inside the API container (Starter+ RAM recommended):

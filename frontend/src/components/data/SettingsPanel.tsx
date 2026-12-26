@@ -80,6 +80,12 @@ export default function SettingsPanel({
                 <strong>RAG retrieval:</strong>{' '}
                 <span style={{ color: '#0f766e', fontWeight: 600 }}>Chunked internal knowledge with citations</span>
               </div>
+              {systemInfo.forecast_engine_status && <div>
+                <strong>Forecast engine:</strong>{' '}{systemInfo.forecast_engine_status.active_engine}
+                {systemInfo.forecast_engine_status.fallback_active && <div role="status">
+                  Requested {systemInfo.forecast_engine_status.requested_engine}. {systemInfo.forecast_engine_status.fallback_reason}
+                </div>}
+              </div>}
             </div>
           </article>
 

@@ -1,3 +1,4 @@
+import { parseApiDate } from '../lib/format'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CartesianGrid, Cell, Legend, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { AlertTriangle, Calendar, Filter, IndianRupee, PackageCheck, Plus, RefreshCw, ShoppingBag } from 'lucide-react'
@@ -11,7 +12,14 @@ type Category = { id: number; name: string }
 const categoryChartColors = ['#16816b', '#e49a3a', '#4f8291', '#8a6b55', '#65a276', '#c66550', '#7287bd', '#b586bd']
 
 function localDate(value: Date) {
-  return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`
+  const parts = new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(value)
+  const part = (type: Intl.DateTimeFormatPartTypes) => parts.find(item => item.type === type)?.value ?? ''
+  return `${part('year')}-${part('month')}-${part('day')}`
+}
+
+function greeting() {
+  const hour = Number(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', hour: '2-digit', hourCycle: 'h23' }).format(new Date()))
+  return hour < 12 ? 'Good morning' : hour < 17 ? 'Good afternoon' : 'Good evening'
 }
 
 export default function DashboardPage({ onNavigate }: { onNavigate?: (page: PageKey) => void }) {
@@ -47,8 +55,7 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
     setError('')
     try {
       const today = new Date()
-      const start = new Date()
-      start.setDate(today.getDate() - days)
+      const start = new Date(today.getTime() - days * 86_400_000)
       const startStr = localDate(start)
       const endStr = localDate(today)
 
@@ -126,10 +133,13 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
       <header className="page-header">
         <div>
           <p className="eyebrow">OPERATIONS OVERVIEW</p>
-          <h1>Good morning, inventory team</h1>
-          <p>Live signals from the last {daysFilter} days. Updated {new Date(data.last_updated).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}.</p>
+          <h1>{greeting()}, inventory team</h1>
+          <p>Live signals from the last {daysFilter} days. Updated {parseApiDate(data.last_updated).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}.</p>
         </div>
         <div className="header-actions">
+          <button type="button" className="secondary-button" disabled={loading} onClick={() => void loadData(daysFilter, selectedCategory)}>
+            <RefreshCw size={15} className={loading ? 'animate-spin' : ''} /> Refresh data
+          </button>
           <button
             type="button"
             className="secondary-button"
@@ -254,11 +264,12 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
             <LineChart data={data.sales_trend}>
               <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
               <XAxis dataKey="date" tickFormatter={v => String(v).slice(5)} stroke="#94a3b8" fontSize={12} />
-              <YAxis stroke="#94a3b8" fontSize={12} />
-              <Tooltip formatter={(val: number) => val.toLocaleString()} />
+              <YAxis yAxisId="revenue" stroke="#94a3b8" fontSize={12} tickFormatter={v => `₹${Number(v).toLocaleString("en-IN")}`} />
+              <YAxis yAxisId="units" orientation="right" stroke="#94a3b8" fontSize={12} />
+              <Tooltip formatter={(val: number, name: string) => name.startsWith("Revenue") ? `₹${val.toLocaleString("en-IN")}` : val.toLocaleString("en-IN")} />
               <Legend />
-              <Line type="monotone" name="Revenue (₹)" dataKey="revenue" stroke="#0f766e" strokeWidth={2.5} dot={false} />
-              <Line type="monotone" name="Units Sold" dataKey="units" stroke="#e99b31" strokeWidth={2} dot={false} />
+              <Line yAxisId="revenue" type="monotone" name="Revenue (₹)" dataKey="revenue" stroke="#0f766e" strokeWidth={2.5} dot={false} />
+              <Line yAxisId="units" type="monotone" name="Units Sold" dataKey="units" stroke="#e99b31" strokeWidth={2} dot={false} />
             </LineChart>
           </ResponsiveContainer>
         </article>
@@ -270,7 +281,7 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
               <p>Revenue distribution across departments</p>
             </div>
           </div>
-          <ResponsiveContainer width="100%" height={280}>
+          {data.category_sales.length === 0 ? <p className="subtle-text">No category sales in this period.</p> : <ResponsiveContainer width="100%" height={280}>
             <PieChart>
               <Pie
                 data={data.category_sales}
@@ -285,8 +296,9 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
                 ))}
               </Pie>
               <Tooltip formatter={(val: number) => `₹${val.toLocaleString('en-IN')}`} />
+              <Legend />
             </PieChart>
-          </ResponsiveContainer>
+          </ResponsiveContainer>}
         </article>
       </section>
 

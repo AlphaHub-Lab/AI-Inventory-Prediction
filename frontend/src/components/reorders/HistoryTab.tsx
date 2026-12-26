@@ -1,3 +1,4 @@
+import { parseApiDate } from '../../lib/format'
 import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Layers, Search, Truck } from 'lucide-react'
 import { api } from '../../lib/api'
@@ -9,7 +10,7 @@ interface HistoryTabProps {
   refreshKey: number
 }
 
-export default function HistoryTab({ overviewReceipts = [], refreshKey }: HistoryTabProps) {
+export default function HistoryTab({ refreshKey }: HistoryTabProps) {
   const [historySubTab, setHistorySubTab] = useState<'reorders' | 'receipts'>('reorders')
   const [historySearch, setHistorySearch] = useState('')
   const [historyStatusFilter, setHistoryStatusFilter] = useState('')
@@ -23,6 +24,7 @@ export default function HistoryTab({ overviewReceipts = [], refreshKey }: Histor
 
   useEffect(() => {
     if (historyTimerRef.current) clearTimeout(historyTimerRef.current)
+    const controller = new AbortController()
     const seq = ++historySeqRef.current
     setHistoryLoading(true)
     setHistoryError(null)
@@ -32,6 +34,8 @@ export default function HistoryTab({ overviewReceipts = [], refreshKey }: Histor
         const params = new URLSearchParams()
         params.set('limit', String(HISTORY_PAGE_SIZE))
         params.set('offset', String(historyOffset))
+        params.set('include_reorders', String(historySubTab === 'reorders'))
+        params.set('include_receipts', String(historySubTab === 'receipts'))
         if (historySearch.trim()) params.set('q', historySearch.trim())
         if (historyStatusFilter) params.set('status', historyStatusFilter)
         const res = await api<{
@@ -39,24 +43,25 @@ export default function HistoryTab({ overviewReceipts = [], refreshKey }: Histor
           receiving_history: ReceivingHistoryItem[]
           limit: number
           offset: number
-        }>(`/api/reorders/history?${params.toString()}`)
-        if (seq !== historySeqRef.current) return
+        }>(`/api/reorders/history?${params.toString()}`, { signal: controller.signal })
+        if (controller.signal.aborted || seq !== historySeqRef.current) return
         setHistoryReorders(res.reorders || [])
         setHistoryReceipts(res.receiving_history || [])
       } catch (err) {
-        if (seq !== historySeqRef.current) return
+        if (controller.signal.aborted || seq !== historySeqRef.current) return
         setHistoryError(err instanceof Error ? err.message : 'Failed to load reorder history')
       } finally {
-        if (seq === historySeqRef.current) setHistoryLoading(false)
+        if (!controller.signal.aborted && seq === historySeqRef.current) setHistoryLoading(false)
       }
     }, 250)
 
     return () => {
       if (historyTimerRef.current) clearTimeout(historyTimerRef.current)
+      controller.abort()
     }
-  }, [historySearch, historyStatusFilter, historyOffset, refreshKey])
+  }, [historySearch, historyStatusFilter, historyOffset, historySubTab, refreshKey])
 
-  const filteredReceiptHistory = (historyReceipts ?? overviewReceipts).filter((item) => {
+  const filteredReceiptHistory = (historyReceipts ?? []).filter((item) => {
     if (!historySearch.trim()) return true
     const term = historySearch.toLowerCase()
     return (
@@ -74,7 +79,7 @@ export default function HistoryTab({ overviewReceipts = [], refreshKey }: Histor
         <div className="flex items-center gap-2">
           <button
             type="button"
-            onClick={() => setHistorySubTab('reorders')}
+            onClick={() => { setHistorySubTab('reorders'); setHistoryOffset(0) }}
             className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
               historySubTab === 'reorders'
                 ? 'bg-indigo-600 text-white'
@@ -85,7 +90,7 @@ export default function HistoryTab({ overviewReceipts = [], refreshKey }: Histor
           </button>
           <button
             type="button"
-            onClick={() => setHistorySubTab('receipts')}
+            onClick={() => { setHistorySubTab('receipts'); setHistoryOffset(0) }}
             className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
               historySubTab === 'receipts'
                 ? 'bg-emerald-600 text-white'
@@ -212,6 +217,8 @@ export default function HistoryTab({ overviewReceipts = [], refreshKey }: Histor
             )}
           </div>
         )
+      ) : historyLoading ? (
+        <div className="p-10 text-center rounded-xl bg-white border border-slate-200 text-slate-600 text-sm">Loading receiving history…</div>
       ) : filteredReceiptHistory.length === 0 ? (
         <div className="p-12 text-center rounded-xl bg-white border border-slate-200 text-slate-600">
           <Truck size={36} className="mx-auto text-slate-600 mb-2 opacity-60" />
@@ -219,6 +226,7 @@ export default function HistoryTab({ overviewReceipts = [], refreshKey }: Histor
           <p className="text-sm mt-1">Received shipments will appear here automatically.</p>
         </div>
       ) : (
+        <div className="space-y-3">
         <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
           <table className="w-full text-left text-xs text-slate-700">
             <thead className="bg-slate-50 text-[11px] uppercase text-slate-600 border-b border-slate-200">
@@ -249,12 +257,20 @@ export default function HistoryTab({ overviewReceipts = [], refreshKey }: Histor
                   <td className="py-2.5 px-3 font-mono text-amber-700">{item.serial_number || '—'}</td>
                   <td className="py-2.5 px-3 text-slate-600">{item.performed_by}</td>
                   <td className="py-2.5 px-3 text-slate-600 font-mono text-[11px]">
-                    {item.received_at ? new Date(item.received_at).toLocaleString('en-IN') : 'Recent'}
+                    {item.received_at ? parseApiDate(item.received_at).toLocaleString('en-IN') : 'Recent'}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
+        </div>
+        {(historyOffset > 0 || (historyReceipts?.length ?? 0) === HISTORY_PAGE_SIZE) && (
+          <div className="flex items-center justify-end gap-2 text-xs">
+            <button type="button" disabled={historyOffset === 0 || historyLoading} onClick={() => setHistoryOffset(prev => Math.max(0, prev - HISTORY_PAGE_SIZE))} className="secondary-button">Previous</button>
+            <span className="text-slate-600">Rows {historyOffset + 1}–{historyOffset + (historyReceipts?.length ?? 0)}</span>
+            <button type="button" disabled={(historyReceipts?.length ?? 0) < HISTORY_PAGE_SIZE || historyLoading} onClick={() => setHistoryOffset(prev => prev + HISTORY_PAGE_SIZE)} className="secondary-button">Next</button>
+          </div>
+        )}
         </div>
       )}
     </div>

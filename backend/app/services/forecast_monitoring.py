@@ -1,4 +1,5 @@
 """Retrospective forecast accuracy monitoring against realized daily sales."""
+from ..dates import business_today
 from datetime import date, timedelta
 
 from sqlalchemy import and_, func
@@ -19,7 +20,7 @@ def summarize_forecast_accuracy(
     Missing sales rows are tracked separately as ``missing_sales_days`` rather
     than being treated as zero demand.
     """
-    end_date = date.today() - timedelta(days=1)
+    end_date = business_today() - timedelta(days=1)
     start_date = end_date - timedelta(days=days - 1)
     scoped_business_id = db.info.get("business_id") if business_id is None else business_id
 

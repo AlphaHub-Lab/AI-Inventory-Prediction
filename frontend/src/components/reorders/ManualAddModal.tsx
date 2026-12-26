@@ -1,3 +1,4 @@
+import { handleTabNavigation } from '../../lib/tabNavigation'
 import { type FormEvent, useEffect, useRef, useState } from 'react'
 import { AlertCircle, Search } from 'lucide-react'
 import { api } from '../../lib/api'
@@ -224,7 +225,7 @@ export default function ManualAddModal({
         </button>
       </div>
 
-      <div className="flex flex-wrap gap-2" role="tablist" aria-label="Choose reorder item source">
+      <div className="flex flex-wrap gap-2" role="tablist" onKeyDown={handleTabNavigation} aria-label="Choose reorder item source">
         <button
           type="button"
           role="tab"

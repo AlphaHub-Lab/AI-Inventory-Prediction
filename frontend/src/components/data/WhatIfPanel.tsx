@@ -96,8 +96,9 @@ export default function WhatIfPanel({
           <input
             type="number"
             aria-label="Price change percent"
+            min={-50} max={100} step="0.1"
             value={whatIfPrice}
-            onChange={(e) => setWhatIfPrice(Number(e.target.value))}
+            onChange={(e) => setWhatIfPrice(Math.min(100, Math.max(-50, Number(e.target.value) || 0)))}
             placeholder="0"
             style={{ width: '100%', padding: '6px 10px', borderRadius: 6, border: '1px solid #cbd5e1', background: '#fff', fontSize: 13 }}
           />
@@ -108,9 +109,9 @@ export default function WhatIfPanel({
           <input
             type="number"
             aria-label="Lead time override in days"
-            min="0"
+            min="0" max="365" step="1"
             value={whatIfLead}
-            onChange={(e) => setWhatIfLead(e.target.value === '' ? '' : Math.max(0, Number(e.target.value)))}
+            onChange={(e) => setWhatIfLead(e.target.value === '' ? '' : Math.min(365, Math.max(0, Math.floor(Number(e.target.value) || 0))))}
             placeholder="Default"
             style={{ width: '100%', padding: '6px 10px', borderRadius: 6, border: '1px solid #cbd5e1', background: '#fff', fontSize: 13 }}
           />

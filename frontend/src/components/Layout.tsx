@@ -123,6 +123,7 @@ export default function Layout({
               key={key}
               type="button"
               title={label}
+              aria-label={label}
               aria-current={page === key ? 'page' : undefined}
               onClick={() => setPage(key)}
               className={page === key ? 'nav-link active' : 'nav-link'}

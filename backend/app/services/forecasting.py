@@ -1,3 +1,4 @@
+from ..dates import business_today
 from datetime import date, timedelta
 from functools import lru_cache
 import importlib.util
@@ -116,7 +117,7 @@ def _load_chronos2_pipeline():
 def _chronos_product_forecast(db: Session, product: Product, horizon_days: int):
     import pandas as pd
 
-    today = date.today()
+    today = business_today()
     rows = db.query(Sale.date, func.sum(Sale.quantity_sold)).filter(
         Sale.product_id == product.id,
         Sale.date >= today - timedelta(days=90),
@@ -196,7 +197,7 @@ def _load_timesfm25_model():
 def _timesfm_product_forecast(db: Session, product: Product, horizon_days: int):
     import numpy as np
 
-    today = date.today()
+    today = business_today()
     rows = db.query(Sale.date, func.sum(Sale.quantity_sold)).filter(
         Sale.product_id == product.id,
         Sale.date >= today - timedelta(days=90),
@@ -228,17 +229,17 @@ def _timesfm_product_forecast(db: Session, product: Product, horizon_days: int):
 
 
 def average_daily_sales(db: Session, product_id: int, lookback: int = 28) -> float:
-    start = date.today() - timedelta(days=lookback - 1)
+    start = business_today() - timedelta(days=lookback - 1)
     total, first_sale_day = db.query(
         func.coalesce(func.sum(Sale.quantity_sold), 0), func.min(Sale.date),
     ).filter(
         Sale.product_id == product_id,
         Sale.date >= start,
-        Sale.date <= date.today(),
+        Sale.date <= business_today(),
     ).one()
     if first_sale_day is None:
         return 0.0
-    observed_days = min(lookback, (date.today() - first_sale_day).days + 1)
+    observed_days = min(lookback, (business_today() - first_sale_day).days + 1)
     return float(total or 0) / max(1, observed_days)
 
 
@@ -247,7 +248,7 @@ def _trained_product_forecast(db: Session, product: Product, horizon_days: int):
     if not bundle or product.sku not in bundle["sku_codes"]:
         return None
 
-    today = date.today()
+    today = business_today()
     rows = db.query(Sale.date, func.sum(Sale.quantity_sold)).filter(
         Sale.product_id == product.id,
         Sale.date >= today - timedelta(days=60),
@@ -320,7 +321,7 @@ def forecast_product(
     if not trained or len(predictions) < horizon_days:
         velocity = average_daily_sales(db, product.id)
         for offset in range(fallback_start, horizon_days + 1):
-            target = date.today() + timedelta(days=offset)
+            target = business_today() + timedelta(days=offset)
             weekend_factor = 1.12 if target.weekday() in (5, 6) else 0.96
             predictions.append((target, max(0.0, round(velocity * weekend_factor, 2)), "seasonal_baseline", "v1"))
 
