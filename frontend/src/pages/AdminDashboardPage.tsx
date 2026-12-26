@@ -2,7 +2,7 @@ import { parseApiDate } from '../lib/format'
 import { useEffect, useState } from 'react'
 import { Activity, AlertTriangle, Building2, Database, IndianRupee, PackageCheck, RefreshCw, ShieldCheck, Users, X } from 'lucide-react'
 import { CartesianGrid, Cell, Legend, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
-import { api } from '../lib/api'
+import { api, cachedGet } from '../lib/api'
 import LoadingState from '../components/LoadingState'
 import ErrorBoundary from '../components/ErrorBoundary'
 import type { PageKey } from '../components/Layout'
@@ -52,6 +52,19 @@ export default function AdminDashboardPage({ onNavigate }: { onNavigate: (page: 
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [confirmSeed, setConfirmSeed] = useState(false)
+  const [systemInfo, setSystemInfo] = useState<{ is_production?: boolean } | null>(null)
+
+  useEffect(() => {
+    const controller = new AbortController()
+    cachedGet<{ is_production?: boolean }>('/api/system/info', 30_000, controller.signal)
+      .then(info => {
+        if (!controller.signal.aborted) setSystemInfo(info)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setSystemInfo(null)
+      })
+    return () => controller.abort()
+  }, [])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -110,7 +123,9 @@ export default function AdminDashboardPage({ onNavigate }: { onNavigate: (page: 
         <p>{selectedBusiness ? `${selectedBusiness.name} workspace` : 'Live signals across every business workspace'}{data ? ` · Updated ${parseApiDate(data.last_updated).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : ''}</p>
       </div>
       <div className="header-actions">
-        <button type="button" className="secondary-button" onClick={() => setConfirmSeed(true)} disabled={loading} title="Seed complete demo workspace, products, suppliers, and sales history"><Database size={15}/>Seed demo data</button>
+        {systemInfo?.is_production === false && (
+          <button type="button" className="secondary-button" onClick={() => setConfirmSeed(true)} disabled={loading} title="Seed complete demo workspace, products, suppliers, and sales history"><Database size={15}/>Seed demo data</button>
+        )}
         <button type="button" className="secondary-button" onClick={() => setRefreshKey(value => value + 1)} disabled={loading} title="Refresh global business signals"><RefreshCw size={15} className={loading ? 'animate-spin' : ''}/>Refresh</button>
         <button type="button" className="primary-button" onClick={() => onNavigate('admin')}><ShieldCheck size={15}/>Administrator controls</button>
       </div>
@@ -177,7 +192,7 @@ export default function AdminDashboardPage({ onNavigate }: { onNavigate: (page: 
       <section className="insight-strip global-insight-strip"><span>Expected 7-day demand <strong>{(stats?.expected_demand ?? 0).toLocaleString()} units</strong></span><span>Predicted waste exposure <strong>₹{(stats?.predicted_waste_value ?? 0).toLocaleString('en-IN')}</strong></span><span>Inventory value <strong>₹{(stats?.inventory_value ?? 0).toLocaleString('en-IN')}</strong></span><span>Recommended orders <strong>{(stats?.recommended_orders ?? 0).toLocaleString()}</strong></span><span>Active accounts <strong>{(stats?.accounts ?? 0).toLocaleString()}</strong></span></section>
     </>}
 
-    {confirmSeed && (
+    {confirmSeed && systemInfo?.is_production === false && (
       <div className="modal-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget && !loading) setConfirmSeed(false) }}>
         <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="seed-confirm-heading" style={{ maxWidth: 460 }}>
           <div className="modal-header">

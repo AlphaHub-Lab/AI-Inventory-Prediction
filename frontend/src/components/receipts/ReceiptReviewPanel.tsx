@@ -155,6 +155,7 @@ export default function ReceiptReviewPanel({
               <input
                 id="receipt-supplier-name"
                 type="text"
+                maxLength={150}
                 value={supplierName}
                 onChange={(e) => onSupplierNameChange(e.target.value)}
                 className={INPUT_CLASS}
@@ -191,6 +192,7 @@ export default function ReceiptReviewPanel({
               <input
                 id="receipt-invoice-number"
                 type="text"
+                maxLength={100}
                 value={invoiceNumber}
                 onChange={(e) => onInvoiceNumberChange(e.target.value)}
                 className={`${INPUT_CLASS} font-mono`}
@@ -274,6 +276,7 @@ export default function ReceiptReviewPanel({
                         <input
                           type="text"
                           aria-label="Product name"
+                          maxLength={255}
                           value={item.raw_product_name}
                           onChange={(e) =>
                             onUpdateItem(item._localKey, 'raw_product_name', e.target.value)

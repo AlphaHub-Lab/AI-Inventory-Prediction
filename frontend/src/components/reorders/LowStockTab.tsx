@@ -61,7 +61,7 @@ export default function LowStockTab({
                         </span>
                       )}
                       {isClothing && (item.size || item.color) && (
-                        <span className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-300 text-[10px]">
+                        <span className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 text-[10px]">
                           {item.color ? `${item.color} / ` : ''}{item.size || ''}
                         </span>
                       )}

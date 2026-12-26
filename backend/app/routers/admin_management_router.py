@@ -7,20 +7,22 @@ Handles:
 - Central audit logs
 """
 
+from concurrent.futures import Future, wait
 from datetime import datetime, timezone
 import hashlib
 import hmac
 import logging
+import queue
 import threading
-from typing import Optional
-from concurrent.futures import ThreadPoolExecutor, wait
 import time
+from typing import Any, Callable, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy import func, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from .. import database_manager
 from ..config import get_settings, is_production_env
 from ..database_manager import get_master_session, is_single_database_mode, master_database_name_for, provision_new_business_database
 from ..dependencies import get_admin_db, require_roles
@@ -32,6 +34,80 @@ logger = logging.getLogger(__name__)
 _CATALOG_SUMMARY_CACHE = {"timestamp": 0.0, "data": []}
 _CATALOG_CACHE_LOCK = threading.Lock()
 _CACHE_TTL_SECONDS = 60.0
+_MASTER_BREAKER_TTL_SECONDS = 120.0
+_MASTER_BREAKER_LOCK = threading.Lock()
+_MASTER_BREAKER_FAILURES: dict[str, float] = {}
+
+
+class _DaemonExecutor:
+    """Bounded shared executor backed by daemon threads so stuck DB probes cannot block shutdown."""
+
+    def __init__(self, max_workers: int = 5, thread_name_prefix: str = "master-catalog") -> None:
+        self._queue: queue.Queue[tuple[Future[Any], Callable[..., Any], tuple[Any, ...], dict[str, Any]]] = queue.Queue()
+        self._threads = [
+            threading.Thread(
+                target=self._worker,
+                name=f"{thread_name_prefix}-{idx + 1}",
+                daemon=True,
+            )
+            for idx in range(max_workers)
+        ]
+        for thread in self._threads:
+            thread.start()
+
+    def _worker(self) -> None:
+        while True:
+            future, fn, args, kwargs = self._queue.get()
+            try:
+                if not future.set_running_or_notify_cancel():
+                    continue
+                result = fn(*args, **kwargs)
+            except BaseException as exc:
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+            finally:
+                self._queue.task_done()
+
+    def submit(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Future[Any]:
+        future: Future[Any] = Future()
+        self._queue.put((future, fn, args, kwargs))
+        return future
+
+
+_CATALOG_EXECUTOR = _DaemonExecutor(max_workers=5, thread_name_prefix="master-catalog")
+
+
+def _master_db_unavailable(db_name: str) -> bool:
+    helper = getattr(database_manager, "is_master_db_unavailable", None)
+    if callable(helper):
+        return bool(helper(db_name))
+    with _MASTER_BREAKER_LOCK:
+        failed_at = _MASTER_BREAKER_FAILURES.get(db_name)
+        if failed_at is None:
+            return False
+        if (time.monotonic() - failed_at) >= _MASTER_BREAKER_TTL_SECONDS:
+            _MASTER_BREAKER_FAILURES.pop(db_name, None)
+            return False
+        return True
+
+
+def _record_master_db_failure(db_name: str) -> None:
+    helper = getattr(database_manager, "record_master_db_failure", None)
+    if callable(helper):
+        helper(db_name)
+        return
+    with _MASTER_BREAKER_LOCK:
+        _MASTER_BREAKER_FAILURES[db_name] = time.monotonic()
+
+
+def _clear_master_db_failure(db_name: str) -> None:
+    helper = getattr(database_manager, "clear_master_db_failure", None)
+    if callable(helper):
+        helper(db_name)
+        return
+    with _MASTER_BREAKER_LOCK:
+        _MASTER_BREAKER_FAILURES.pop(db_name, None)
 
 router = APIRouter(prefix="/api/admin-system", tags=["System Administrator"])
 
@@ -225,21 +301,49 @@ def get_database_registry(
 
 def _inspect_single_catalog(c: str) -> dict:
     db_name = f"master_{c}"
+    if _master_db_unavailable(db_name):
+        return {
+            "business_type": c,
+            "database_name": db_name,
+            "status": "error",
+            "error": "Catalog inspection temporarily unavailable",
+        }
     m_session = None
     try:
         m_session = get_master_session(c)
-        prod_count = m_session.execute(text("SELECT COUNT(*) FROM catalog.products")).fetchone()[0]
-        sup_count = m_session.execute(text("SELECT COUNT(*) FROM catalog.suppliers")).fetchone()[0]
-        samples = m_session.execute(text("SELECT id, sku, product_name, category FROM catalog.products LIMIT 5")).fetchall()
+        rows = m_session.execute(text("""
+            SELECT
+                (SELECT COUNT(*) FROM catalog.products) AS prod_count,
+                (SELECT COUNT(*) FROM catalog.suppliers) AS sup_count,
+                p.id,
+                p.sku,
+                p.product_name,
+                p.category
+            FROM (SELECT 1) AS _dummy
+            LEFT JOIN (
+                SELECT id, sku, product_name, category
+                FROM catalog.products
+                LIMIT 5
+            ) AS p ON 1 = 1
+        """)).fetchall()
+        prod_count = rows[0][0] if rows else 0
+        sup_count = rows[0][1] if rows else 0
+        samples = [
+            {"id": str(r[2]), "sku": r[3], "name": r[4], "category": r[5]}
+            for r in rows
+            if r[2] is not None
+        ]
+        _clear_master_db_failure(db_name)
         return {
             "business_type": c,
             "database_name": db_name,
             "status": "online",
             "product_count": prod_count,
             "supplier_count": sup_count,
-            "sample_products": [{"id": str(s[0]), "sku": s[1], "name": s[2], "category": s[3]} for s in samples]
+            "sample_products": samples,
         }
     except Exception:
+        _record_master_db_failure(db_name)
         logger.warning("Master catalog inspection failed for %s", db_name, exc_info=True)
         return {
             "business_type": c,
@@ -269,16 +373,28 @@ def get_master_catalogs_summary(
 
     catalogs = ["medical", "grocery", "restaurant", "stationery", "dairy"]
     results = {}
+    future_to_cat: dict[Future[dict], str] = {}
 
-    executor = ThreadPoolExecutor(max_workers=5)
-    try:
-        future_to_cat = {executor.submit(_inspect_single_catalog, c): c for c in catalogs}
+    for c in catalogs:
+        db_name = f"master_{c}"
+        if _master_db_unavailable(db_name):
+            results[c] = {
+                "business_type": c,
+                "database_name": db_name,
+                "status": "error",
+                "error": "Catalog inspection temporarily unavailable",
+            }
+            continue
+        future_to_cat[_CATALOG_EXECUTOR.submit(_inspect_single_catalog, c)] = c
+
+    if future_to_cat:
         done, not_done = wait(future_to_cat.keys(), timeout=8.0)
         for future in done:
             cat = future_to_cat[future]
             try:
                 results[cat] = future.result()
             except Exception:
+                _record_master_db_failure(f"master_{cat}")
                 logger.warning("Master catalog worker failed for %s", cat, exc_info=True)
                 results[cat] = {
                     "business_type": cat,
@@ -289,14 +405,13 @@ def get_master_catalogs_summary(
         for future in not_done:
             cat = future_to_cat[future]
             future.cancel()
+            _record_master_db_failure(f"master_{cat}")
             results[cat] = {
                 "business_type": cat,
                 "database_name": f"master_{cat}",
                 "status": "error",
                 "error": "Catalog inspection timed out"
             }
-    finally:
-        executor.shutdown(wait=False, cancel_futures=True)
 
     ordered_summary = [results[c] for c in catalogs if c in results]
     if ordered_summary and all(item.get("status") == "online" for item in ordered_summary):

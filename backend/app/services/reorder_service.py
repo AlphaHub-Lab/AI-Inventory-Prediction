@@ -946,22 +946,25 @@ def build_shared_overview(db: Session, user: User) -> dict[str, Any]:
     expired: list[dict[str, Any]] = []
     expiring: list[dict[str, Any]] = []
     if capability["features"].get("expiry", False):
+        warn_days = capability.get("expiry_warning_days", 7)
+        expiry_cutoff = today + timedelta(days=max(warn_days, 0))
         batches = (
             db.scalars(
                 select(InventoryBatch)
-                .options(joinedload(InventoryBatch.product))
-                .where(InventoryBatch.quantity > 0, InventoryBatch.expiry_date.is_not(None))
+                .where(
+                    InventoryBatch.quantity > 0,
+                    InventoryBatch.expiry_date.is_not(None),
+                    InventoryBatch.expiry_date <= expiry_cutoff,
+                )
             )
-            .unique()
             .all()
         )
         expired_by_product: dict[int, list[InventoryBatch]] = {}
         expiring_by_product: dict[int, list[InventoryBatch]] = {}
-        warn_days = capability.get("expiry_warning_days", 7)
         for batch in batches:
             if batch.expiry_date <= today:
                 expired_by_product.setdefault(batch.product_id, []).append(batch)
-            elif warn_days > 0 and batch.expiry_date <= today + timedelta(days=warn_days):
+            elif warn_days > 0:
                 expiring_by_product.setdefault(batch.product_id, []).append(batch)
         products_by_id = {p.id: p for p in products}
         for product_id, rows in expired_by_product.items():
@@ -1386,21 +1389,40 @@ def receive_shared_stock(
 ) -> dict[str, Any]:
     total = 0
     try:
+        product_ids = sorted({line["product_id"] for line in items if line.get("product_id") is not None})
+        products_by_id = (
+            {
+                p.id: p
+                for p in db.scalars(
+                    select(Product).where(Product.id.in_(product_ids)).order_by(Product.id).with_for_update()
+                ).all()
+            }
+            if product_ids
+            else {}
+        )
+        reorder_ids = sorted({line["reorder_id"] for line in items if line.get("reorder_id")})
+        reorders_by_id = (
+            {
+                r.id: r
+                for r in db.scalars(
+                    select(ReorderBasketItem)
+                    .where(ReorderBasketItem.id.in_(reorder_ids))
+                    .order_by(ReorderBasketItem.id)
+                    .with_for_update()
+                ).all()
+            }
+            if reorder_ids
+            else {}
+        )
         for line in items:
             qty = int(validate_positive_quantity(line.get("received_quantity"), "Received quantity", require_whole=True))
             purchase_price = validate_non_negative_finite(line.get("purchase_price"), "Purchase price")
-            product = db.scalar(
-                select(Product).where(Product.id == line["product_id"]).with_for_update()
-            )
+            product = products_by_id.get(line["product_id"])
             if not product:
                 raise HTTPException(404, f"Product {line['product_id']} not found.")
             reorder_id = line.get("reorder_id")
             if reorder_id:
-                reorder = db.scalar(
-                    select(ReorderBasketItem)
-                    .where(ReorderBasketItem.id == reorder_id)
-                    .with_for_update()
-                )
+                reorder = reorders_by_id.get(reorder_id)
                 if (
                     reorder is None
                     or reorder.product_id != product.id
@@ -1633,7 +1655,7 @@ def export_shared_reorder_csv(
         batches = db.scalars(
             select(InventoryBatch)
             .where(InventoryBatch.product_id.in_(product_ids), InventoryBatch.quantity > 0)
-            .order_by(InventoryBatch.id.desc())
+            .order_by(InventoryBatch.received_date.desc(), InventoryBatch.created_at.desc())
         ).all()
         for batch in batches:
             if batch.product_id not in latest_batch_by_product and batch.lot_number:
@@ -1675,12 +1697,11 @@ def process_shared_wholesaler_upload(
     business_type = getattr(user, "business_type_val", "grocery") or "grocery"
     parsed = parse_receipt_text_or_vision(text_body, filename, business_type, file_bytes=raw)
     parsed["file_hash"] = compute_file_hash(raw)
-    master_db = open_master_db_safe(business_type)
-    try:
-        matched = match_shared_products(parsed.get("items", []), db, master_db)
-    finally:
-        if master_db is not None:
-            master_db.close()
+    matched = match_shared_products(
+        parsed.get("items", []),
+        db,
+        master_db_factory=lambda: open_master_db_safe(business_type),
+    )
     receipt_id = save_shared_receipt(
         db,
         filename=filename,
@@ -1753,7 +1774,7 @@ def confirm_shared_wholesaler_upload(
     invoice_number = str(payload.get("invoice_number") or "").strip()
     existing_invoice_id = None
     if supplier_name and invoice_number:
-        supplier = db.scalar(select(Supplier).where(Supplier.name == supplier_name).limit(1))
+        supplier = db.scalar(select(Supplier).where(func.lower(Supplier.name) == supplier_name.lower()).limit(1))
         if supplier is not None:
             existing_invoice_id = db.scalar(
                 select(Purchase.id)
@@ -1775,11 +1796,28 @@ def confirm_shared_wholesaler_upload(
         .where(ReceiptImportItem.receipt_import_id == receipt.id)
         .order_by(ReceiptImportItem.id)
     ).all()
+    raw_items = payload.get("items") or []
+    candidate_pids: set[int] = set()
+    for r in staged_rows:
+        if r.matched_product_id is not None:
+            candidate_pids.add(int(r.matched_product_id))
+    for item in raw_items:
+        pid_raw = item.get("product_id") if item.get("product_id") is not None else item.get("matched_product_id")
+        if pid_raw is not None:
+            try:
+                candidate_pids.add(int(pid_raw))
+            except (TypeError, ValueError):
+                pass
+    products_by_id = (
+        {p.id: p for p in db.scalars(select(Product).where(Product.id.in_(candidate_pids))).all()}
+        if candidate_pids
+        else {}
+    )
     prepared_items = validate_wholesaler_confirm_rows(
-        payload.get("items") or [],
+        raw_items,
         staged_rows=staged_rows,
         import_id=receipt.id,
-        lookup_product=lambda pid: db.get(Product, pid),
+        lookup_product=products_by_id.get,
         require_whole_quantity=True,
         allow_mrp_as_selling=False,
     )

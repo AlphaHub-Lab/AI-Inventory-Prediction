@@ -64,7 +64,8 @@ button:focus-visible,a:focus-visible,.search input:focus-visible,.checkout-searc
 .avatar{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;background:#ccefe1;color:#14332c;font-weight:700}
 .sidebar-user strong,.sidebar-user small{display:block;font-size:12px}
 .sidebar-user small{color:#86a39a;text-transform:capitalize}
-.icon-button{background:transparent;color:#afc4bd;border:0;margin-left:auto}
+.icon-button{background:transparent;color:#4b6257;border:0;margin-left:auto}
+.sidebar .icon-button{color:#afc4bd}
 .content{margin-left:250px;width:calc(100% - 250px);padding:40px;max-width:1680px}
 .page-header{display:flex;align-items:flex-start;justify-content:space-between;margin-bottom:28px;gap:18px}
 .page-header h1{font-size:30px;letter-spacing:-1.1px;margin:5px 0 5px;color:#172d27}
@@ -430,7 +431,6 @@ button:focus-visible,a:focus-visible,.search input:focus-visible,.checkout-searc
 .kpi-card{padding:17px}
 .kpi-card p{margin-top:12px}
 .dashboard-kpis{grid-template-columns:repeat(4,minmax(0,1fr))!important;gap:14px}
-.dashboard-kpis .kpi-card{border-top:0!important}
 .dashboard-kpis .kpi-icon{background:#eef7f2;width:35px;height:35px}
 .chart-grid{grid-template-columns:minmax(0,1.8fr) minmax(290px,1fr);gap:15px}
 .chart-grid .panel{min-width:0}

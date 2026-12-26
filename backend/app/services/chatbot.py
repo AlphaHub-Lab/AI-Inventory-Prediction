@@ -15,6 +15,7 @@ from pathlib import Path
 import httpx
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 from .forecasting import forecast_sum
 from .store_config import is_low_stock
 from ..models import KnowledgeChunk, KnowledgeDocument, Product, ReorderRecommendation, Sale, Supplier, WastePrediction
@@ -278,6 +279,28 @@ _LOCAL_MODEL_LOCK = threading.Lock()
 _LOCAL_GENERATION_LOCK = threading.Semaphore(1)
 _LOCAL_GENERATION_TIMEOUT_S = float(os.getenv("CHATBOT_LOCAL_LOCK_TIMEOUT", "15"))
 _NUMERIC_FACT = re.compile(r"(?<![\w])₹?\s*-?\d+(?:[,.]\d+)*(?:%|₹)?")
+_HTTP_CLIENT: httpx.AsyncClient | None = None
+_HTTP_CLIENT_LOCK = threading.Lock()
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _HTTP_CLIENT
+    client = _HTTP_CLIENT
+    if client is not None and not client.is_closed:
+        return client
+    with _HTTP_CLIENT_LOCK:
+        if _HTTP_CLIENT is None or _HTTP_CLIENT.is_closed:
+            _HTTP_CLIENT = httpx.AsyncClient(timeout=6.0)
+        return _HTTP_CLIENT
+
+
+async def close_http_client() -> None:
+    global _HTTP_CLIENT
+    with _HTTP_CLIENT_LOCK:
+        client = _HTTP_CLIENT
+        _HTTP_CLIENT = None
+    if client is not None and not client.is_closed:
+        await client.aclose()
 
 
 def _is_grounded_numeric(generated: str, source_text: str) -> bool:
@@ -396,26 +419,26 @@ async def generate_llm_response(original_response: str, message: str, citations:
         }
 
     try:
-        async with httpx.AsyncClient(timeout=6.0) as client:
-            resp = await client.post(
-                endpoint,
-                headers={
-                    "Authorization": f"Bearer {settings.llm_api_key}",
-                    "Content-Type": "application/json"
-                },
-                json=payload
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                choices = data.get("choices", [])
-                if choices and "message" in choices[0] and choices[0]["message"].get("content"):
-                    generated = choices[0]["message"]["content"].strip()
-                    if _is_grounded_numeric(generated, grounding_source):
-                        return generated or original_response
-                    logger.warning("External LLM response introduced unsupported numeric facts; using validated system output.")
-                    return original_response
-            else:
-                logger.warning("LLM API call returned status %s. Using validated system output.", resp.status_code)
+        client = _get_http_client()
+        resp = await client.post(
+            endpoint,
+            headers={
+                "Authorization": f"Bearer {settings.llm_api_key}",
+                "Content-Type": "application/json"
+            },
+            json=payload
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            choices = data.get("choices", [])
+            if choices and "message" in choices[0] and choices[0]["message"].get("content"):
+                generated = choices[0]["message"]["content"].strip()
+                if _is_grounded_numeric(generated, grounding_source):
+                    return generated or original_response
+                logger.warning("External LLM response introduced unsupported numeric facts; using validated system output.")
+                return original_response
+        else:
+            logger.warning("LLM API call returned status %s. Using validated system output.", resp.status_code)
     except Exception as e:
         logger.warning("LLM API call skipped (%s). Using validated system output.", type(e).__name__)
 
@@ -444,9 +467,9 @@ async def answer(db: Session, message: str) -> tuple[str, str, dict, list[dict]]
     citations: list[dict] = []
     tool = AUTHORIZED_TOOLS.get(intent)
     if tool is not None:
-        response, data = tool(db, message)
+        response, data = await run_in_threadpool(tool, db, message)
     else:
-        citations = retrieve(db, message)
+        citations = await run_in_threadpool(retrieve, db, message)
         if citations:
             response, data = citations[0]["content"], {"source": citations[0]["title"]}
         else:
@@ -454,7 +477,7 @@ async def answer(db: Session, message: str) -> tuple[str, str, dict, list[dict]]
                 "I’m Stockwise, an inventory assistant. I can help with live stock, forecasts, expiry, waste, reorders, sales, suppliers, and business policies stored in this system. I can’t answer general questions outside those topics.",
                 {},
             )
-    
+
     # Unknown, ungrounded prompts receive the fixed scope response directly.
     # Local LLM phrasing is reserved for validated tool results or retrieved RAG context.
     final_response = await generate_llm_response(response, message, citations) if tool is not None or citations else response

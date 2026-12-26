@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { useRef, useState } from 'react'
 import { AlertTriangle, Barcode, CheckCircle2, RefreshCw, UploadCloud, X } from 'lucide-react'
 import Modal from '../Modal'
 import type { WholesalerCandidate } from '../../types'
@@ -15,6 +15,7 @@ interface WholesalerModalProps {
   onUploadFile: (file: File) => void
   onResetFile: () => void
   onSelectCandidate: (rowIndex: number, candidate: WholesalerCandidate) => void
+  onClearCandidate?: (rowIndex: number) => void
   onConfirm: () => void
 }
 
@@ -29,10 +30,13 @@ export default function WholesalerModal({
   onUploadFile,
   onResetFile,
   onSelectCandidate,
+  onClearCandidate,
   onConfirm
 }: WholesalerModalProps) {
   const fileInputRef = useRef<HTMLInputElement>(null)
+  const [dragging, setDragging] = useState(false)
   const readyCount = data ? data.items.filter((i) => i.status === 'matched' && Number.isFinite(i.quantity) && i.quantity > 0).length : 0
+  const skippedCount = data ? Math.max(0, data.items.length - readyCount) : 0
 
   return (
     <Modal
@@ -81,12 +85,7 @@ export default function WholesalerModal({
       )}
 
       {!data && (
-        <div
-          role="button" tabIndex={0} aria-label="Choose delivery file"
-          onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); fileInputRef.current?.click() } }}
-          onClick={() => fileInputRef.current?.click()}
-          className="border-2 border-dashed border-slate-200 hover:border-blue-500 rounded-2xl p-8 text-center cursor-pointer bg-white hover:bg-slate-50 transition group"
-        >
+        <div>
           <input
             type="file"
             ref={fileInputRef}
@@ -98,19 +97,41 @@ export default function WholesalerModal({
               if (file) onUploadFile(file)
             }}
           />
-          <div className="w-12 h-12 rounded-xl bg-blue-50 border border-blue-200 text-blue-400 flex items-center justify-center mx-auto mb-3 group-hover:scale-105 transition">
-            <UploadCloud size={24} />
-          </div>
-          <p className="font-semibold text-slate-900 text-base">Click to upload supplier delivery file</p>
-          <p className="text-xs text-slate-600 mt-1">
-            Supports CSV, XLSX, XLS, PDF, PNG, JPG, and JSON (max 15 MB)
-          </p>
-          {uploading && (
-            <div className="mt-4 flex items-center justify-center gap-2 text-sm text-blue-700">
-              <RefreshCw size={16} className="animate-spin" />
-              <span>Extracting line items, preserving barcodes &amp; serials, and matching catalog…</span>
+          <button
+            type="button"
+            disabled={uploading}
+            aria-label="Choose or drop delivery file"
+            onClick={() => fileInputRef.current?.click()}
+            onDragOver={(e) => {
+              e.preventDefault()
+              if (!uploading) setDragging(true)
+            }}
+            onDragLeave={() => setDragging(false)}
+            onDrop={(e) => {
+              e.preventDefault()
+              setDragging(false)
+              if (uploading) return
+              const file = e.dataTransfer.files?.[0]
+              if (file) onUploadFile(file)
+            }}
+            className={`w-full border-2 border-dashed rounded-2xl p-8 text-center cursor-pointer transition group disabled:opacity-60 disabled:cursor-wait ${
+              dragging ? 'border-blue-500 bg-blue-50/40' : 'border-slate-200 hover:border-blue-500 bg-white hover:bg-slate-50'
+            }`}
+          >
+            <div className="w-12 h-12 rounded-xl bg-blue-50 border border-blue-200 text-blue-700 flex items-center justify-center mx-auto mb-3 group-hover:scale-105 transition">
+              <UploadCloud size={24} />
             </div>
-          )}
+            <p className="font-semibold text-slate-900 text-base">Click or drag a supplier delivery file here</p>
+            <p className="text-xs text-slate-600 mt-1">
+              Supports CSV, XLSX, XLS, PDF, PNG, JPG, and JSON (max 15 MB)
+            </p>
+            {uploading && (
+              <div className="mt-4 flex items-center justify-center gap-2 text-sm text-blue-700">
+                <RefreshCw size={16} className="animate-spin" />
+                <span>Extracting line items, preserving barcodes &amp; serials, and matching catalog…</span>
+              </div>
+            )}
+          </button>
         </div>
       )}
 
@@ -207,7 +228,18 @@ export default function WholesalerModal({
                             </select>
                           </div>
                         ) : isMatched ? (
-                          <span className="font-semibold text-emerald-700">{item.matched_product_name}</span>
+                          <div className="flex flex-col items-start gap-1">
+                            <span className="font-semibold text-emerald-700">{item.matched_product_name}</span>
+                            {onClearCandidate && item.candidates && item.candidates.length > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => onClearCandidate(idx)}
+                                className="text-[11px] text-blue-700 hover:underline"
+                              >
+                                Change match
+                              </button>
+                            )}
+                          </div>
                         ) : isNotFound ? (
                           <span className="text-slate-600 italic">Not Found in Catalog</span>
                         ) : (
@@ -240,7 +272,7 @@ export default function WholesalerModal({
                               : isReview
                               ? 'bg-amber-50 text-amber-700 border border-amber-200'
                               : isNotFound
-                              ? 'bg-blue-50 text-blue-400 border border-blue-200'
+                              ? 'bg-blue-50 text-blue-700 border border-blue-200'
                               : 'bg-rose-50 text-rose-700 border border-rose-200'
                           }`}
                         >
@@ -258,6 +290,11 @@ export default function WholesalerModal({
             <div className="text-xs text-slate-600">
               Ready to Add into Stock:{' '}
               <strong className="text-emerald-700 font-mono text-sm">{readyCount} items</strong>
+              {skippedCount > 0 && (
+                <span className="ml-2 text-amber-800">
+                  ({skippedCount} unmatched or invalid {skippedCount === 1 ? 'row' : 'rows'} will be skipped)
+                </span>
+              )}
             </div>
             <div className="flex gap-2">
               <button

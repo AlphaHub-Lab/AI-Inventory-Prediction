@@ -175,13 +175,37 @@ def import_master_product(
     Does NOT copy the whole catalog - only imports the specific required product.
     Store sets its own store selling price, purchase price, initial stock, and supplier.
     """
-    # 1. Fetch from Master DB
-    try:
-        m_row = master_db.execute(text("""
+    # 1. Fetch from Master DB without casting id::text
+    raw_master_id = body.master_product_id.strip()
+    if raw_master_id.isdigit():
+        lookup_sql = """
             SELECT id, sku, barcode, product_name, brand, category, subcategory, description
             FROM catalog.products
-            WHERE id::text = :id OR sku = :id
-        """), {"id": body.master_product_id}).fetchone()
+            WHERE id = :num_id OR sku = :sku
+        """
+        lookup_params: Dict[str, Any] = {"num_id": int(raw_master_id), "sku": raw_master_id}
+    else:
+        parsed_uuid: Optional[str] = None
+        try:
+            parsed_uuid = str(uuid.UUID(raw_master_id))
+        except ValueError:
+            parsed_uuid = None
+        if parsed_uuid is not None:
+            lookup_sql = """
+                SELECT id, sku, barcode, product_name, brand, category, subcategory, description
+                FROM catalog.products
+                WHERE id = :uuid_id OR sku = :sku
+            """
+            lookup_params = {"uuid_id": parsed_uuid, "sku": raw_master_id}
+        else:
+            lookup_sql = """
+                SELECT id, sku, barcode, product_name, brand, category, subcategory, description
+                FROM catalog.products
+                WHERE sku = :sku
+            """
+            lookup_params = {"sku": raw_master_id}
+    try:
+        m_row = master_db.execute(text(lookup_sql), lookup_params).fetchone()
     except Exception as exc:
         raise HTTPException(503, "The master catalog database is unavailable.") from exc
 

@@ -1,11 +1,75 @@
 const API_ROOT = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '')
-// Render's free web service can need close to a minute to wake after inactivity.
-const API_TIMEOUT_MS = 65_000
+const DEFAULT_API_TIMEOUT_MS = 35_000
+const HEAVY_API_TIMEOUT_MS = 120_000
 const RETRY_DELAY_MS = 1_500
 let desktopApiRoot: Promise<string> | undefined
 let warnedRelativeApiRoot = false
 
 export type ApiError = Error & { status?: number }
+export type ApiRequestInit = RequestInit & { timeoutMs?: number }
+
+type CacheEntry = { value: unknown; expiresAt: number; generation: number }
+type InFlightEntry = { promise: Promise<unknown>; generation: number }
+const responseCache = new Map<string, CacheEntry>()
+const inFlightGets = new Map<string, InFlightEntry>()
+
+function cleanEndpointPath(path: string): string {
+  return path.split('?')[0].replace(/\/+$/, '')
+}
+
+function isHeavyRoute(path: string): boolean {
+  const clean = cleanEndpointPath(path)
+  return (
+    clean.includes('/upload') ||
+    clean.includes('/import') ||
+    clean.includes('/forecasts/generate') ||
+    clean.includes('/insights/refresh')
+  )
+}
+
+function resolveTimeoutMs(path: string, explicitTimeoutMs?: number): number {
+  if (typeof explicitTimeoutMs === 'number' && Number.isFinite(explicitTimeoutMs) && explicitTimeoutMs > 0) {
+    return explicitTimeoutMs
+  }
+  return isHeavyRoute(path) ? HEAVY_API_TIMEOUT_MS : DEFAULT_API_TIMEOUT_MS
+}
+
+function isOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false
+}
+
+function isRawBody(body: BodyInit): boolean {
+  return (
+    body instanceof FormData ||
+    body instanceof URLSearchParams ||
+    body instanceof Blob ||
+    body instanceof ArrayBuffer ||
+    ArrayBuffer.isView(body)
+  )
+}
+
+function abortReason(signal?: AbortSignal | null): unknown {
+  return signal?.reason ?? new DOMException('Aborted', 'AbortError')
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal | null): Promise<T> {
+  if (!signal) return promise
+  if (signal.aborted) return Promise.reject(abortReason(signal))
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortReason(signal))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      value => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(value)
+      },
+      err => {
+        signal.removeEventListener('abort', onAbort)
+        reject(err)
+      }
+    )
+  })
+}
 
 function apiRoot(): Promise<string> {
   if (API_ROOT) return Promise.resolve(API_ROOT)
@@ -86,18 +150,34 @@ export const getToken = (): string | null => {
   return inMemoryToken
 }
 
+export const invalidateApiCache = (prefix?: string) => {
+  if (!prefix) {
+    responseCache.clear()
+    inFlightGets.clear()
+    return
+  }
+  for (const key of Array.from(responseCache.keys())) {
+    if (key.startsWith(prefix)) responseCache.delete(key)
+  }
+  for (const key of Array.from(inFlightGets.keys())) {
+    if (key.startsWith(prefix)) inFlightGets.delete(key)
+  }
+}
+
 export const setSession = (access: string) => {
   sessionGeneration += 1
   inMemoryToken = access
+  invalidateApiCache()
 }
 
 export const clearSession = () => {
   sessionGeneration += 1
   inMemoryToken = null
   refreshRequest = null
+  invalidateApiCache()
 }
 
-function createCombinedSignal(callerSignal?: AbortSignal | null, timeoutMs = API_TIMEOUT_MS) {
+function createCombinedSignal(callerSignal?: AbortSignal | null, timeoutMs = DEFAULT_API_TIMEOUT_MS) {
   const controller = new AbortController()
   let timedOut = false
   const onCallerAbort = () => controller.abort(callerSignal?.reason)
@@ -138,30 +218,41 @@ function readableError(value: unknown): string | null {
   return null
 }
 
-async function send(path: string, init: RequestInit, token = getToken()): Promise<Response> {
-  const headers = new Headers(init.headers)
+async function send(path: string, init: ApiRequestInit, token = getToken()): Promise<Response> {
+  const { timeoutMs, ...fetchInit } = init
+  const headers = new Headers(fetchInit.headers)
   if (token) {
     headers.set('Authorization', `Bearer ${token}`)
   }
-  if (init.body && !(init.body instanceof FormData)) {
+  if (fetchInit.body && !headers.has('Content-Type') && !isRawBody(fetchInit.body)) {
     headers.set('Content-Type', 'application/json')
   }
 
-  const combined = createCombinedSignal(init.signal)
+  if (fetchInit.signal?.aborted) {
+    throw abortReason(fetchInit.signal)
+  }
+  if (isOffline()) {
+    throw new Error('You appear to be offline. Please check your internet connection and try again.')
+  }
+
+  const combined = createCombinedSignal(fetchInit.signal, resolveTimeoutMs(path, timeoutMs))
   try {
     const root = await apiRoot()
     return await fetch(`${root}${path}`, {
-      ...init,
+      ...fetchInit,
       signal: combined.signal,
       headers,
       credentials: 'include' // Always transmit HTTP cookies in real time (Zero localStorage)
     })
   } catch (error) {
-    if (init.signal?.aborted) {
+    if (fetchInit.signal?.aborted) {
       throw error
     }
     if (combined.didTimeout() || (error instanceof DOMException && error.name === 'AbortError')) {
-      throw new Error('The server took too long to respond. Please try again.')
+      throw new Error('The request timed out while waiting for the server. Please try again.')
+    }
+    if (isOffline()) {
+      throw new Error('You appear to be offline. Please check your internet connection and try again.')
     }
     throw new Error('Unable to reach the server. Please check that the backend is running and try again.')
   } finally {
@@ -173,8 +264,9 @@ async function refreshAccessToken(): Promise<string | null | false> {
   if (!refreshRequest) {
     const generation = sessionGeneration
     const currentRefresh = (async () => {
+      if (isOffline()) return false
       let response: Response
-      const combined = createCombinedSignal(undefined)
+      const combined = createCombinedSignal(undefined, DEFAULT_API_TIMEOUT_MS)
       try {
         const root = await apiRoot()
         response = await fetch(`${root}/api/auth/refresh`, {
@@ -186,12 +278,16 @@ async function refreshAccessToken(): Promise<string | null | false> {
         combined.cleanup()
       }
       if (generation !== sessionGeneration) return false
-      if (!response.ok) return response.status === 401 ? null : false
-      const payload = await response.json().catch(() => null)
+      if (!response.ok) return (response.status === 401 || response.status === 403) ? null : false
+      const payload: unknown = await response.json().catch(() => null)
       if (generation !== sessionGeneration) return false
-      if (typeof payload?.access_token !== 'string') return null
-      setSession(payload.access_token)
-      return payload.access_token
+      const token =
+        payload && typeof payload === 'object' && 'access_token' in payload
+          ? (payload as Record<string, unknown>).access_token
+          : null
+      if (typeof token !== 'string') return null
+      setSession(token)
+      return token
     })().finally(() => {
       if (refreshRequest === currentRefresh) refreshRequest = null
     })
@@ -200,14 +296,21 @@ async function refreshAccessToken(): Promise<string | null | false> {
   return refreshRequest
 }
 
-export async function apiResponse(path: string, init: RequestInit = {}): Promise<Response> {
+export async function apiResponse(path: string, init: ApiRequestInit = {}): Promise<Response> {
   const genAtStart = sessionGeneration
+  const cleanPath = cleanEndpointPath(path)
   let response = await send(path, init)
   if ((response.status === 502 || response.status === 504) && isIdempotentMethod(init.method)) {
+    if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+      window.dispatchEvent(
+        new CustomEvent('api-retry', {
+          detail: { path: cleanPath, status: response.status, attempt: 1 }
+        })
+      )
+    }
     await waitWithSignal(RETRY_DELAY_MS, init.signal)
     response = await send(path, init)
   }
-  const cleanPath = path.split('?')[0].replace(/\/+$/, '')
   const authRoute = ['/api/auth/login', '/api/auth/refresh', '/api/auth/logout'].includes(cleanPath)
   if (response.status === 401 && !authRoute && genAtStart === sessionGeneration) {
     const genBeforeRefresh = sessionGeneration
@@ -222,18 +325,22 @@ export async function apiResponse(path: string, init: RequestInit = {}): Promise
 
   if (!response.ok) {
     const text = await response.text().catch(() => '')
-    let payload: any = null
+    let payload: unknown = null
     try {
-      payload = JSON.parse(text)
+      payload = JSON.parse(text) as unknown
     } catch {
       payload = null
     }
-    let message = readableError(payload?.error) || readableError(payload?.detail) || readableError(payload?.message)
+    const payloadRecord = payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : null
+    let message =
+      readableError(payloadRecord?.error) ||
+      readableError(payloadRecord?.detail) ||
+      readableError(payloadRecord?.message)
 
     if (!message && text) {
       if (text.includes('FUNCTION_INVOCATION_FAILED')) {
         message = 'The backend failed to start. Please check the backend service logs and environment variables.'
-      } else if (!text.includes('<html') && text.length < 250) {
+      } else if (!text.toLowerCase().includes('<html') && text.length < 250) {
         message = text
       }
     }
@@ -247,9 +354,45 @@ export async function apiResponse(path: string, init: RequestInit = {}): Promise
   return response
 }
 
-export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
+export async function api<T>(path: string, init: ApiRequestInit = {}): Promise<T> {
   const response = await apiResponse(path, init)
   if (response.status === 204) return undefined as T
-  const payload = await response.json().catch(() => null)
-  return payload as T
+  const text = await response.text()
+  if (!text.trim()) return null as T
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    throw new Error('Received an invalid response from the server. Please try again.')
+  }
+}
+
+export async function cachedGet<T>(path: string, ttlMs = 30_000, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) throw abortReason(signal)
+  const generation = sessionGeneration
+  const now = Date.now()
+  const cached = responseCache.get(path)
+  if (cached && cached.generation === generation && cached.expiresAt > now) {
+    return cached.value as T
+  }
+  const existing = inFlightGets.get(path)
+  if (existing && existing.generation === generation) {
+    return raceWithSignal(existing.promise as Promise<T>, signal)
+  }
+  const entry: InFlightEntry = {
+    generation,
+    promise: api<T>(path)
+      .then(value => {
+        if (generation === sessionGeneration && ttlMs > 0) {
+          responseCache.set(path, { value, expiresAt: Date.now() + ttlMs, generation })
+        }
+        return value
+      })
+      .finally(() => {
+        if (inFlightGets.get(path) === entry) {
+          inFlightGets.delete(path)
+        }
+      })
+  }
+  inFlightGets.set(path, entry)
+  return raceWithSignal(entry.promise as Promise<T>, signal)
 }

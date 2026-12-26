@@ -2,21 +2,42 @@ from collections.abc import Callable
 from typing import Generator, Optional
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
-from sqlalchemy import func, inspect
-from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.orm import Session, joinedload
-from sqlalchemy.orm.exc import DetachedInstanceError
-from .config import get_settings
+from sqlalchemy import inspect
+from sqlalchemy.orm import Session
 from .database_manager import get_admin_session, get_local_session, get_master_session, is_single_database_mode
-from .models import AuthSession, Business, User, UserPermission, utc_now
-from .security import InvalidTokenError, decode_token
+from .db import (
+    apply_user_context_to_session,
+    extract_request_token,
+    resolve_authenticated_user,
+)
+from .models import User, UserPermission
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
 _CATALOG_SCHEMA_VERIFIED_ENGINES: set[int] = set()
 
 
-def get_admin_db() -> Generator[Session, None, None]:
-    """Yield a database session connected to admin_db."""
+def get_admin_db(request: Request) -> Generator[Session, None, None]:
+    """Yield a session connected to the primary/governance database.
+
+    In shared-database mode this reuses the request's primary session created
+    by ``get_db`` (or creates one that ``get_db`` can reuse) so each request
+    checks out at most one pool connection.
+    """
+    if is_single_database_mode():
+        existing = getattr(request.state, "_primary_db", None)
+        if existing is not None:
+            yield existing
+            return
+        db = get_admin_session()
+        request.state._primary_db = db
+        try:
+            yield db
+        finally:
+            if getattr(request.state, "_primary_db", None) is db:
+                request.state._primary_db = None
+            db.close()
+        return
+
     db = get_admin_session()
     try:
         yield db
@@ -31,84 +52,39 @@ def get_current_user(
 ) -> User:
     """
     Authenticate user via Authorization header Bearer token OR secure session cookie.
-    Validates active session in admin_db.auth_sessions.
+    Validates active session via a single joined User/Business/AuthSession query
+    and reuses per-request auth state cached by ``get_db`` when the token matches.
     Attaches business context (business_id, business_type, local_database_name, master_database_name).
     """
-    auth_token = token
-    if not auth_token:
-        auth_token = request.cookies.get("session_token") or request.cookies.get("access_token")
+    auth_token = extract_request_token(request, token)
     if not auth_token:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication required. Please sign in."
         )
 
-    try:
-        payload = decode_token(auth_token, get_settings().secret_key)
-        email = payload.get("sub")
-        session_id = payload.get("sid")
-        if not email or not session_id or payload.get("type") != "access":
-            raise ValueError("invalid token")
-    except (InvalidTokenError, ValueError):
+    cached_user = getattr(request.state, "_cached_auth_user", None)
+    cached_token = getattr(request.state, "_cached_auth_token", None)
+    if cached_user is not None and cached_token == auth_token:
+        apply_user_context_to_session(admin_db, cached_user)
+        return cached_user
+
+    user, error_code = resolve_authenticated_user(admin_db, auth_token, request)
+    if error_code == "invalid_token":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired access token."
         )
-
-    admin_db.info["auth_email"] = email
-    user = (
-        admin_db.query(User)
-        .options(joinedload(User.business))
-        .filter(func.lower(User.email) == str(email).lower(), User.is_active.is_(True))
-        .first()
-    )
-    if not user:
+    if error_code == "inactive_business":
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="User account is inactive or missing."
+            detail="Your business workspace is inactive or missing."
         )
-
-    admin_db.info["auth_email"] = user.email
-    if user.role == "admin":
-        admin_db.info["super_admin"] = True
-    elif user.business_id is not None:
-        admin_db.info["business_id"] = user.business_id
-
-    active_session = admin_db.query(AuthSession.id).filter(
-        AuthSession.id == session_id,
-        AuthSession.user_id == user.id,
-        AuthSession.revoked_at.is_(None),
-        AuthSession.expires_at > utc_now(),
-    ).first()
-    if not active_session:
+    if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Session has expired or been revoked."
         )
-
-    # Attach dynamic database routing info to the user object
-    if user.role != "admin":
-        business = user.business
-        if not business and user.business_id:
-            try:
-                business = admin_db.get(Business, user.business_id)
-            except (DetachedInstanceError, SQLAlchemyError):
-                business = None
-        if not business or not business.is_active:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Your business workspace is inactive or missing."
-            )
-        user.business_name_val = business.name
-        user.business_type_val = business.business_type
-        user.local_database_name_val = business.local_database_name or f"local_business_{business.id}"
-        user.master_database_name_val = business.master_database_name or f"master_{business.business_type}"
-    else:
-        user.business_name_val = "System Administration"
-        user.business_type_val = "all"
-        user.local_database_name_val = None
-        user.master_database_name_val = None
-
     return user
 
 
@@ -195,7 +171,7 @@ def get_local_db(
     user: User = Depends(get_current_user),
 ) -> Generator[Session, None, None]:
     """
-    Yields a connection pool session to the business's dedicated local database.
+    Yields a connection pool session to the business's dedicated operational database.
     Business isolation is strictly enforced: frontend cannot supply arbitrary database or business_id.
     """
     if is_single_database_mode():
@@ -204,7 +180,7 @@ def get_local_db(
             detail="Local operational data requires a dedicated database for this business.",
         )
     if user.role == "admin":
-        # Admin defaults to local_business_1 or can target selected business
+        # In dedicated topology, admin defaults to the first provisioned business DB.
         dbname = "local_business_1"
     else:
         dbname = getattr(user, "local_database_name_val", None) or f"local_business_{user.business_id}"
@@ -245,7 +221,7 @@ def get_catalog_business_db(
                 if not required_columns.issubset(product_columns):
                     raise HTTPException(
                         status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                        detail="Shared catalog storage is not migrated yet. Apply Alembic migration 0013_shared_receipts_purchases.",
+                        detail="Shared catalog storage is not migrated yet. Apply Alembic migration 0002_align_live_parity.",
                     )
                 _CATALOG_SCHEMA_VERIFIED_ENGINES.add(engine_key)
             db.info["business_id"] = user.business_id

@@ -2,8 +2,8 @@ import { render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import ProductsPage from './ProductsPage'
 
-vi.mock('../lib/api', () => ({
-  api: vi.fn((url: string) => {
+vi.mock('../lib/api', () => {
+  const mockApi = vi.fn((url: string) => {
     if (url.startsWith('/api/products')) {
       return Promise.resolve({
         items: [
@@ -30,7 +30,12 @@ vi.mock('../lib/api', () => ({
     }
     return Promise.resolve([])
   })
-}))
+  return {
+    api: mockApi,
+    cachedGet: mockApi,
+    invalidateApiCache: vi.fn()
+  }
+})
 
 describe('ProductsPage', () => {
   it('renders products header, batch receiving, and add product buttons', async () => {

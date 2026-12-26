@@ -23,7 +23,7 @@ import re
 import json
 import uuid
 from ..dates import business_today
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
@@ -1186,7 +1186,7 @@ def receive_reorder_stock_into_inventory(
 
             cost_price = validated_cost if validated_cost is not None else float(curr_cost or 0)
             barcode_val = item.barcode or curr_barcode
-            lot_no = item.batch_number or item.serial_number or f"LOT-RECV-{datetime.utcnow().strftime('%Y%m%d%H%M')}-{idx+1}"
+            lot_no = item.batch_number or item.serial_number or f"LOT-RECV-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M')}-{idx+1}"
             serial_no = clean_str_code(item.serial_number)
 
             # 2. Update Product Stock and Price
@@ -1233,7 +1233,7 @@ def receive_reorder_stock_into_inventory(
             batch_id = batch_res.fetchone()[0]
 
             # 4. Record Inventory Transaction
-            ref_code = f"RECV-{datetime.utcnow().strftime('%Y%m%d%H%M')}-{idx+1}"
+            ref_code = f"RECV-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M')}-{idx+1}"
             note_str = item.note or body.general_note or f"Stock received into local inventory | Lot: {lot_no} | S/N: {serial_no or '-'}"
             local_db.execute(text("""
                 INSERT INTO inventory_transactions (
@@ -1442,7 +1442,7 @@ def confirm_wholesaler_into_stock(
     imported_count = 0
     total_qty = 0.0
     skipped_items = []
-    inv_num = (body.invoice_number or f"WS-{datetime.utcnow().strftime('%Y%m%d%H%M')}").strip()[:100]
+    inv_num = (body.invoice_number or f"WS-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M')}").strip()[:100]
     sup_name = (body.supplier_name or "Wholesaler").strip()[:150]
 
     try:
@@ -1593,7 +1593,7 @@ def confirm_wholesaler_into_stock(
             mrp = float(item["mrp"]) if item.get("mrp") is not None else None
             barcode = clean_str_code(item.get("barcode"))
             serial_no = clean_str_code(item.get("serial_number"))
-            lot_no = (item.get("batch_number") or serial_no or f"LOT-{datetime.utcnow().strftime('%Y%m%d%H%M')}-{idx+1}")[:80]
+            lot_no = (item.get("batch_number") or serial_no or f"LOT-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M')}-{idx+1}")[:80]
 
             exp_date_val = None
             if item.get("expiry_date"):
@@ -2008,7 +2008,7 @@ def create_purchase_order_from_reorder(
     if not selected_items:
         raise HTTPException(422, "Selected reorder items have no remaining quantities.")
 
-    po_number = f"PO-{datetime.utcnow().strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
+    po_number = f"PO-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
     total_amount = sum(i["remaining_qty"] * i["purchase_price"] for i in selected_items)
 
     po_res = local_db.execute(text("""
@@ -2092,7 +2092,7 @@ def reorder_from_previous_purchase(
     if not valid_lines:
         raise HTTPException(400, "Purchase record has no valid item quantities to reorder.")
 
-    po_number = f"PO-RE-{datetime.utcnow().strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
+    po_number = f"PO-RE-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
     total_amount = sum(float(i[2] or 0) * float(i[3] or 0) for i in valid_lines)
 
     po_res = local_db.execute(text("""

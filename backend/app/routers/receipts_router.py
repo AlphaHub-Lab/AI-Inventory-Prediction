@@ -71,7 +71,7 @@ def _set_receipt_tenant(db: Session, user: User) -> None:
     if not required_tables.issubset(set(inspector.get_table_names())) or not required_product_columns.issubset(
         {column["name"] for column in inspector.get_columns("products")}
     ):
-        raise HTTPException(503, "Shared receipt storage is not migrated yet. Apply Alembic migration 0013_shared_receipts_purchases.")
+        raise HTTPException(503, "Shared receipt storage is not migrated yet. Apply Alembic migration 0002_align_live_parity.")
     with _SCHEMA_CHECK_LOCK:
         try:
             _VERIFIED_ENGINES.add(engine)
@@ -121,7 +121,7 @@ async def upload_and_process_receipt(
     matches products against the current business catalog,
     and stages the receipt in review_required status for human verification.
     """
-    _set_receipt_tenant(shared_db, user)
+    await run_in_threadpool(_set_receipt_tenant, shared_db, user)
     file_bytes = await read_upload_limited(file)
     return await run_in_threadpool(_process_receipt_upload, file, file_bytes, user, shared_db)
 
@@ -142,12 +142,11 @@ def _process_receipt_upload(file: UploadFile, file_bytes: bytes, user: User, sha
     parsed_data = parse_receipt_text_or_vision(raw_text, file.filename or "receipt", business_type, file_bytes=file_bytes)
     parsed_data["file_hash"] = compute_file_hash(file_bytes)
 
-    master_db = _open_master_db_safe(business_type)
-    try:
-        matched_items = match_shared_products(parsed_data["items"], shared_db, master_db)
-    finally:
-        if master_db is not None:
-            master_db.close()
+    matched_items = match_shared_products(
+        parsed_data["items"],
+        shared_db,
+        master_db_factory=lambda: _open_master_db_safe(business_type),
+    )
 
     # Save to shared tenant tables in review_required state
     import_id = save_shared_receipt(

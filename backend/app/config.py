@@ -74,7 +74,7 @@ class Settings(BaseSettings):
     skip_alembic_startup: bool = True
     supabase_url: str | None = None
     supabase_db_password: SecretStr | None = None
-    admin_db_name: str = "admin_db"
+    admin_db_name: str = "postgres"
     supabase_pooler_host: str = "aws-0-ap-southeast-2.pooler.supabase.com"
     supabase_publishable_key: str | None = None
     supabase_secret_key: str | None = Field(default=None, repr=False)
@@ -119,6 +119,13 @@ class Settings(BaseSettings):
             ref = self.supabase_url.replace("https://", "").replace("http://", "").split(".")[0].strip()
             is_example_ref = not ref or ref.startswith("<") or "project-ref" in ref.lower()
             if not is_example_ref:
+                if (
+                    os.getenv("VERCEL_ENV", "").strip().lower() == "production"
+                    or self.environment.strip().lower() in {"production", "prod"}
+                ):
+                    raise ValueError(
+                        "DATABASE_URL must be explicitly configured with a restricted runtime role in production"
+                    )
                 db_pwd = self.supabase_db_password.get_secret_value() if self.supabase_db_password else ""
                 if not db_pwd:
                     raise ValueError("SUPABASE_DB_PASSWORD is required when resolving DATABASE_URL from SUPABASE_URL")

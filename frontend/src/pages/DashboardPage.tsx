@@ -2,7 +2,7 @@ import { parseApiDate } from '../lib/format'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CartesianGrid, Cell, Legend, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { AlertTriangle, Calendar, Filter, IndianRupee, PackageCheck, Plus, RefreshCw, ShoppingBag } from 'lucide-react'
-import { api } from '../lib/api'
+import { api, cachedGet, invalidateApiCache } from '../lib/api'
 import LoadingState from '../components/LoadingState'
 import type { Dashboard } from '../types'
 import type { PageKey } from '../components/Layout'
@@ -34,11 +34,12 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
   const requestSeqRef = useRef(0)
   const categorySeqRef = useRef(0)
 
-  const loadCategories = useCallback(async (signal?: AbortSignal) => {
+  const loadCategories = useCallback(async (signal?: AbortSignal, forceRefresh = false) => {
     const seq = ++categorySeqRef.current
     setCategoryError('')
+    if (forceRefresh) invalidateApiCache('/api/categories')
     try {
-      const rows = await api<Category[]>('/api/categories', { signal })
+      const rows = await cachedGet<Category[]>('/api/categories', 30_000, signal)
       if (seq === categorySeqRef.current && !signal?.aborted) {
         setCategories(rows)
         setCategoryError('')
@@ -218,7 +219,7 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
         {categoryError && (
           <div role="alert" style={{ margin: '0.5rem 0 0', fontSize: 12, color: '#b42318', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
             <span>Categories could not be loaded: {categoryError}</span>
-            <button type="button" className="secondary-button" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => void loadCategories()}>
+            <button type="button" className="secondary-button" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => void loadCategories(undefined, true)}>
               Retry categories
             </button>
           </div>
@@ -232,7 +233,7 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
         </div>
       )}
 
-      <section className="kpi-grid dashboard-kpis">
+      <section className="kpi-grid dashboard-kpis" style={{ opacity: loading ? 0.6 : 1, transition: 'opacity 150ms ease' }}>
         {allCards.map(({ key, label, value, sub, icon: Icon, color, target }) => (
           <button
             type="button"
@@ -252,7 +253,7 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
       </section>
 
       {/* Charts Section */}
-      <section className="chart-grid" style={{ marginTop: '1.25rem' }}>
+      <section className="chart-grid" style={{ marginTop: '1.25rem', opacity: loading ? 0.6 : 1, transition: 'opacity 150ms ease' }}>
         <article className="panel wide">
           <div className="panel-heading">
             <div>

@@ -2,7 +2,7 @@
 from ..dates import business_today
 from datetime import date, timedelta
 
-from sqlalchemy import and_, func
+from sqlalchemy import and_, case, func
 from sqlalchemy.orm import Session
 
 from ..models import Forecast, Sale
@@ -36,11 +36,15 @@ def summarize_forecast_accuracy(
         sales_query = sales_query.filter(Sale.business_id == scoped_business_id)
     sales_by_day = sales_query.group_by(Sale.product_id, Sale.date).subquery()
 
+    actual_col = sales_by_day.c.actual_quantity
+    predicted_col = func.coalesce(Forecast.predicted_quantity, 0)
     forecast_query = db.query(
         Forecast.model_name,
         Forecast.model_version,
-        Forecast.predicted_quantity,
-        sales_by_day.c.actual_quantity,
+        func.coalesce(func.sum(case((actual_col.is_not(None), 1), else_=0)), 0).label("sample_count"),
+        func.coalesce(func.sum(case((actual_col.is_(None), 1), else_=0)), 0).label("missing_sales_days"),
+        func.coalesce(func.sum(case((actual_col.is_not(None), func.abs(predicted_col - actual_col)), else_=0)), 0).label("absolute_error"),
+        func.coalesce(func.sum(case((actual_col.is_not(None), actual_col), else_=0)), 0).label("actual_total"),
     ).outerjoin(
         sales_by_day,
         and_(
@@ -53,27 +57,23 @@ def summarize_forecast_accuracy(
     )
     if scoped_business_id is not None:
         forecast_query = forecast_query.filter(Forecast.business_id == scoped_business_id)
-    rows = forecast_query.all()
-
-    grouped: dict[tuple[str, str], list[tuple[float, float]]] = {}
-    missing_by_model: dict[tuple[str, str], int] = {}
-    for model_name, version, predicted, actual in rows:
-        key = (model_name, version)
-        if actual is None:
-            missing_by_model[key] = missing_by_model.get(key, 0) + 1
-            grouped.setdefault(key, [])
-            continue
-        grouped.setdefault(key, []).append((float(predicted or 0), float(actual)))
+    rows = (
+        forecast_query
+        .group_by(Forecast.model_name, Forecast.model_version)
+        .order_by(Forecast.model_name.asc(), Forecast.model_version.asc())
+        .all()
+    )
 
     results = []
     total_missing = 0
-    for (model_name, version), pairs in sorted(grouped.items()):
-        missing_days = missing_by_model.get((model_name, version), 0)
-        total_missing += missing_days
-        absolute_error = sum(abs(predicted - actual) for predicted, actual in pairs)
-        actual_total = sum(actual for _, actual in pairs)
-        wape = absolute_error / actual_total * 100 if actual_total else None
-        if len(pairs) < min_samples or wape is None:
+    for model_name, version, sample_count, missing_days, absolute_error, actual_total in rows:
+        samples = int(sample_count or 0)
+        missing = int(missing_days or 0)
+        abs_err = float(absolute_error or 0.0)
+        act_tot = float(actual_total or 0.0)
+        total_missing += missing
+        wape = abs_err / act_tot * 100 if act_tot else None
+        if samples < min_samples or wape is None:
             status = "insufficient_data"
         elif wape > max_wape_pct:
             status = "alert"
@@ -82,11 +82,11 @@ def summarize_forecast_accuracy(
         results.append({
             "model_name": model_name,
             "model_version": version,
-            "sample_count": len(pairs),
-            "missing_sales_days": missing_days,
-            "mae": round(absolute_error / len(pairs), 4) if pairs else None,
+            "sample_count": samples,
+            "missing_sales_days": missing,
+            "mae": round(abs_err / samples, 4) if samples else None,
             "wape_pct": round(wape, 2) if wape is not None else None,
-            "actual_units": round(actual_total, 2),
+            "actual_units": round(act_tot, 2),
             "status": status,
         })
 

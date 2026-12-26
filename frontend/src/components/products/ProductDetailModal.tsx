@@ -100,7 +100,7 @@ export default function ProductDetailModal({
       onClose={handleRequestClose}
       closeOnBackdrop={!busy}
       titleId="product-detail-heading"
-      className="!max-w-[680px]"
+      className="max-w-[680px]!"
     >
       {product && (
         <>

@@ -10,7 +10,7 @@
     "test": "vitest run",
     "test:e2e": "node scripts/playwright.mjs test",
     "test:e2e:install": "node scripts/playwright.mjs install chromium",
-    "typecheck": "tsc --noEmit --incremental false -p tsconfig.app.json",
+    "typecheck": "tsc -b --noEmit",
     "lint": "tsc --noEmit --incremental false -p tsconfig.app.json"
   },
   "dependencies": {

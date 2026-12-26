@@ -1,6 +1,6 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
 import { Boxes, PackagePlus, Plus, Search, X } from 'lucide-react'
-import { api } from '../lib/api'
+import { api, cachedGet } from '../lib/api'
 import { formatINR, formatWeightGrams, localDate } from '../lib/format'
 import type { InventoryBatch, Product, Supplier } from '../types'
 import { StatusBadge } from '../components/StatusBadge'
@@ -25,6 +25,7 @@ export default function ProductsPage() {
   const [showBatchModal, setShowBatchModal] = useState(false)
   const [batchError, setBatchError] = useState('')
   const [batchLineCount, setBatchLineCount] = useState(1)
+  const [batchReceivedDates, setBatchReceivedDates] = useState<Record<number, string>>({})
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null)
   const [productBatches, setProductBatches] = useState<InventoryBatch[]>([])
   const [batchesError, setBatchesError] = useState('')
@@ -34,10 +35,16 @@ export default function ProductsPage() {
   const [error, setError] = useState('')
   const [success, setSuccess] = useState('')
   const detailReqRef = useRef(0)
+  const detailAbortRef = useRef<AbortController | null>(null)
+
+  useEffect(() => () => {
+    detailAbortRef.current?.abort()
+  }, [])
 
   const load = useCallback(
     async (targetPage = page, signal?: AbortSignal) => {
       setLoadingProducts(true)
+      setError('')
       try {
         const response = await api<{ items: Product[]; total?: number }>(
           `/api/products?page=${targetPage}&page_size=${PAGE_SIZE}&q=${encodeURIComponent(searchTerm)}`,
@@ -75,7 +82,7 @@ export default function ProductsPage() {
 
   useEffect(() => {
     const controller = new AbortController()
-    api<Category[]>('/api/categories', { signal: controller.signal })
+    cachedGet<Category[]>('/api/categories', 30_000, controller.signal)
       .then((rows) => {
         if (!controller.signal.aborted) setCategories(rows)
       })
@@ -84,7 +91,7 @@ export default function ProductsPage() {
           setError(e instanceof Error ? e.message : 'Could not load categories.')
         }
       })
-    api<Supplier[]>('/api/suppliers', { signal: controller.signal })
+    cachedGet<Supplier[]>('/api/suppliers', 30_000, controller.signal)
       .then((sups) => {
         if (!controller.signal.aborted) setSuppliers(sups)
       })
@@ -97,31 +104,45 @@ export default function ProductsPage() {
   }, [])
 
   async function openProductDetail(p: Product) {
+    detailAbortRef.current?.abort()
+    const controller = new AbortController()
+    detailAbortRef.current = controller
     const reqId = ++detailReqRef.current
     setSelectedProduct(p)
     setProductBatches([])
     setBatchesError('')
     setLoadingBatches(true)
     try {
-      const full = await api<Product & { batches: InventoryBatch[] }>(`/api/products/${p.id}`)
-      if (reqId !== detailReqRef.current) return
+      const full = await api<Product & { batches: InventoryBatch[] }>(`/api/products/${p.id}`, {
+        signal: controller.signal
+      })
+      if (reqId !== detailReqRef.current || controller.signal.aborted) return
       setSelectedProduct(full)
       setProductBatches(full.batches || [])
     } catch (e) {
-      if (reqId !== detailReqRef.current) return
+      if (reqId !== detailReqRef.current || controller.signal.aborted) return
       setProductBatches([])
       setBatchesError(e instanceof Error ? e.message : 'Could not load batch history.')
     } finally {
-      if (reqId === detailReqRef.current) {
+      if (reqId === detailReqRef.current && !controller.signal.aborted) {
         setLoadingBatches(false)
       }
     }
   }
 
   function closeProductDetail() {
+    detailAbortRef.current?.abort()
+    detailAbortRef.current = null
     detailReqRef.current++
     setSelectedProduct(null)
     setLoadingBatches(false)
+  }
+
+  function closeBatchModal() {
+    setShowBatchModal(false)
+    setBatchError('')
+    setBatchLineCount(1)
+    setBatchReceivedDates({})
   }
 
   async function handleReceiveBatch(event: FormEvent<HTMLFormElement>) {
@@ -142,6 +163,7 @@ export default function ProductsPage() {
       await api('/api/inventory/batches', { method: 'POST', body: JSON.stringify({ batches }) })
       setShowBatchModal(false)
       setBatchLineCount(1)
+      setBatchReceivedDates({})
       setSuccess(
         `${batches.length} inventory batch(es) received successfully. Stock and batch history updated.`
       )
@@ -157,6 +179,8 @@ export default function ProductsPage() {
   }
 
   const shown = products
+  const unitProducts = products.filter((p) => !p.is_weight_based)
+  const todayStr = localDate(new Date())
 
   return (
     <>
@@ -417,60 +441,75 @@ export default function ProductsPage() {
         open={showBatchModal}
         error={batchError}
         onClose={() => {
-          if (!busy) { setShowBatchModal(false); setBatchError('') }
+          if (!busy) closeBatchModal()
         }}
         closeOnBackdrop={!busy}
         title="Receive Inventory Batches"
         titleId="receive-batch-heading"
       >
         <form onSubmit={handleReceiveBatch}>
-          {Array.from({ length: batchLineCount }, (_, index) => (
-            <fieldset
-              key={index}
-              style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}
-            >
-              <legend>Batch {index + 1}</legend>
-              <label>
-                Product
-                <select
-                  name={`product_id_${index}`}
-                  required
-                  defaultValue={selectedProduct?.id ?? products[0]?.id ?? ''}
-                >
-                  {products.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name} ({p.sku})
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <label>
-                Lot / Batch Number
-                <input name={`lot_number_${index}`} required placeholder="LOT-2026-001" />
-              </label>
-              <label>
-                Quantity
-                <input name={`quantity_${index}`} type="number" min="1" required />
-              </label>
-              <label>
-                Received Date
-                <input
-                  name={`received_date_${index}`}
-                  type="date"
-                  defaultValue={localDate(new Date())}
-                  required
-                />
-              </label>
-              <label>
-                Expiry Date
-                <input name={`expiry_date_${index}`} type="date" />
-              </label>
-            </fieldset>
-          ))}
+          {unitProducts.length === 0 && (
+            <p className="subtle-text" role="status" style={{ marginBottom: 12 }}>
+              No unit-tracked products on this page are eligible for batch receiving. Weight-based items are adjusted from product details.
+            </p>
+          )}
+          {Array.from({ length: batchLineCount }, (_, index) => {
+            const receivedVal = batchReceivedDates[index] ?? todayStr
+            return (
+              <fieldset
+                key={index}
+                style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}
+              >
+                <legend>Batch {index + 1}</legend>
+                <label>
+                  Product
+                  <select
+                    name={`product_id_${index}`}
+                    required
+                    defaultValue={
+                      selectedProduct && !selectedProduct.is_weight_based
+                        ? selectedProduct.id
+                        : unitProducts[0]?.id ?? ''
+                    }
+                  >
+                    {unitProducts.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.sku})
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Lot / Batch Number
+                  <input name={`lot_number_${index}`} required maxLength={80} placeholder="LOT-2026-001" />
+                </label>
+                <label>
+                  Quantity
+                  <input name={`quantity_${index}`} type="number" min="1" step="1" required />
+                </label>
+                <label>
+                  Received Date
+                  <input
+                    name={`received_date_${index}`}
+                    type="date"
+                    value={receivedVal}
+                    onChange={(e) =>
+                      setBatchReceivedDates((prev) => ({ ...prev, [index]: e.target.value }))
+                    }
+                    required
+                  />
+                </label>
+                <label>
+                  Expiry Date
+                  <input name={`expiry_date_${index}`} type="date" min={receivedVal} />
+                </label>
+              </fieldset>
+            )
+          })}
           <button
             type="button"
             className="secondary-button"
-            disabled={batchLineCount >= 20 || busy}
+            disabled={batchLineCount >= 20 || busy || unitProducts.length === 0}
             onClick={() => setBatchLineCount((count) => Math.min(20, count + 1))}
           >
             Add another batch
@@ -480,11 +519,11 @@ export default function ProductsPage() {
               type="button"
               className="secondary-button"
               disabled={busy}
-              onClick={() => setShowBatchModal(false)}
+              onClick={closeBatchModal}
             >
               Cancel
             </button>
-            <button type="submit" className="primary-button" disabled={busy}>
+            <button type="submit" className="primary-button" disabled={busy || unitProducts.length === 0}>
               {busy ? 'Recording…' : `Record ${batchLineCount > 1 ? `${batchLineCount} batches` : 'Batch'}`}
             </button>
           </div>

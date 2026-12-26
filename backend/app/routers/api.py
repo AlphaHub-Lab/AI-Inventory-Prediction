@@ -29,7 +29,7 @@ from ..models import (AuditLog, AuthSession, Business, Category, ChatbotConversa
 from ..schemas import (AdminUserUpdate, BatchInput, BulkBatchInput, BusinessCreate, BusinessStatusUpdate, OwnerEmailCodeRequest, OwnerEmailCodeVerify, CategoryInput, ChatRequest, CheckoutInput, ConvertReordersInput, ForecastRequest, KnowledgeInput, LoginRequest, PermissionUpdate, POReceiveInput, ProductInput, PurchaseOrderInput,
                        RefreshRequest, ReorderAction, SaleInput, StatusUpdate, StockAdjustment, SupplierInput, TokenResponse, UserCreate, UserRead, WeightStockAdjustment,
                        WhatIfRequest)
-from ..security import create_token, decode_token, hash_password, verify_password
+from ..security import InvalidTokenError, create_token, decode_token, hash_password, verify_password
 from ..services.chatbot import answer as chatbot_answer
 from ..services.forecasting import forecast_product, get_forecast_engine_status
 from ..services.forecast_monitoring import summarize_forecast_accuracy
@@ -42,6 +42,8 @@ logger = logging.getLogger(__name__)
 
 MAX_SALES_IMPORT_BYTES = 10 * 1024 * 1024
 MAX_SALES_IMPORT_ROWS = 50_000
+# Precomputed dummy bcrypt hash of random bytes to equalize login verify cost for missing/inactive accounts.
+_DUMMY_PASSWORD_HASH = "$2b$12$h8GFZ8UjLiOIqndOrgmsV.XGGdO/1eN9vkSpMMzZVHtsXmI0CE.52"
 VALID_REORDER_STATUSES = {"draft", "approved", "rejected"}
 PO_STATUS_TRANSITIONS: dict[str, set[str]] = {
     "draft": {"approved", "cancelled"},
@@ -111,6 +113,9 @@ def _forecast_sum_readonly(db: Session, product: Product, days: int) -> int:
     return int(ceil(sum(float(row.predicted_quantity) for row in rows[:days])))
 
 
+_default_forecast_sum_readonly = _forecast_sum_readonly
+
+
 def _low_stock_filters():
     return (
         Product.is_weight_based.is_(False),
@@ -178,7 +183,10 @@ def login(request: Request, body: LoginRequest, response: Response, db: Session 
     email = str(body.email).strip().lower()
     db.info["auth_email"] = email
     user = db.query(User).options(joinedload(User.business)).filter(func.lower(User.email) == email).first()
-    if not user or not user.is_active or not verify_password(body.password, user.password_hash):
+    if not user or not user.is_active:
+        verify_password(body.password, _DUMMY_PASSWORD_HASH)
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
+    if not verify_password(body.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
     if user.role != "admin" and (not user.business or not user.business.is_active):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Your business workspace is inactive or missing")
@@ -246,7 +254,7 @@ def refresh_token(request: Request, response: Response, body: RefreshRequest | N
             expires_at=now + timedelta(days=settings.refresh_token_days),
         ))
         db.commit()
-    except Exception:
+    except (InvalidTokenError, ValueError, KeyError):
         db.rollback()
         raise HTTPException(401, "Invalid refresh token")
     access_token = create_token(user.email, user.role, new_session_id)
@@ -760,6 +768,7 @@ def admin_seed_data(request: Request, db: Session = Depends(get_db), actor: User
     from ..seed import seed_demo_data
     result = seed_demo_data(db)
     audit(db, actor, "seed_test_data", "system", 0, result)
+    db.commit()
     return result
 
 
@@ -1082,7 +1091,7 @@ def delete_admin_business(business_id: str, db: Session = Depends(get_db), actor
         not is_single_database_mode()
         and local_database_name
         and re.fullmatch(r"local_business_[a-f0-9-]+", local_database_name)
-        and urlparse(engine.url.render_as_string(hide_password=True)).path.lstrip("/") not in {"postgres", "inventory_system"}
+        and urlparse(engine.url.render_as_string(hide_password=True)).path.lstrip("/") not in {"postgres", "inventory_system", "admin_db"}
     ):
         from ..database_manager import get_engine_for_db
         try:
@@ -1323,7 +1332,7 @@ def list_transactions(product_id: int | None = None, limit: int = Query(100, ge=
              "weight_after_g": t.weight_after_g, "transaction_type": t.transaction_type,
              "source": t.source, "reference_id": t.reference_id,
              "note": t.note, "created_at": t.created_at}
-            for t in query.order_by(InventoryTransaction.created_at.desc()).limit(limit)]
+            for t in query.order_by(InventoryTransaction.created_at.desc(), InventoryTransaction.id.desc()).limit(limit)]
 
 
 @api.post("/inventory/batches", status_code=201, tags=["inventory"])
@@ -1636,7 +1645,7 @@ def list_sales(product_id: int | None = None, start: date | None = None, end: da
     if product_id: query = query.filter_by(product_id=product_id)
     if start: query = query.filter(Sale.date >= start)
     if end: query = query.filter(Sale.date <= end)
-    total = query.count(); rows = query.order_by(Sale.date.desc()).offset((page-1)*page_size).limit(page_size).all()
+    total = query.count(); rows = query.order_by(Sale.date.desc(), Sale.id.desc()).offset((page-1)*page_size).limit(page_size).all()
     return {"items": [sale_data(s) for s in rows], "total": total, "page": page, "page_size": page_size}
 
 
@@ -2133,15 +2142,22 @@ def act_reorder(recommendation_id: int, body: ReorderAction, db: Session = Depen
 def what_if(body: WhatIfRequest, db: Session = Depends(get_db), _: User = Depends(require_permission("ai.business_insights"))):
     product = db.get(Product, body.product_id)
     if not product: raise HTTPException(404, "Product not found")
-    lead_time = body.lead_time_days if body.lead_time_days is not None else product.lead_time_days
-    normal_demand = _forecast_sum_readonly(db, product, max(1, lead_time))
+    lead_time = max(1, body.lead_time_days if body.lead_time_days is not None else product.lead_time_days)
+    shelf = max(0, (product.expiry_date - business_today()).days) if product.expiry_date else 365
+    shelf_span = min(30, shelf)
+    if _forecast_sum_readonly is _default_forecast_sum_readonly:
+        max_horizon = max(lead_time, shelf_span)
+        forecast_rows = forecast_product(db, product, max_horizon, persist=False)
+        daily_preds = [float(row.predicted_quantity) for row in forecast_rows]
+        normal_demand = int(ceil(sum(daily_preds[:lead_time])))
+        shelf_base = int(ceil(sum(daily_preds[:shelf_span]))) if shelf_span > 0 else 0
+    else:
+        normal_demand = _forecast_sum_readonly(db, product, lead_time)
+        shelf_base = normal_demand if shelf_span == lead_time else (_forecast_sum_readonly(db, product, shelf_span) if shelf_span > 0 else 0)
     demand_multiplier = (1 + body.demand_change_pct / 100) * (1.15 if body.promotion else 1)
     demand = round(normal_demand * demand_multiplier)
     current_stock_val = float(product.current_stock or 0)
     order = max(0, demand + (product.safety_stock or 0) - current_stock_val)
-    shelf = max(0, (product.expiry_date - business_today()).days) if product.expiry_date else 365
-    shelf_span = min(30, shelf)
-    shelf_base = normal_demand if shelf_span == max(1, lead_time) else (_forecast_sum_readonly(db, product, shelf_span) if shelf_span > 0 else 0)
     shelf_demand = round(shelf_base * demand_multiplier)
     waste_units = max(0.0, current_stock_val - shelf_demand)
     return {
@@ -2426,16 +2442,12 @@ def system_info(_: User = Depends(require_roles("admin", "business_owner"))):
         "rate_limiting": "Per-endpoint limits via SlowAPI (e.g., login 15/min, chat 20/min, forecasts 10/min, seed 2/min)",
         "auth_security": "PyJWT RBAC with direct bcrypt password hashing",
         "forecast_engine_status": get_forecast_engine_status(),
-        "version": "1.0.0"
+        "is_production": production,
+        "version": "2.0.0"
     }
 
 
-@api.post("/chat", tags=["chatbot"])
-@limiter.limit("20/minute")
-async def chat(request: Request, body: ChatRequest, db: Session = Depends(get_db), user: User = Depends(require_permission("ai.chat"))):
-    conversation = db.get(ChatbotConversation, body.conversation_id) if body.conversation_id else None
-    if conversation and conversation.user_id != user.id:
-        raise HTTPException(403, "Conversation belongs to another user")
+def _prepare_chat_turn(db: Session, body: ChatRequest, user: User) -> tuple[Any, Any]:
     if user.business_id is not None:
         active_business_id = user.business_id
     elif user.role == "admin" and body.business_id is not None:
@@ -2449,15 +2461,44 @@ async def chat(request: Request, body: ChatRequest, db: Session = Depends(get_db
         db.info["business_id"] = active_business_id
     else:
         raise HTTPException(400, "An explicit business workspace is required to use the assistant.")
-    if not conversation:
+
+    if body.conversation_id is not None:
+        conversation = db.get(ChatbotConversation, body.conversation_id)
+        if not conversation:
+            raise HTTPException(404, "Conversation not found in the selected business workspace.")
+        if conversation.user_id != user.id:
+            raise HTTPException(403, "Conversation belongs to another user")
+        if str(conversation.business_id) != str(active_business_id):
+            raise HTTPException(404, "Conversation not found in the selected business workspace.")
+    else:
         conversation = ChatbotConversation(business_id=active_business_id, user_id=user.id, title=body.message[:80])
         db.add(conversation)
         db.flush()
-    response, intent, tool_data, citations = await chatbot_answer(db, body.message)
-    db.add(ChatbotMessage(business_id=active_business_id, conversation_id=conversation.id, role="user", content=body.message, intent=intent))
-    db.add(ChatbotMessage(business_id=active_business_id, conversation_id=conversation.id, role="assistant", content=response, intent=intent, citations=[{"title": c["title"], "section": c["section"]} for c in citations]))
+    return active_business_id, conversation.id
+
+
+def _persist_chat_turn(
+    db: Session,
+    active_business_id: Any,
+    conversation_id: Any,
+    message: str,
+    intent: str,
+    response: str,
+    citations: list[dict],
+) -> None:
+    citation_refs = [{"title": c["title"], "section": c["section"]} for c in citations]
+    db.add(ChatbotMessage(business_id=active_business_id, conversation_id=conversation_id, role="user", content=message, intent=intent))
+    db.add(ChatbotMessage(business_id=active_business_id, conversation_id=conversation_id, role="assistant", content=response, intent=intent, citations=citation_refs))
     db.commit()
-    return {"conversation_id": conversation.id, "intent": intent, "response": response, "tool_data": tool_data, "citations": [{"title": c["title"], "section": c["section"]} for c in citations]}
+
+
+@api.post("/chat", tags=["chatbot"])
+@limiter.limit("20/minute")
+async def chat(request: Request, body: ChatRequest, db: Session = Depends(get_db), user: User = Depends(require_permission("ai.chat"))):
+    active_business_id, conversation_id = await run_in_threadpool(_prepare_chat_turn, db, body, user)
+    response, intent, tool_data, citations = await chatbot_answer(db, body.message)
+    await run_in_threadpool(_persist_chat_turn, db, active_business_id, conversation_id, body.message, intent, response, citations)
+    return {"conversation_id": conversation_id, "intent": intent, "response": response, "tool_data": tool_data, "citations": [{"title": c["title"], "section": c["section"]} for c in citations]}
 
 
 @api.get("/chat/conversations", tags=["chatbot"])

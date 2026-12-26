@@ -3,12 +3,12 @@ from datetime import date, datetime, timezone
 from difflib import SequenceMatcher
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import math
-from typing import Any
+from typing import Any, Callable
 import re
 import uuid
 
 from fastapi import HTTPException
-from sqlalchemy import select, text
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, object_session, selectinload
 
@@ -76,100 +76,151 @@ def _to_decimal(value: Any, label: str) -> Decimal:
     return dec
 
 
-def match_shared_products(items: list[dict[str, Any]], db: Session, master_db: Session | None = None) -> list[dict[str, Any]]:
+def match_shared_products(
+    items: list[dict[str, Any]],
+    db: Session,
+    master_db: Session | None = None,
+    *,
+    master_db_factory: Callable[[], Session | None] | None = None,
+) -> list[dict[str, Any]]:
     """Match against tenant products and lazily fall back to the read-only master catalog."""
     products = db.scalars(select(Product)).all()
-    master_products: list[Any] | None = None
+    barcode_map: dict[str, Product] = {}
+    sku_map: dict[str, Product] = {}
+    name_map: dict[str, Product] = {}
+    local_entries: list[tuple[Product, str]] = []
+    for product in products:
+        if product.barcode:
+            bc = product.barcode.strip()
+            if bc and bc not in barcode_map:
+                barcode_map[bc] = product
+        if product.sku:
+            sku_key = product.sku.strip().casefold()
+            if sku_key and sku_key not in sku_map:
+                sku_map[sku_key] = product
+        name_cf = (product.name or "").strip().casefold()
+        if name_cf and name_cf not in name_map:
+            name_map[name_cf] = product
+        local_entries.append((product, name_cf))
 
-    def _load_master() -> list[Any]:
-        nonlocal master_products
-        if master_products is not None:
-            return master_products
-        if master_db is None:
-            master_products = []
-            return master_products
+    master_loaded = False
+    master_barcode_map: dict[str, Any] = {}
+    master_sku_map: dict[str, Any] = {}
+    master_entries: list[tuple[Any, str]] = []
+    opened_master_db: Session | None = None
+
+    def _ensure_master_loaded() -> None:
+        nonlocal master_loaded, opened_master_db
+        if master_loaded:
+            return
+        master_loaded = True
+        session = master_db
+        if session is None and master_db_factory is not None:
+            opened_master_db = master_db_factory()
+            session = opened_master_db
+        if session is None:
+            return
         try:
-            master_products = master_db.execute(text("""
+            rows = session.execute(text("""
                 SELECT id, sku, barcode, product_name, brand, category
                 FROM catalog.products
             """)).fetchall()
         except Exception:
             # A missing per-type catalog should not prevent receipt staging;
             # local tenant matching remains available.
-            master_products = []
-        return master_products
+            rows = []
+        for master in rows:
+            m_sku = str(master[1] or "").strip().casefold()
+            if m_sku and m_sku not in master_sku_map:
+                master_sku_map[m_sku] = master
+            m_bc = str(master[2] or "").strip()
+            if m_bc and m_bc not in master_barcode_map:
+                master_barcode_map[m_bc] = master
+            master_entries.append((master, str(master[3] or "").strip().casefold()))
 
     output: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
-    for item in items:
-        raw_name = str(item.get("raw_product_name") or "").strip()
-        barcode = str(item.get("barcode") or "").strip() or None
-        qty = _number(item.get("quantity"))
-        key = (raw_name.casefold(), barcode or "")
-        duplicate = key in seen
-        seen.add(key)
-        best = None
-        best_master = None
-        score = 0.0
-        candidates: list[dict[str, Any]] = []
-        if qty > 0 and not duplicate:
-            scored_local: list[tuple[float, Product]] = []
-            for product in products:
-                if barcode and product.barcode and barcode == product.barcode:
-                    best, score = product, 1.0
-                    scored_local = [(1.0, product)]
-                    break
-                candidate = SequenceMatcher(None, raw_name.casefold(), product.name.casefold()).ratio()
-                if candidate >= 0.50:
-                    scored_local.append((candidate, product))
-                if candidate > score:
-                    best, score = product, candidate
-            if scored_local and score < 1.0:
-                scored_local.sort(key=lambda pair: pair[0], reverse=True)
-                candidates = [
-                    {
-                        "product_id": p.id,
-                        "product_name": p.name,
-                        "sku": p.sku,
-                        "barcode": p.barcode,
-                        "size": p.size,
-                        "color": p.color,
-                        "score": round(s * 100, 1),
-                    }
-                    for s, p in scored_local[:5]
-                ]
-            # Never overwrite an accepted local match (especially exact barcode) with master catalog.
-            if best is None or score < 0.75:
-                for master in _load_master():
-                    if barcode and master[2] and barcode == str(master[2]).strip():
-                        best, best_master, score = None, master, 1.0
-                        break
-                    candidate = SequenceMatcher(None, raw_name.casefold(), str(master[3] or "").casefold()).ratio()
-                    if candidate > score:
-                        best, best_master, score = None, master, candidate
-        confidence = round(score * 100, 1)
-        has_candidate = best is not None or best_master is not None
-        accepted_candidate = has_candidate and confidence >= 75
-        status = "duplicate" if duplicate else "invalid" if qty <= 0 else "matched" if accepted_candidate and confidence >= 92 else "needs_review" if accepted_candidate else "not_found"
-        match_source = "local" if best and accepted_candidate else "master" if best_master and accepted_candidate else "new_unmatched"
-        output.append({
-            **item,
-            "raw_product_name": raw_name or "Unknown item",
-            "matched_product_id": best.id if best and status in {"matched", "needs_review"} else None,
-            "matched_product_name": best.name if best else (str(best_master[3]) if best_master else None),
-            "master_product_id": str(best_master[0]) if best_master and status in {"matched", "needs_review"} else None,
-            "match_source": match_source,
-            "confidence_score": confidence,
-            "confidence_level": "HIGH" if confidence >= 92 else "MEDIUM" if confidence >= 75 else "LOW",
-            "review_status": status,
-            "candidates": candidates if status == "needs_review" else [],
-            "error_message": "Quantity must be greater than 0." if qty <= 0 else None,
-            "unit": item.get("unit") or (best.unit if best else "unit"),
-            "purchase_price": item.get("purchase_price") if item.get("purchase_price") is not None else (float(best.purchase_price) if best and best.purchase_price is not None else 0),
-            "selling_price": float(best.price) if best else None,
-            "mrp": item.get("mrp") if item.get("mrp") is not None else (float(best.mrp) if best and best.mrp is not None else None),
-            "gst_percentage": item.get("gst_percentage") if item.get("gst_percentage") is not None else (float(best.gst_percentage) if best and best.gst_percentage is not None else None),
-        })
+    try:
+        for item in items:
+            raw_name = str(item.get("raw_product_name") or "").strip()
+            raw_cf = raw_name.casefold()
+            barcode = str(item.get("barcode") or "").strip() or None
+            sku_hint = str(item.get("sku") or "").strip().casefold() or None
+            qty = _number(item.get("quantity"))
+            key = (raw_cf, barcode or "")
+            duplicate = key in seen
+            seen.add(key)
+            best = None
+            best_master = None
+            score = 0.0
+            candidates: list[dict[str, Any]] = []
+            if qty > 0 and not duplicate:
+                if barcode and barcode in barcode_map:
+                    best, score = barcode_map[barcode], 1.0
+                elif sku_hint and sku_hint in sku_map:
+                    best, score = sku_map[sku_hint], 1.0
+                elif raw_cf and raw_cf in name_map:
+                    best, score = name_map[raw_cf], 1.0
+                else:
+                    scored_local: list[tuple[float, Product]] = []
+                    for product, name_cf in local_entries:
+                        candidate = SequenceMatcher(None, raw_cf, name_cf).ratio() if raw_cf and name_cf else 0.0
+                        if candidate >= 0.50:
+                            scored_local.append((candidate, product))
+                        if candidate > score:
+                            best, score = product, candidate
+                    if scored_local and score < 1.0:
+                        scored_local.sort(key=lambda pair: pair[0], reverse=True)
+                        candidates = [
+                            {
+                                "product_id": p.id,
+                                "product_name": p.name,
+                                "sku": p.sku,
+                                "barcode": p.barcode,
+                                "size": p.size,
+                                "color": p.color,
+                                "score": round(s * 100, 1),
+                            }
+                            for s, p in scored_local[:5]
+                        ]
+                # Never overwrite an accepted local match (especially exact barcode/SKU) with master catalog.
+                if best is None or score < 0.75:
+                    _ensure_master_loaded()
+                    if barcode and barcode in master_barcode_map:
+                        best, best_master, score = None, master_barcode_map[barcode], 1.0
+                    elif sku_hint and sku_hint in master_sku_map:
+                        best, best_master, score = None, master_sku_map[sku_hint], 1.0
+                    else:
+                        for master, master_cf in master_entries:
+                            candidate = SequenceMatcher(None, raw_cf, master_cf).ratio() if raw_cf and master_cf else 0.0
+                            if candidate > score:
+                                best, best_master, score = None, master, candidate
+            confidence = round(score * 100, 1)
+            has_candidate = best is not None or best_master is not None
+            accepted_candidate = has_candidate and confidence >= 75
+            status = "duplicate" if duplicate else "invalid" if qty <= 0 else "matched" if accepted_candidate and confidence >= 92 else "needs_review" if accepted_candidate else "not_found"
+            match_source = "local" if best and accepted_candidate else "master" if best_master and accepted_candidate else "new_unmatched"
+            output.append({
+                **item,
+                "raw_product_name": raw_name or "Unknown item",
+                "matched_product_id": best.id if best and status in {"matched", "needs_review"} else None,
+                "matched_product_name": best.name if best else (str(best_master[3]) if best_master else None),
+                "master_product_id": str(best_master[0]) if best_master and status in {"matched", "needs_review"} else None,
+                "match_source": match_source,
+                "confidence_score": confidence,
+                "confidence_level": "HIGH" if confidence >= 92 else "MEDIUM" if confidence >= 75 else "LOW",
+                "review_status": status,
+                "candidates": candidates if status == "needs_review" else [],
+                "error_message": "Quantity must be greater than 0." if qty <= 0 else None,
+                "unit": item.get("unit") or (best.unit if best else "unit"),
+                "purchase_price": item.get("purchase_price") if item.get("purchase_price") is not None else (float(best.purchase_price) if best and best.purchase_price is not None else 0),
+                "selling_price": float(best.price) if best else None,
+                "mrp": item.get("mrp") if item.get("mrp") is not None else (float(best.mrp) if best and best.mrp is not None else None),
+                "gst_percentage": item.get("gst_percentage") if item.get("gst_percentage") is not None else (float(best.gst_percentage) if best and best.gst_percentage is not None else None),
+            })
+    finally:
+        if opened_master_db is not None:
+            opened_master_db.close()
     return output
 
 
@@ -292,7 +343,7 @@ def confirm_shared_receipt(
         if not supplier_name or not invoice_number or not items:
             raise HTTPException(422, "Verified supplier, invoice number, date, and at least one item are required.")
 
-        supplier = db.scalar(select(Supplier).where(Supplier.name == supplier_name).limit(1))
+        supplier = db.scalar(select(Supplier).where(func.lower(Supplier.name) == supplier_name.lower()).limit(1))
         if supplier is None:
             supplier = Supplier(business_id=business_id, name=supplier_name, gstin=supplier_gstin)
             db.add(supplier)

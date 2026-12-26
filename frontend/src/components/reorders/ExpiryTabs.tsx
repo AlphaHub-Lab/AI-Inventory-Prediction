@@ -140,7 +140,7 @@ export function ExpiringSoonTab({ items, warningDays, busyItem, onAddToReorder }
                     <div className="text-xs text-slate-600 font-mono">{item.sku}</div>
                   </td>
                   <td className="py-3 px-4">
-                    <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-yellow-50 text-yellow-400 border border-yellow-200">
+                    <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-yellow-50 text-yellow-800 border border-yellow-200">
                       {item.expiring_quantity || 0} {item.unit || 'units'}
                     </span>
                   </td>

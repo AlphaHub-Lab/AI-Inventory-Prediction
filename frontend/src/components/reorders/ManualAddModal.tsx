@@ -35,6 +35,7 @@ export default function ManualAddModal({
   const [manualEntryMode, setManualEntryMode] = useState<'catalog' | 'new'>('catalog')
   const [searchQuery, setSearchQuery] = useState('')
   const [searchResults, setSearchResults] = useState<CatalogSearchItem[]>([])
+  const [searchError, setSearchError] = useState('')
   const [searchingCatalog, setSearchingCatalog] = useState(false)
   const [selectedProduct, setSelectedProduct] = useState<CatalogSearchItem | null>(null)
   const [manualAddQty, setManualAddQty] = useState<string>('10')
@@ -42,29 +43,38 @@ export default function ManualAddModal({
   const [duplicatePrompt, setDuplicatePrompt] = useState<DuplicatePromptData | null>(null)
   const [manualAdding, setManualAdding] = useState(false)
   const searchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const searchAbortRef = useRef<AbortController | null>(null)
   const searchSeqRef = useRef(0)
 
   useEffect(() => {
-    if (open) {
-      setModalError('')
-      setSelectedProduct(null)
-      setDuplicatePrompt(null)
-    } else {
-      if (searchTimerRef.current) clearTimeout(searchTimerRef.current)
-      searchSeqRef.current += 1
-    }
+    if (searchTimerRef.current) clearTimeout(searchTimerRef.current)
+    searchAbortRef.current?.abort()
+    searchSeqRef.current += 1
+    setModalError('')
+    setSearchError('')
+    setSearchingCatalog(false)
+    setSelectedProduct(null)
+    setDuplicatePrompt(null)
+    setSearchQuery('')
+    setSearchResults([])
+    setManualEntryMode('catalog')
+    setManualAddQty('10')
+    setManualAddReason('Manual replenishment order')
   }, [open])
 
   useEffect(() => {
     return () => {
       if (searchTimerRef.current) clearTimeout(searchTimerRef.current)
+      searchAbortRef.current?.abort()
     }
   }, [])
 
   function searchCatalog(query: string) {
     setSearchQuery(query)
     if (searchTimerRef.current) clearTimeout(searchTimerRef.current)
+    searchAbortRef.current?.abort()
     const seq = ++searchSeqRef.current
+    setSearchError('')
     if (query.trim().length < 1) {
       setSearchResults([])
       setSearchingCatalog(false)
@@ -72,17 +82,21 @@ export default function ManualAddModal({
     }
     setSearchingCatalog(true)
     searchTimerRef.current = setTimeout(async () => {
+      const controller = new AbortController()
+      searchAbortRef.current = controller
       try {
         const results = await api<CatalogSearchItem[]>(
-          `/api/reorders/catalog-search?q=${encodeURIComponent(query.trim())}`
+          `/api/reorders/catalog-search?q=${encodeURIComponent(query.trim())}`,
+          { signal: controller.signal }
         )
-        if (seq !== searchSeqRef.current) return
+        if (seq !== searchSeqRef.current || controller.signal.aborted) return
         setSearchResults(results)
-      } catch {
-        if (seq !== searchSeqRef.current) return
+      } catch (err) {
+        if (seq !== searchSeqRef.current || controller.signal.aborted) return
         setSearchResults([])
+        setSearchError(err instanceof Error ? err.message : 'Could not search inventory.')
       } finally {
-        if (seq === searchSeqRef.current) setSearchingCatalog(false)
+        if (seq === searchSeqRef.current && !controller.signal.aborted) setSearchingCatalog(false)
       }
     }, 250)
   }
@@ -294,6 +308,14 @@ export default function ManualAddModal({
             </div>
           </label>
           {searchingCatalog && <div className="text-sm subtle-text py-2">Searching inventory…</div>}
+          {searchError && (
+            <div role="alert" className="text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+              {searchError}
+            </div>
+          )}
+          {!searchingCatalog && !searchError && searchQuery.trim().length > 0 && !selectedProduct && searchResults.length === 0 && (
+            <div className="text-sm subtle-text py-2">No matching inventory items found.</div>
+          )}
           {searchResults.length > 0 && !selectedProduct && (
             <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-100">
               {searchResults.map((item) => (
@@ -377,7 +399,7 @@ export default function ManualAddModal({
           <div className="form-grid">
             <label>
               Product name
-              <input name="product_name" minLength={2} maxLength={255} required placeholder="Enter any item to order" />
+              <input name="product_name" minLength={2} maxLength={180} required placeholder="Enter any item to order" />
             </label>
             <label>
               Category

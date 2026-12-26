@@ -38,6 +38,7 @@ export function AddDocumentModal({ open, actionLoading, onClose, onSubmit }: Add
           <input
             name="title"
             required
+            maxLength={180}
             placeholder="e.g. Returned Goods Inspection Standard"
             style={{ width: '100%', padding: '6px 10px', borderRadius: 6, border: '1px solid #cbd5e1' }}
           />

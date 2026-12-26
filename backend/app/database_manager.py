@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import threading
+import time
 from typing import Dict
 from urllib.parse import urlparse, urlunparse
 
@@ -24,7 +25,15 @@ from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from .config import get_settings, normalize_database_url
-from .db import SessionLocal as PrimarySessionLocal, TenantAwareSession, engine as primary_engine
+from .db import (
+    SessionLocal as PrimarySessionLocal,
+    TenantAwareSession,
+    _bool_env,
+    _int_env,
+    attach_query_stats_listeners,
+    build_postgres_connect_args,
+    engine as primary_engine,
+)
 
 logger = logging.getLogger("database_manager")
 # Retained as singleton alias because unit tests monkeypatch database_manager.settings.database_topology.
@@ -36,12 +45,16 @@ _ENGINE_LOCK = threading.Lock()
 _ENGINES: Dict[str, Engine] = {}
 _SESSION_MAKERS: Dict[str, sessionmaker] = {}
 
+_MASTER_DB_UNAVAILABLE_TTL_SECONDS = 120.0
+_MASTER_CB_LOCK = threading.Lock()
+_MASTER_DB_FAILURES: Dict[str, float] = {}
+
 
 def _primary_database_name() -> str:
     raw_url = get_settings().database_url
     if raw_url.startswith("sqlite"):
-        return "admin_db"
-    return urlparse(raw_url).path.lstrip("/") or "admin_db"
+        return "postgres"
+    return urlparse(raw_url).path.lstrip("/") or "postgres"
 
 
 def get_base_postgres_url() -> str:
@@ -90,22 +103,36 @@ def get_engine_for_db(dbname: str, *, ensure_schema: bool = True) -> Engine:
 
         if safe_dbname not in _ENGINES:
             db_url = database_url_for(safe_dbname)
-            engine_kwargs: dict = {"pool_pre_ping": True}
+            is_master_db = safe_dbname.startswith("master_")
+            default_pre_ping = False if "pooler.supabase.com" in db_url else True
+            engine_kwargs: dict = {
+                "pool_pre_ping": _bool_env("DB_POOL_PRE_PING", default_pre_ping),
+            }
             if not db_url.startswith("sqlite"):
+                if is_master_db and shared_mode:
+                    pool_size = 1
+                    max_overflow = 0
+                    connect_timeout = 5
+                else:
+                    pool_size = _int_env("DB_POOL_SIZE", 2 if shared_mode else 5)
+                    max_overflow = _int_env("DB_MAX_OVERFLOW", 3 if shared_mode else 5)
+                    connect_timeout = 10 if shared_mode else 30
                 engine_kwargs.update({
-                    "pool_size": 2 if shared_mode else 5,
-                    "max_overflow": 3 if shared_mode else 10,
-                    "pool_recycle": 300,
-                    "connect_args": {"connect_timeout": 10 if shared_mode else 30},
-                    "use_insertmanyvalues": False,
+                    "pool_size": pool_size,
+                    "max_overflow": max_overflow,
+                    "pool_timeout": _int_env("DB_POOL_TIMEOUT", 10),
+                    "pool_recycle": _int_env("DB_POOL_RECYCLE", 900),
+                    "connect_args": build_postgres_connect_args(db_url, connect_timeout=connect_timeout),
                 })
             else:
                 engine_kwargs["connect_args"] = {"check_same_thread": False}
-            _ENGINES[safe_dbname] = create_engine(db_url, **engine_kwargs)
+            new_engine = create_engine(db_url, **engine_kwargs)
+            attach_query_stats_listeners(new_engine)
+            _ENGINES[safe_dbname] = new_engine
             _SESSION_MAKERS[safe_dbname] = sessionmaker(
                 autocommit=False,
                 autoflush=False,
-                bind=_ENGINES[safe_dbname],
+                bind=new_engine,
                 class_=TenantAwareSession,
             )
         target_engine = _ENGINES[safe_dbname]
@@ -157,7 +184,7 @@ def get_admin_session() -> Session:
     target = _primary_database_name()
     if is_single_database_mode():
         return get_session_for_db(target)
-    dbname = os.getenv("ADMIN_DB_NAME", "").strip() or target or "admin_db"
+    dbname = os.getenv("ADMIN_DB_NAME", "").strip() or target or "postgres"
     return get_session_for_db(dbname)
 
 
@@ -171,11 +198,51 @@ def master_database_name_for(business_type: str) -> str:
     return f"master_{safe_type}"
 
 
+def _normalize_master_key(business_type_or_dbname: str) -> str:
+    raw = (business_type_or_dbname or "").strip().lower()
+    if raw.startswith("master_"):
+        return raw
+    return master_database_name_for(raw)
+
+
+def is_master_db_unavailable(business_type_or_dbname: str) -> bool:
+    """Return True while the circuit breaker is open for a master catalog database."""
+    key = _normalize_master_key(business_type_or_dbname)
+    now = time.monotonic()
+    with _MASTER_CB_LOCK:
+        failed_at = _MASTER_DB_FAILURES.get(key)
+        if failed_at is None:
+            return False
+        if now - failed_at >= _MASTER_DB_UNAVAILABLE_TTL_SECONDS:
+            _MASTER_DB_FAILURES.pop(key, None)
+            return False
+        return True
+
+
+def record_master_db_failure(business_type_or_dbname: str) -> None:
+    """Open the circuit breaker for a master catalog database for 120 seconds."""
+    key = _normalize_master_key(business_type_or_dbname)
+    with _MASTER_CB_LOCK:
+        _MASTER_DB_FAILURES[key] = time.monotonic()
+
+
+def clear_master_db_failure(business_type_or_dbname: str) -> None:
+    """Clear the circuit breaker state for a master catalog database."""
+    key = _normalize_master_key(business_type_or_dbname)
+    with _MASTER_CB_LOCK:
+        _MASTER_DB_FAILURES.pop(key, None)
+
+
 def get_master_session(business_type: str) -> Session:
     # Master catalogs are immutable, shared databases. They remain separate
     # PostgreSQL databases even when each business's operational data is stored
     # in the shared application database.
-    return get_session_for_db(master_database_name_for(business_type))
+    dbname = master_database_name_for(business_type)
+    if is_master_db_unavailable(dbname):
+        raise RuntimeError(
+            f"Master catalog database {dbname} is temporarily unavailable (circuit breaker open)"
+        )
+    return get_session_for_db(dbname)
 
 
 def get_local_session(local_database_name: str, *, ensure_schema: bool = True) -> Session:
@@ -247,20 +314,21 @@ def provision_new_business_database(
         _run_alembic_upgrade(_migration_url_for(local_dbname, sqlalchemy_driver=True))
 
         master_dbname = master_database_name_for(business_type)
-        with psycopg.connect(_migration_url_for(local_dbname, sqlalchemy_driver=False), autocommit=True) as local_conn:
-            local_conn.execute("SELECT set_config('app.super_admin', 'true', true)")
-            local_conn.execute(
-                """INSERT INTO businesses (id, name, business_type, master_database_name, local_database_name, owner_email)
-                   VALUES (%s, %s, %s, %s, %s, %s)
-                   ON CONFLICT (owner_email) DO NOTHING""",
-                (str(business_id), business_name, business_type, master_dbname, local_dbname, owner_email),
-            )
-            local_conn.execute(
-                """INSERT INTO suppliers (id, business_id, name, email, phone)
-                   VALUES (gen_random_uuid(), %s, 'Primary Supplier', %s, '+91 9000000000')
-                   ON CONFLICT (business_id, name) DO NOTHING""",
-                (str(business_id), owner_email),
-            )
+        with psycopg.connect(_migration_url_for(local_dbname, sqlalchemy_driver=False), autocommit=False) as local_conn:
+            with local_conn.transaction():
+                local_conn.execute("SELECT set_config('app.super_admin', 'true', true)")
+                local_conn.execute(
+                    """INSERT INTO businesses (id, name, business_type, master_database_name, local_database_name, owner_email)
+                       VALUES (%s, %s, %s, %s, %s, %s)
+                       ON CONFLICT (owner_email) DO NOTHING""",
+                    (str(business_id), business_name, business_type, master_dbname, local_dbname, owner_email),
+                )
+                local_conn.execute(
+                    """INSERT INTO suppliers (id, business_id, name, email, phone)
+                       VALUES (gen_random_uuid(), %s, 'Primary Supplier', %s, '+91 9000000000')
+                       ON CONFLICT (business_id, name) DO NOTHING""",
+                    (str(business_id), owner_email),
+                )
     except Exception as exc:
         raise RuntimeError(f"Could not provision isolated database {local_dbname}") from exc
 

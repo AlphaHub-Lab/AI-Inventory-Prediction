@@ -19,6 +19,7 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
   const [activeImport, setActiveImport] = useState<ReceiptImportDetail | null>(null)
   const [loading, setLoading] = useState(true)
   const [uploading, setUploading] = useState(false)
+  const [uploadStage, setUploadStage] = useState<'idle' | 'uploading' | 'processing'>('idle')
   const [confirming, setConfirming] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [successMsg, setSuccessMsg] = useState<string | null>(null)
@@ -32,7 +33,14 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
   const [items, setItems] = useState<EditableReceiptItem[]>([])
 
   const activeImportRef = useRef<ReceiptImportDetail | null>(null)
+  const uploadAbortRef = useRef<AbortController | null>(null)
+  const uploadStageTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const nextLocalKeyRef = useRef(1)
+
+  useEffect(() => () => {
+    uploadAbortRef.current?.abort()
+    if (uploadStageTimerRef.current) clearTimeout(uploadStageTimerRef.current)
+  }, [])
 
   function withLocalKeys(rawItems: ReceiptItem[]): EditableReceiptItem[] {
     return rawItems.map((item) => ({
@@ -103,9 +111,21 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
       return
     }
 
+    uploadAbortRef.current?.abort()
+    if (uploadStageTimerRef.current) clearTimeout(uploadStageTimerRef.current)
+    const controller = new AbortController()
+    uploadAbortRef.current = controller
+
     setUploading(true)
+    setUploadStage('uploading')
     setError(null)
     setSuccessMsg(null)
+
+    uploadStageTimerRef.current = setTimeout(() => {
+      if (!controller.signal.aborted) {
+        setUploadStage('processing')
+      }
+    }, 600)
 
     const formData = new FormData()
     formData.append('file', file)
@@ -113,10 +133,12 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
     try {
       const response = await apiResponse('/api/receipts/upload', {
         method: 'POST',
-        body: formData
+        body: formData,
+        signal: controller.signal
       })
 
       const result = (await response.json()) as { import_id: number }
+      if (controller.signal.aborted) return
       setSuccessMsg(
         `Receipt "${file.name}" uploaded and extracted successfully! Please review items below.`
       )
@@ -124,10 +146,26 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
       await loadReceiptDetail(result.import_id)
       await fetchReceipts(false)
     } catch (err) {
+      if (controller.signal.aborted) {
+        setError('Receipt upload cancelled.')
+        return
+      }
       setError(err instanceof Error ? err.message : 'Error uploading receipt file')
     } finally {
+      if (uploadStageTimerRef.current) {
+        clearTimeout(uploadStageTimerRef.current)
+        uploadStageTimerRef.current = null
+      }
+      if (uploadAbortRef.current === controller) {
+        uploadAbortRef.current = null
+      }
       setUploading(false)
+      setUploadStage('idle')
     }
+  }
+
+  function handleCancelUpload() {
+    uploadAbortRef.current?.abort()
   }
 
   const isEditable = activeImport?.processing_status === 'review_required'
@@ -375,7 +413,12 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
       )}
 
       {activeView === 'upload' && (
-        <ReceiptUploadPanel uploading={uploading} onUploadFile={handleFileUpload} />
+        <ReceiptUploadPanel
+          uploading={uploading}
+          uploadStage={uploadStage}
+          onCancelUpload={handleCancelUpload}
+          onUploadFile={handleFileUpload}
+        />
       )}
 
       {activeView === 'review' && activeImport && (

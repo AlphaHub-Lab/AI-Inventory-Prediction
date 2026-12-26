@@ -1,9 +1,11 @@
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { invalidateApiCache } from '../lib/api'
 import DashboardPage from './DashboardPage'
 
 afterEach(() => {
   vi.restoreAllMocks()
+  invalidateApiCache()
 })
 
 function mockDashboardPayload(revenue = 1234.5) {

@@ -41,14 +41,33 @@ export default function CreateProductModal({
     if (!message) notifyError('')
   }
 
-  useEffect(() => { if (open) setModalError('') }, [open])
   const [categoryId, setCategoryId] = useState('')
   const [weightBased, setWeightBased] = useState(false)
   const [weightUnit, setWeightUnit] = useState<'kg' | 'g'>('kg')
+  const [formKey, setFormKey] = useState(0)
+
+  useEffect(() => {
+    if (open) {
+      setModalError('')
+      setFormKey((k) => k + 1)
+    } else {
+      setModalError('')
+      setCategoryId('')
+      setWeightBased(false)
+      setWeightUnit('kg')
+    }
+  }, [open])
 
   const activeCategoryId = categoryId || (categories[0] ? String(categories[0].id) : '')
   const selectedCategory =
     categories.find((c) => String(c.id) === activeCategoryId) || categories[0]
+  const canSellByWeight = Boolean(selectedCategory?.is_grocery)
+
+  useEffect(() => {
+    if (!canSellByWeight && weightBased) {
+      setWeightBased(false)
+    }
+  }, [canSellByWeight, weightBased])
 
   const unitDefaultScale = weightUnit === 'kg' ? 1000 : 1
   const defaultWeightVal = selectedCategory?.default_weight_g
@@ -79,12 +98,26 @@ export default function CreateProductModal({
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (busy) return
-    setBusy(true)
     onError('')
     const formElement = event.currentTarget
     const form = new FormData(formElement)
     const unitChoice = String(form.get('weight_unit') || weightUnit) as 'kg' | 'g'
     const factor = unitChoice === 'kg' ? 1000 : 1
+    const effectiveWeightBased = weightBased && canSellByWeight
+    if (effectiveWeightBased) {
+      const minW = Number(form.get('minimum_weight'))
+      const defW = Number(form.get('default_weight'))
+      const maxW = Number(form.get('maximum_weight'))
+      if (!Number.isFinite(minW) || !Number.isFinite(defW) || !Number.isFinite(maxW) || minW <= 0 || defW <= 0 || maxW <= 0) {
+        onError('Weight bounds must be positive numbers.')
+        return
+      }
+      if (minW > defW || defW > maxW) {
+        onError('Weights must satisfy: Minimum sale weight ≤ Default pack weight ≤ Maximum sale weight.')
+        return
+      }
+    }
+    setBusy(true)
     const body = {
       name: String(form.get('name')).trim(),
       category_id: Number(form.get('category')),
@@ -95,18 +128,18 @@ export default function CreateProductModal({
       reorder_point: Number(form.get('reorder')),
       safety_stock: Number(form.get('safety')),
       lead_time_days: Number(form.get('lead')),
-      unit: weightBased ? unitChoice : 'pack',
+      unit: effectiveWeightBased ? unitChoice : 'pack',
       status: 'active',
-      is_weight_based: weightBased,
-      weight_unit: weightBased ? unitChoice : null,
-      default_weight_g: weightBased ? Math.round(Number(form.get('default_weight')) * factor) : null,
-      weight_increment_g: weightBased
+      is_weight_based: effectiveWeightBased,
+      weight_unit: effectiveWeightBased ? unitChoice : null,
+      default_weight_g: effectiveWeightBased ? Math.round(Number(form.get('default_weight')) * factor) : null,
+      weight_increment_g: effectiveWeightBased
         ? Math.round(Number(form.get('weight_increment')) * factor)
         : null,
-      minimum_weight_g: weightBased ? Math.round(Number(form.get('minimum_weight')) * factor) : null,
-      maximum_weight_g: weightBased ? Math.round(Number(form.get('maximum_weight')) * factor) : null,
-      weight_stock_g: weightBased ? Math.round(Number(form.get('weight_stock')) * factor) : null,
-      current_stock: weightBased ? 0 : Number(form.get('stock'))
+      minimum_weight_g: effectiveWeightBased ? Math.round(Number(form.get('minimum_weight')) * factor) : null,
+      maximum_weight_g: effectiveWeightBased ? Math.round(Number(form.get('maximum_weight')) * factor) : null,
+      weight_stock_g: effectiveWeightBased ? Math.round(Number(form.get('weight_stock')) * factor) : null,
+      current_stock: effectiveWeightBased ? 0 : Number(form.get('stock'))
     }
     try {
       const created = await api<Product>('/api/products', {
@@ -131,16 +164,16 @@ export default function CreateProductModal({
       closeOnBackdrop={!busy}
       title="Add Custom Local Product"
       titleId="add-product-heading"
-      className="!max-w-3xl"
+      className="max-w-3xl!"
     >
       <p className="subtle-text" style={{ marginTop: -10, marginBottom: 14 }}>
         The SKU is generated automatically per business. Incoming receipts add to both current stock and the reorder threshold.
       </p>
-      <form onSubmit={handleSubmit} style={{ display: 'grid', gap: 12 }}>
+      <form key={formKey} onSubmit={handleSubmit} style={{ display: 'grid', gap: 12 }}>
         <div className="form-grid">
           <label>
             Product Name
-            <input name="name" required placeholder="Product Name" />
+            <input name="name" required minLength={2} maxLength={180} placeholder="Product Name" />
           </label>
           <label>
             SKU
@@ -182,10 +215,18 @@ export default function CreateProductModal({
           <label style={{ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: 8 }}>
             <input
               type="checkbox"
-              checked={weightBased}
+              checked={weightBased && canSellByWeight}
+              disabled={!canSellByWeight}
               onChange={(e) => setWeightBased(e.target.checked)}
             />
-            <span>Sold by weight (loose kg / g)</span>
+            <span>
+              Sold by weight (loose kg / g)
+              {!canSellByWeight && (
+                <small style={{ display: 'block', fontWeight: 400, color: '#64748b' }}>
+                  Grocery categories only
+                </small>
+              )}
+            </span>
           </label>
           {weightBased ? (
             <>

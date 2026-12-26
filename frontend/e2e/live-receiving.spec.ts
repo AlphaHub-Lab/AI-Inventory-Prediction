@@ -74,7 +74,7 @@ test('real API: seven days of imported sales populate a fourteen-day forecast', 
   const imported = await importResponse
   expect(imported.status()).toBe(200)
   expect(await imported.json()).toEqual({ inserted: 7, errors: [] })
-  await expect(page.getByText('CSV imported successfully: 7 sales rows inserted.')).toBeVisible()
+  await expect(page.getByText('CSV imported: 7 sales rows inserted.')).toBeVisible()
 
   const dailyResponse = await page.request.get(
     `http://127.0.0.1:8765/api/sales/daily?product_id=1&start=${dates[0]}&end=${dates[6]}&page_size=100`,

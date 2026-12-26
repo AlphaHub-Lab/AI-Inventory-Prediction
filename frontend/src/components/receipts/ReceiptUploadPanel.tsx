@@ -3,10 +3,17 @@ import { FileText, Upload } from 'lucide-react'
 
 interface ReceiptUploadPanelProps {
   uploading: boolean
+  uploadStage?: 'idle' | 'uploading' | 'processing'
+  onCancelUpload?: () => void
   onUploadFile: (file: File) => void | Promise<void>
 }
 
-export default function ReceiptUploadPanel({ uploading, onUploadFile }: ReceiptUploadPanelProps) {
+export default function ReceiptUploadPanel({
+  uploading,
+  uploadStage = 'idle',
+  onCancelUpload,
+  onUploadFile
+}: ReceiptUploadPanelProps) {
   const fileInputRef = useRef<HTMLInputElement>(null)
 
   function handleFileDrop(e: React.DragEvent<HTMLDivElement>) {
@@ -44,8 +51,23 @@ export default function ReceiptUploadPanel({ uploading, onUploadFile }: ReceiptU
             className="flex items-center gap-2 rounded-xl bg-[#0b392f] px-5 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-[#145143] disabled:opacity-50"
           >
             <FileText size={17} />
-            <span>{uploading ? 'Parsing invoice…' : 'Select Invoice File'}</span>
+            <span>
+              {uploading
+                ? uploadStage === 'processing'
+                  ? 'Running OCR & matching catalog items…'
+                  : 'Uploading document…'
+                : 'Select Invoice File'}
+            </span>
           </button>
+          {uploading && onCancelUpload && (
+            <button
+              type="button"
+              onClick={onCancelUpload}
+              className="rounded-xl border border-[#d9e3de] bg-white px-4 py-2.5 text-sm font-medium text-[#30443d] transition hover:bg-[#f4f8f6]"
+            >
+              Cancel
+            </button>
+          )}
         </div>
 
         <input

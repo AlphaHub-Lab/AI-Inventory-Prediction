@@ -1,12 +1,29 @@
 import { handleTabNavigation } from '../lib/tabNavigation'
 import { parseApiDate } from '../lib/format'
-import { FormEvent, useEffect, useMemo, useState } from 'react'
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Activity, Database, Download, RefreshCw, ShieldCheck, Trash2, UserPlus, Users, X } from 'lucide-react'
-import { api } from '../lib/api'
+import { api, cachedGet } from '../lib/api'
 import type { User } from '../types'
 import ErrorBoundary from '../components/ErrorBoundary'
 
-type Overview = { counts: Record<string, number>; active_accounts: number; sales_revenue: number; database_engine: string; database_bytes: number | null }
+type Overview = { counts?: Record<string, number>; active_accounts?: number; sales_revenue?: number; database_engine?: string; database_bytes?: number | null }
+type AdminSlice = 'overview' | 'businesses' | 'accounts' | 'alerts' | 'activity'
+
+const SLICE_LABELS: Record<AdminSlice, string> = {
+  overview: 'overview',
+  businesses: 'business workspaces',
+  accounts: 'accounts',
+  alerts: 'alerts',
+  activity: 'activity log',
+}
+
+function slicesForTab(tab: AdminTab): AdminSlice[] {
+  if (tab === 'overview') return ['overview']
+  if (tab === 'businesses') return ['businesses']
+  if (tab === 'accounts') return ['accounts', 'businesses']
+  if (tab === 'alerts') return ['alerts']
+  return ['activity']
+}
 type Account = { id: string; email: string; full_name: string; role: User['role']; is_active: boolean; created_at: string; business_id: string | null; business_name: string | null; audit_events: number; inventory_movements: number; chat_conversations: number; purchase_orders: number }
 type ActivityEvent = { id: number; actor: string; actor_email: string; action: string; entity: string; entity_id: string; details: Record<string, unknown>; created_at: string }
 type BusinessRow = { id: string; name: string; business_type: string; master_database_name: string; local_database_name: string | null; owner_email: string; owner_phone?: string | null; owner_personal_email?: string | null; phone?: string | null; address?: string | null; is_active: boolean; created_at: string; accounts: number; products: number; sales: number }
@@ -49,6 +66,36 @@ export default function AdminPage({ currentUser }: { currentUser: User }) {
   const [emailCodeSent, setEmailCodeSent] = useState(false)
   const [verifiedPersonalEmail, setVerifiedPersonalEmail] = useState('')
   const [confirmSeed, setConfirmSeed] = useState(false)
+  const [systemInfo, setSystemInfo] = useState<{ is_production?: boolean } | null>(null)
+  const [sliceErrors, setSliceErrors] = useState<Partial<Record<AdminSlice, string>>>({})
+  const loadedSlicesRef = useRef<Set<AdminSlice>>(new Set())
+  const sliceSeqRef = useRef<Record<AdminSlice, number>>({
+    overview: 0,
+    businesses: 0,
+    accounts: 0,
+    alerts: 0,
+    activity: 0,
+  })
+  const sliceAbortRef = useRef<Partial<Record<AdminSlice, AbortController>>>({})
+
+  useEffect(() => {
+    const controller = new AbortController()
+    cachedGet<{ is_production?: boolean }>('/api/system/info', 30_000, controller.signal)
+      .then(info => {
+        if (!controller.signal.aborted) setSystemInfo(info)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setSystemInfo(null)
+      })
+    return () => controller.abort()
+  }, [])
+
+  useEffect(() => {
+    const abortRefs = sliceAbortRef.current
+    return () => {
+      Object.values(abortRefs).forEach(controller => controller?.abort())
+    }
+  }, [])
 
   useEffect(() => {
     if (!confirmSeed) return
@@ -80,53 +127,93 @@ function sanitizeError(e: unknown, fallback: string): string {
   return fallback
 }
 
-  async function load() {
+  const loadSlices = useCallback(async (slices: AdminSlice[], force = false) => {
+    const targets = Array.from(new Set(slices)).filter(slice => force || !loadedSlicesRef.current.has(slice))
+    if (targets.length === 0) return
+
     setError('')
-    try {
-      const [resSummary, resUsers, resActivity, resBusinesses, resAlerts] = await Promise.allSettled([
-        api<Overview>('/api/admin/overview'),
-        api<Account[]>('/api/admin/accounts'),
-        api<ActivityEvent[]>('/api/admin/activity?limit=100'),
-        api<BusinessRow[]>('/api/admin/businesses'),
-        api<AlertRow[]>('/api/admin/notifications'),
-      ])
+    setSliceErrors(prev => {
+      const next = { ...prev }
+      for (const slice of targets) delete next[slice]
+      return next
+    })
 
-      if (resSummary.status === 'fulfilled') setOverview(resSummary.value)
-      else setOverview(null)
-      if (resUsers.status === 'fulfilled') {
-        setAccounts(resUsers.value)
-        setDrafts(Object.fromEntries(resUsers.value.map(user => [user.id, { role: user.role, is_active: user.is_active, business_id: user.business_id }])))
-      } else {
-        // Do not leave actionable account rows visible after a failed refresh.
-        setAccounts([])
-        setDrafts({})
-      }
-      if (resActivity.status === 'fulfilled') setEvents(resActivity.value)
-      else setEvents([])
-      if (resBusinesses.status === 'fulfilled') setBusinesses(resBusinesses.value)
-      else setBusinesses([])
-      if (resAlerts.status === 'fulfilled') setAlerts(resAlerts.value)
-      else setAlerts([])
+    const jobs = targets.map(async (slice): Promise<{ slice: AdminSlice; stale: boolean; error?: string }> => {
+      sliceAbortRef.current[slice]?.abort()
+      const controller = new AbortController()
+      sliceAbortRef.current[slice] = controller
+      const seq = ++sliceSeqRef.current[slice]
 
-      const checks: Array<[string, PromiseSettledResult<unknown>]> = [
-        ['overview', resSummary],
-        ['accounts', resUsers],
-        ['activity log', resActivity],
-        ['business workspaces', resBusinesses],
-        ['alerts', resAlerts],
-      ]
-      const failures = checks.filter((entry): entry is [string, PromiseRejectedResult] => entry[1].status === 'rejected')
-      if (failures.length > 0) {
-        const names = failures.map(([name]) => name).join(', ')
-        setError(`${names} did not load. ${sanitizeError(failures[0][1].reason, 'Administrator services are temporarily unavailable.')}`)
+      const isStale = () => seq !== sliceSeqRef.current[slice] || controller.signal.aborted
+      try {
+        if (slice === 'overview') {
+          const data = await api<Overview>('/api/admin/overview', { signal: controller.signal })
+          if (isStale()) return { slice, stale: true }
+          setOverview(data)
+        } else if (slice === 'accounts') {
+          const data = await api<Account[]>('/api/admin/accounts', { signal: controller.signal })
+          if (isStale()) return { slice, stale: true }
+          setAccounts(data)
+          setDrafts(Object.fromEntries(data.map(user => [user.id, { role: user.role, is_active: user.is_active, business_id: user.business_id }])))
+        } else if (slice === 'businesses') {
+          const data = await api<BusinessRow[]>('/api/admin/businesses', { signal: controller.signal })
+          if (isStale()) return { slice, stale: true }
+          setBusinesses(data)
+        } else if (slice === 'alerts') {
+          const data = await api<AlertRow[]>('/api/admin/notifications', { signal: controller.signal })
+          if (isStale()) return { slice, stale: true }
+          setAlerts(data)
+        } else {
+          const data = await api<ActivityEvent[]>('/api/admin/activity?limit=100', { signal: controller.signal })
+          if (isStale()) return { slice, stale: true }
+          setEvents(data)
+        }
+        loadedSlicesRef.current.add(slice)
+        return { slice, stale: false }
+      } catch (reason) {
+        if (isStale()) return { slice, stale: true }
+        if (slice === 'overview') setOverview(null)
+        else if (slice === 'accounts') {
+          // Do not leave actionable account rows visible after a failed refresh.
+          setAccounts([])
+          setDrafts({})
+        } else if (slice === 'businesses') setBusinesses([])
+        else if (slice === 'alerts') setAlerts([])
+        else setEvents([])
+        return {
+          slice,
+          stale: false,
+          error: sanitizeError(reason, 'Administrator services are temporarily unavailable.')
+        }
       }
-    } catch (e) {
-      setError(sanitizeError(e, 'Could not load administrator data.'))
-    } finally {
-      setPageLoading(false)
+    })
+
+    const results = await Promise.all(jobs)
+    const activeUpdates = results.filter(r => !r.stale)
+    if (activeUpdates.length > 0) {
+      setSliceErrors(prev => {
+        const next = { ...prev }
+        for (const r of activeUpdates) {
+          if (r.error) next[r.slice] = r.error
+          else delete next[r.slice]
+        }
+        return next
+      })
     }
-  }
-  useEffect(() => { void load() }, [])
+    setPageLoading(false)
+  }, [])
+
+  useEffect(() => {
+    void loadSlices(['overview', ...slicesForTab(tab)])
+  }, [tab, loadSlices])
+
+  const combinedLoadError = useMemo(() => {
+    const entries = (Object.entries(sliceErrors) as Array<[AdminSlice, string | undefined]>).filter(
+      (entry): entry is [AdminSlice, string] => Boolean(entry[1])
+    )
+    if (!entries.length) return ''
+    return entries.map(([slice, msg]) => `${SLICE_LABELS[slice]}: ${msg}`).join(' · ')
+  }, [sliceErrors])
 
   const visibleAccounts = useMemo(() => accounts.filter(user => `${user.full_name} ${user.email} ${user.role}`.toLowerCase().includes(query.toLowerCase())), [accounts, query])
 
@@ -137,7 +224,7 @@ function sanitizeError(e: unknown, fallback: string): string {
       const role = String(form.get('role'))
       const rawBizId = String(form.get('business_id') ?? '').trim()
       await api('/api/users', { method: 'POST', body: JSON.stringify({ full_name: String(form.get('full_name')).trim(), email: String(form.get('email')).trim(), password: String(form.get('password')), role, business_id: role === 'admin' ? null : (rawBizId || null) }) })
-      formElement.reset(); setShowCreate(false); setNotice('Account created.'); await load()
+      formElement.reset(); setShowCreate(false); setNotice('Account created.'); loadedSlicesRef.current.delete('activity'); await loadSlices(['overview', 'accounts'], true)
     } catch (e) { setError(e instanceof Error ? e.message : 'Could not create account.') }
     finally { setBusy(false) }
   }
@@ -148,7 +235,7 @@ function sanitizeError(e: unknown, fallback: string): string {
     setBusy(true); setError(''); setNotice('')
     try {
       await api(`/api/admin/users/${account.id}`, { method: 'PUT', body: JSON.stringify(draft) })
-      setNotice(`Access updated for ${account.full_name}.`); await load()
+      setNotice(`Access updated for ${account.full_name}.`); loadedSlicesRef.current.delete('activity'); await loadSlices(['overview', 'accounts'], true)
     } catch (e) { setError(e instanceof Error ? e.message : 'Could not update account access.') }
     finally { setBusy(false) }
   }
@@ -159,7 +246,7 @@ function sanitizeError(e: unknown, fallback: string): string {
     try {
       if (personalEmail.trim().toLowerCase() !== verifiedPersonalEmail.toLowerCase() || !emailCode) throw new Error('Verify the owner personal email before creating this workspace.')
       await api('/api/admin/businesses', { method: 'POST', body: JSON.stringify({ name: String(form.get('business_name')).trim(), business_type: String(form.get('business_type')), owner_name: String(form.get('owner_name')).trim(), owner_email: String(form.get('owner_email')).trim(), owner_personal_email: personalEmail.trim(), owner_phone: String(form.get('owner_phone')).trim(), phone: String(form.get('business_phone')).trim(), address: String(form.get('business_address')).trim(), email_verification_code: emailCode, owner_password: String(form.get('owner_password')) }) })
-      formElement.reset(); setShowBusinessForm(false); setNotice('Business workspace and owner account created.'); await load()
+      formElement.reset(); setShowBusinessForm(false); setNotice('Business workspace and owner account created.'); loadedSlicesRef.current.delete('accounts'); loadedSlicesRef.current.delete('activity'); await loadSlices(['overview', 'businesses'], true)
       setPersonalEmail(''); setEmailCode(''); setEmailCodeSent(false); setVerifiedPersonalEmail('')
     } catch (e) { setError(e instanceof Error ? e.message : 'Could not create business workspace.') }
     finally { setBusy(false) }
@@ -171,7 +258,8 @@ function sanitizeError(e: unknown, fallback: string): string {
     try {
       const res = await api<{ ok: boolean; message: string }>('/api/admin/seed', { method: 'POST' })
       setNotice(res.message || 'Demo test data seeded successfully!')
-      await load()
+      loadedSlicesRef.current.clear()
+      await loadSlices(['overview', ...slicesForTab(tab)], true)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not seed test data.')
     } finally {
@@ -212,7 +300,7 @@ function sanitizeError(e: unknown, fallback: string): string {
     setBusy(true); setError(''); setNotice('')
     try {
       await api(`/api/admin/businesses/${business.id}`, { method: 'PUT', body: JSON.stringify({ is_active: !business.is_active }) })
-      setNotice(`${business.name} ${business.is_active ? 'suspended' : 'reactivated'}.`); await load()
+      setNotice(`${business.name} ${business.is_active ? 'suspended' : 'reactivated'}.`); loadedSlicesRef.current.delete('alerts'); loadedSlicesRef.current.delete('activity'); await loadSlices(['overview', 'businesses'], true)
     } catch (e) { setError(e instanceof Error ? e.message : 'Could not update workspace status.') }
     finally { setBusy(false) }
   }
@@ -222,7 +310,7 @@ function sanitizeError(e: unknown, fallback: string): string {
     setBusy(true); setError(''); setNotice('')
     try {
       await api(`/api/admin/businesses/${business.id}`, { method: 'DELETE' })
-      setNotice(`${business.name} and its workspace data were permanently deleted.`); await load()
+      setNotice(`${business.name} and its workspace data were permanently deleted.`); loadedSlicesRef.current.delete('accounts'); loadedSlicesRef.current.delete('alerts'); loadedSlicesRef.current.delete('activity'); await loadSlices(['overview', 'businesses'], true)
     } catch (e) { setError(e instanceof Error ? e.message : 'Could not delete the business workspace.') }
     finally { setBusy(false) }
   }
@@ -231,7 +319,7 @@ function sanitizeError(e: unknown, fallback: string): string {
     setBusy(true); setError(''); setNotice('')
     try {
       await api(`/api/admin/businesses/${business.id}`, { method: 'PUT', body: JSON.stringify({ is_active: business.is_active, business_type }) })
-      setNotice(`${business.name} now uses the ${business_type} catalog mapping.`); await load()
+      setNotice(`${business.name} now uses the ${business_type} catalog mapping.`); loadedSlicesRef.current.delete('activity'); await loadSlices(['businesses'], true)
     } catch (e) { setError(e instanceof Error ? e.message : 'Could not update business type.') }
     finally { setBusy(false) }
   }
@@ -245,7 +333,7 @@ function sanitizeError(e: unknown, fallback: string): string {
       await api(`/api/admin/accounts/${account.id}`, { method: 'DELETE' })
       setAccounts(prev => prev.filter(row => row.id !== account.id))
       setDrafts(prev => { const next = { ...prev }; delete next[account.id]; return next })
-      setNotice(`Account ${account.email} was permanently deleted.`); await load()
+      setNotice(`Account ${account.email} was permanently deleted.`); loadedSlicesRef.current.delete('activity'); await loadSlices(['overview', 'accounts'], true)
     } catch (e) { setError(e instanceof Error ? e.message : 'Could not delete account.') }
     finally { setBusy(false) }
   }
@@ -266,25 +354,29 @@ function sanitizeError(e: unknown, fallback: string): string {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
-  const totalRecords = overview ? Object.entries(overview.counts).filter(([key]) => key !== 'accounts').reduce((sum, [, count]) => sum + count, 0) : 0
+  const counts = overview?.counts ?? {}
+  const totalRecords = overview ? Object.entries(counts).filter(([key]) => key !== 'accounts').reduce((sum, [, count]) => sum + (count ?? 0), 0) : 0
+  const displayedError = error || combinedLoadError
 
   return <ErrorBoundary><div className="admin-page">
     <header className="page-header">
       <div><p className="eyebrow">CENTRAL ACCESS · CROSS-BUSINESS OVERSIGHT</p><h1>Super Administrator</h1><p>Oversee every business workspace, account, resource, and operational alert.</p></div>
       <div className="header-actions">
         <span className="admin-identity"><ShieldCheck size={15}/>{currentUser.email}</span>
-        <button type="button" className="secondary-button" onClick={() => setConfirmSeed(true)} disabled={busy} title="Seed complete demo workspace, products, suppliers, and sales history"><Database size={15}/>Seed demo data</button>
-        <button type="button" className="secondary-button" onClick={() => { setBusy(true); void load().finally(() => setBusy(false)) }} disabled={busy}><RefreshCw size={15} className={busy ? 'animate-spin' : ''}/>Refresh</button>
+        {systemInfo?.is_production === false && (
+          <button type="button" className="secondary-button" onClick={() => setConfirmSeed(true)} disabled={busy} title="Seed complete demo workspace, products, suppliers, and sales history"><Database size={15}/>Seed demo data</button>
+        )}
+        <button type="button" className="secondary-button" onClick={() => { setBusy(true); loadedSlicesRef.current.clear(); void loadSlices(['overview', ...slicesForTab(tab)], true).finally(() => setBusy(false)) }} disabled={busy}><RefreshCw size={15} className={busy ? 'animate-spin' : ''}/>Refresh</button>
       </div>
     </header>
     {pageLoading && <p role="status" className="subtle-text">Loading administrator data…</p>}
-    {error && <div className="error-state" role="alert">{error}</div>}{notice && <div className="studio-notice" role="status">{notice}<button className="text-action" onClick={() => setNotice('')}>Dismiss</button></div>}
+    {displayedError && <div className="error-state" role="alert">{displayedError}</div>}{notice && <div className="studio-notice" role="status">{notice}<button className="text-action" onClick={() => setNotice('')}>Dismiss</button></div>}
     {overview && <section className="admin-kpis">
-      <article className="admin-stat"><span className="admin-stat-icon"><Users size={17}/></span><div><small>Business workspaces</small><strong>{overview.counts.businesses}</strong><span>{businesses.filter(b => b.is_active).length} active branches</span></div></article>
-      <article className="admin-stat"><span className="admin-stat-icon mint"><ShieldCheck size={17}/></span><div><small>Active accounts</small><strong>{overview.active_accounts}</strong><span>{overview.counts.accounts} across all businesses</span></div></article>
+      <article className="admin-stat"><span className="admin-stat-icon"><Users size={17}/></span><div><small>Business workspaces</small><strong>{(counts.businesses ?? 0).toLocaleString()}</strong><span>{loadedSlicesRef.current.has('businesses') ? `${businesses.filter(b => b.is_active).length} active branches` : 'Platform-wide workspaces'}</span></div></article>
+      <article className="admin-stat"><span className="admin-stat-icon mint"><ShieldCheck size={17}/></span><div><small>Active accounts</small><strong>{(overview.active_accounts ?? 0).toLocaleString()}</strong><span>{(counts.accounts ?? 0).toLocaleString()} across all businesses</span></div></article>
       <article className="admin-stat"><span className="admin-stat-icon blue"><Database size={17}/></span><div><small>Records managed</small><strong>{totalRecords.toLocaleString()}</strong><span>Across {resources.length} resource types</span></div></article>
-      <article className="admin-stat"><span className="admin-stat-icon orange"><Activity size={17}/></span><div><small>Recorded sales value</small><strong>₹{overview.sales_revenue.toLocaleString('en-IN')}</strong><span>{overview.counts.sales.toLocaleString()} transactions</span></div></article>
-      <article className="admin-stat"><span className="admin-stat-icon"><Database size={17}/></span><div><small>Database footprint</small><strong>{formatBytes(overview.database_bytes)}</strong><span>{overview.database_engine.toUpperCase()}</span></div></article>
+      <article className="admin-stat"><span className="admin-stat-icon orange"><Activity size={17}/></span><div><small>Recorded sales value</small><strong>₹{(overview.sales_revenue ?? 0).toLocaleString('en-IN')}</strong><span>{(counts.sales ?? 0).toLocaleString()} transactions</span></div></article>
+      <article className="admin-stat"><span className="admin-stat-icon"><Database size={17}/></span><div><small>Database footprint</small><strong>{formatBytes(overview.database_bytes ?? null)}</strong><span>{(overview.database_engine ?? 'unknown').toUpperCase()}</span></div></article>
     </section>}
     <section className="admin-workspace">
       <div className="admin-tabs" role="tablist" onKeyDown={handleTabNavigation} aria-label="Administrator sections">
@@ -292,7 +384,7 @@ function sanitizeError(e: unknown, fallback: string): string {
       </div>
       {tab === 'overview' && <div className="admin-section" role="tabpanel" id="admin-panel-overview" aria-labelledby="admin-tab-overview">
         <div className="admin-section-heading"><div><h2>Cross-business overview</h2><p>Central view of resources and activity across all business workspaces.</p></div><span className="admin-live"><i/>Live database</span></div>
-        {overview && <div className="resource-grid">{resources.map(([key, label]) => <div className="resource-row" key={key}><span>{label}</span><strong>{(overview.counts[key] || 0).toLocaleString()}</strong></div>)}</div>}
+        {overview && <div className="resource-grid">{resources.map(([key, label]) => <div className="resource-row" key={key}><span>{label}</span><strong>{(counts[key] ?? 0).toLocaleString()}</strong></div>)}</div>}
         <div className="admin-footnote"><ShieldCheck size={15}/><span>Administrator data and account controls are restricted by server-side role checks.</span></div>
       </div>}
       {tab === 'businesses' && <div className="admin-section" role="tabpanel" id="admin-panel-businesses" aria-labelledby="admin-tab-businesses">
@@ -312,7 +404,7 @@ function sanitizeError(e: unknown, fallback: string): string {
           </div>
           {emailCodeSent && <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <label htmlFor="admin-owner-email-code">Six-digit email code</label>
-            <input id="admin-owner-email-code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={emailCode} onChange={e => setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))}/>
+            <input id="admin-owner-email-code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={emailCode} onChange={e => { setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6)); setVerifiedPersonalEmail('') }}/>
             <button type="button" className="row-action" disabled={busy || emailCode.length !== 6 || verifiedPersonalEmail.toLowerCase() === personalEmail.trim().toLowerCase()} onClick={() => void verifyOwnerCode()}>{verifiedPersonalEmail.toLowerCase() === personalEmail.trim().toLowerCase() ? 'Email verified' : 'Verify code'}</button>
           </div>}
           <label>Temporary password<input name="owner_password" type="password" required minLength={12} maxLength={128} autoComplete="new-password"/><small>At least 12 characters with uppercase, lowercase, and a number.</small></label>
@@ -330,7 +422,7 @@ function sanitizeError(e: unknown, fallback: string): string {
         </form>}
         <div className="table-toolbar admin-toolbar"><label className="search"><Users size={15}/><input aria-label="Search accounts" placeholder="Search name, email, role" value={query} onChange={e => setQuery(e.target.value)}/></label><span>{visibleAccounts.length} accounts</span></div>
         <div className="table-wrap"><table className="admin-table"><thead><tr><th>Account</th><th>Business</th><th>Role</th><th>Activity</th><th>Stock moves</th><th>Assistant</th><th>Orders</th><th>Access</th><th>Actions</th></tr></thead><tbody>
-          {visibleAccounts.map(account => { const draft = drafts[account.id] || { role: account.role, is_active: account.is_active, business_id: account.business_id }; const isSelf = account.id === currentUser.id; return <tr key={account.id}><td><strong>{account.full_name}</strong><small>{account.email}</small><small>Joined {readableDate(account.created_at)}</small></td><td><select aria-label={`Business for ${account.email}`} value={draft.business_id ?? ''} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, business_id: e.target.value || null } }))}><option value="">Central</option>{businesses.map(b => <option value={b.id} key={b.id}>{b.name}</option>)}</select></td><td><select aria-label={`Role for ${account.email}`} value={draft.role} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, role: e.target.value as User['role'] } }))}><option value="associate">Associate</option><option value="business_owner">Business owner</option><option value="admin">Administrator</option></select></td><td>{account.audit_events}</td><td>{account.inventory_movements}</td><td>{account.chat_conversations}</td><td>{account.purchase_orders}</td><td><label className="access-toggle"><input type="checkbox" aria-label={`Active status for ${account.email}`} checked={draft.is_active} disabled={isSelf} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, is_active: e.target.checked } }))}/><span>{draft.is_active ? 'Active' : 'Disabled'}</span></label></td><td><div className="admin-account-actions"><button type="button" className="row-action" disabled={busy || isSelf || (draft.role === account.role && draft.is_active === account.is_active && draft.business_id === account.business_id)} onClick={() => saveAccount(account)} title={isSelf ? 'Your own access cannot be changed here' : 'Save access changes'}>Save</button><button type="button" className="row-action delete-account-action" disabled={busy || isSelf} onClick={() => void deleteAccount(account)} title={isSelf ? 'You cannot delete your own account' : `Permanently delete ${account.email}`} aria-label={`Delete account ${account.email}`}><Trash2 size={13}/><span>Delete</span></button></div></td></tr> })}
+          {visibleAccounts.map(account => { const draft = drafts[account.id] || { role: account.role, is_active: account.is_active, business_id: account.business_id }; const isSelf = account.id === currentUser.id; return <tr key={account.id}><td><strong>{account.full_name}</strong><small>{account.email}</small><small>Joined {readableDate(account.created_at)}</small></td><td><select aria-label={`Business for ${account.email}`} value={draft.business_id ?? ''} disabled={isSelf} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, business_id: e.target.value || null } }))}><option value="">Central</option>{businesses.map(b => <option value={b.id} key={b.id}>{b.name}</option>)}</select></td><td><select aria-label={`Role for ${account.email}`} value={draft.role} disabled={isSelf} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, role: e.target.value as User['role'] } }))}><option value="associate">Associate</option><option value="business_owner">Business owner</option><option value="admin">Administrator</option></select></td><td>{account.audit_events}</td><td>{account.inventory_movements}</td><td>{account.chat_conversations}</td><td>{account.purchase_orders}</td><td><label className="access-toggle"><input type="checkbox" aria-label={`Active status for ${account.email}`} checked={draft.is_active} disabled={isSelf} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, is_active: e.target.checked } }))}/><span>{draft.is_active ? 'Active' : 'Disabled'}</span></label></td><td><div className="admin-account-actions"><button type="button" className="row-action" disabled={busy || isSelf || (draft.role === account.role && draft.is_active === account.is_active && draft.business_id === account.business_id)} onClick={() => saveAccount(account)} title={isSelf ? 'Your own access cannot be changed here' : 'Save access changes'}>Save</button><button type="button" className="row-action delete-account-action" disabled={busy || isSelf} onClick={() => void deleteAccount(account)} title={isSelf ? 'You cannot delete your own account' : `Permanently delete ${account.email}`} aria-label={`Delete account ${account.email}`}><Trash2 size={13}/><span>Delete</span></button></div></td></tr> })}
           {!visibleAccounts.length && <tr><td colSpan={9} className="empty-row">{pageLoading ? 'Loading accounts…' : 'No matching accounts.'}</td></tr>}
         </tbody></table></div>
       </div>}
@@ -347,7 +439,7 @@ function sanitizeError(e: unknown, fallback: string): string {
         <p className="admin-footnote"><Activity size={15}/><span>Showing the latest {events.length} events (up to 100). Export downloads this visible set.</span></p>
       </div>}
     </section>
-    {confirmSeed && (
+    {confirmSeed && systemInfo?.is_production === false && (
       <div className="modal-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget && !busy) setConfirmSeed(false) }}>
         <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="admin-seed-confirm-heading" style={{ maxWidth: 460 }}>
           <div className="modal-header">

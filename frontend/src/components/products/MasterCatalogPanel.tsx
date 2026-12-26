@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useState } from 'react'
+import { FormEvent, useEffect, useRef, useState } from 'react'
 import { Download, Search, X } from 'lucide-react'
 import Modal from '../Modal'
 import { api } from '../../lib/api'
@@ -29,6 +29,12 @@ export default function MasterCatalogPanel({
   const [importStock, setImportStock] = useState<number>(20)
   const [importReorderLevel, setImportReorderLevel] = useState<number>(10)
   const [importSupplierId, setImportSupplierId] = useState<string | undefined>(undefined)
+  const searchAbortRef = useRef<AbortController | null>(null)
+  const searchSeqRef = useRef(0)
+
+  useEffect(() => () => {
+    searchAbortRef.current?.abort()
+  }, [])
 
   useEffect(() => {
     if (!importSupplierId && suppliers.length > 0) {
@@ -38,25 +44,35 @@ export default function MasterCatalogPanel({
 
   async function searchMasterCatalog(searchTerm: string) {
     const q = searchTerm.trim()
+    searchAbortRef.current?.abort()
+    const seq = ++searchSeqRef.current
     if (!q) {
       setMasterProducts([])
+      setSearchingMaster(false)
       onError('Enter a product name, brand, or SKU to search the master catalog.')
       return
     }
+    const controller = new AbortController()
+    searchAbortRef.current = controller
     setSearchingMaster(true)
     onError('')
     try {
       const res = await api<{ master_products: MasterCatalogItem[]; master_catalog_available?: boolean }>(
-        `/api/catalog/search?q=${encodeURIComponent(q)}`
+        `/api/catalog/search?q=${encodeURIComponent(q)}`,
+        { signal: controller.signal }
       )
+      if (seq !== searchSeqRef.current || controller.signal.aborted) return
       setMasterProducts(res.master_products || [])
       if (res.master_catalog_available === false) {
         onError('The master catalog is temporarily unavailable. Please retry your search.')
       }
     } catch (err) {
+      if (seq !== searchSeqRef.current || controller.signal.aborted) return
       onError(err instanceof Error ? err.message : 'Could not query master catalog')
     } finally {
-      setSearchingMaster(false)
+      if (seq === searchSeqRef.current && !controller.signal.aborted) {
+        setSearchingMaster(false)
+      }
     }
   }
 
@@ -201,7 +217,7 @@ export default function MasterCatalogPanel({
         }}
         closeOnBackdrop={!busy}
         titleId="import-product-heading"
-        className="!max-w-[540px]"
+        className="max-w-[540px]!"
       >
         {importingProduct && (
           <>
@@ -243,7 +259,7 @@ export default function MasterCatalogPanel({
                   <input
                     type="number"
                     step="0.01"
-                    min="0"
+                    min="0.01"
                     required
                     value={importSellingPrice}
                     onChange={(e) => setImportSellingPrice(Number(e.target.value))}
@@ -268,6 +284,7 @@ export default function MasterCatalogPanel({
                   <input
                     type="number"
                     min="0"
+                    step="1"
                     required
                     value={importStock}
                     onChange={(e) => setImportStock(Number(e.target.value))}

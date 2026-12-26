@@ -115,7 +115,7 @@ export function CreateUserModal({
       <form onSubmit={onSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
         <div>
           <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Full Name</label>
-          <input name="full_name" required placeholder="Jane Doe" style={{ width: '100%', padding: '6px 10px', borderRadius: 6, border: '1px solid #cbd5e1' }} />
+          <input name="full_name" required minLength={2} maxLength={120} placeholder="Jane Doe" style={{ width: '100%', padding: '6px 10px', borderRadius: 6, border: '1px solid #cbd5e1' }} />
         </div>
         <div>
           <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Email</label>
@@ -128,9 +128,14 @@ export function CreateUserModal({
             type="password"
             required
             minLength={12}
+            maxLength={128}
+            autoComplete="new-password"
             placeholder="Min. 12 characters"
             style={{ width: '100%', padding: '6px 10px', borderRadius: 6, border: '1px solid #cbd5e1' }}
           />
+          <small style={{ display: 'block', marginTop: 4, fontSize: 11, color: '#64748b' }}>
+            At least 12 characters with uppercase, lowercase, and a number.
+          </small>
         </div>
         <div>
           <label style={{ display: 'block', fontSize: 12, fontWeight: 600, marginBottom: 4 }}>Role</label>

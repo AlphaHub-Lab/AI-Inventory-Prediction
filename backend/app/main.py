@@ -1,17 +1,20 @@
 from contextlib import asynccontextmanager
+from http.cookies import SimpleCookie
 import logging
 import os
 from pathlib import Path
+import time
 from urllib.parse import urlparse
-from alembic import command
-from alembic.config import Config
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from sqlalchemy import text
 from slowapi.errors import RateLimitExceeded
+from . import db as db_mod
 from .config import get_settings, is_production_env
 from .routers.api import api
 from .routers.receipts_router import router as receipts_router
@@ -28,18 +31,150 @@ logger = logging.getLogger("main")
 settings = get_settings()
 MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
 AUTH_COOKIE_NAMES = ("session_token", "access_token", "refresh_token")
+SLOW_REQUEST_THRESHOLD_MS = 1500.0
 
 
-def _extract_request_origin(request: Request) -> str | None:
-    origin = request.headers.get("origin", "").strip()
+def _extract_origin_from_headers(headers: dict[bytes, bytes]) -> str | None:
+    origin = headers.get(b"origin", b"").decode("latin-1").strip()
     if origin:
         return origin.rstrip("/")
-    referer = request.headers.get("referer", "").strip()
+    referer = headers.get(b"referer", b"").decode("latin-1").strip()
     if referer:
         parsed = urlparse(referer)
         if parsed.scheme and parsed.netloc:
             return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
     return None
+
+
+def _has_auth_cookie(headers: dict[bytes, bytes]) -> bool:
+    raw_cookie = headers.get(b"cookie", b"")
+    if not raw_cookie:
+        return False
+    cookie = SimpleCookie()
+    try:
+        cookie.load(raw_cookie.decode("latin-1"))
+    except Exception:
+        return False
+    return any(bool(name in cookie and cookie[name].value) for name in AUTH_COOKIE_NAMES)
+
+
+def _format_db_timing(stats: object) -> tuple[str | None, str]:
+    if not isinstance(stats, dict):
+        return None, ""
+    count = stats.get("count", stats.get("query_count", stats.get("queries")))
+    duration_ms = stats.get("total_ms", stats.get("duration_ms", stats.get("ms")))
+    if duration_ms is None and count is None:
+        return None, ""
+    if duration_ms is not None and count is not None:
+        return (
+            f'db;dur={float(duration_ms):.1f};desc="{int(count)}q"',
+            f" db_queries={int(count)} db_ms={float(duration_ms):.1f}",
+        )
+    if duration_ms is not None:
+        return f"db;dur={float(duration_ms):.1f}", f" db_ms={float(duration_ms):.1f}"
+    return f'db;desc="{int(count)}q"', f" db_queries={int(count)}"
+
+
+class SecurityAndCSRFMiddleware:
+    """Pure ASGI middleware for CSRF origin checks, security headers, and request timing."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        current_settings = get_settings()
+        is_prod = is_production_env(current_settings)
+        method = scope.get("method", "").upper()
+        path = scope.get("path", "")
+        raw_headers = dict(scope.get("headers") or ())
+
+        reset_db_stats = getattr(db_mod, "reset_db_stats", None)
+        get_db_stats = getattr(db_mod, "get_db_stats", None)
+        if callable(reset_db_stats):
+            reset_db_stats()
+
+        started_at = time.perf_counter()
+        status_code = 500
+        logged = False
+
+        def _apply_headers(message: Message) -> None:
+            nonlocal status_code, logged
+            status_code = int(message.get("status", 500))
+            elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+            db_stats = get_db_stats() if callable(get_db_stats) else None
+            db_timing, db_log_suffix = _format_db_timing(db_stats)
+
+            headers = MutableHeaders(scope=message)
+            headers.setdefault("X-Content-Type-Options", "nosniff")
+            headers.setdefault("X-Frame-Options", "DENY")
+            headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+            headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+            if is_prod:
+                headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+            headers["X-Process-Time-Ms"] = f"{elapsed_ms:.1f}"
+            server_timing = f"app;dur={elapsed_ms:.1f}"
+            if db_timing:
+                server_timing = f"{server_timing}, {db_timing}"
+            headers["Server-Timing"] = server_timing
+
+            if elapsed_ms > SLOW_REQUEST_THRESHOLD_MS:
+                logged = True
+                logger.warning(
+                    "Slow request: method=%s path=%s status=%d duration_ms=%.1f%s",
+                    method,
+                    path,
+                    status_code,
+                    elapsed_ms,
+                    db_log_suffix,
+                )
+
+        async def send_with_headers(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                _apply_headers(message)
+            await send(message)
+
+        if method in MUTATING_METHODS:
+            authorization = raw_headers.get(b"authorization", b"").decode("latin-1")
+            has_bearer = authorization.lower().startswith("bearer ") and bool(authorization[7:].strip())
+            if _has_auth_cookie(raw_headers) and not has_bearer:
+                request_origin = _extract_origin_from_headers(raw_headers)
+                allowed_origins = {origin.rstrip("/") for origin in current_settings.cors_origin_list}
+                if request_origin:
+                    if request_origin not in allowed_origins:
+                        response = JSONResponse(
+                            status_code=403,
+                            content={"error": {"message": "CSRF origin validation failed", "status": 403}},
+                        )
+                        await response(scope, receive, send_with_headers)
+                        return
+                elif is_prod:
+                    response = JSONResponse(
+                        status_code=403,
+                        content={"error": {"message": "Origin or Referer header required for cookie-authenticated requests", "status": 403}},
+                    )
+                    await response(scope, receive, send_with_headers)
+                    return
+
+        try:
+            await self.app(scope, receive, send_with_headers)
+        finally:
+            if not logged:
+                elapsed_ms = (time.perf_counter() - started_at) * 1000.0
+                if elapsed_ms > SLOW_REQUEST_THRESHOLD_MS:
+                    db_stats = get_db_stats() if callable(get_db_stats) else None
+                    _, db_log_suffix = _format_db_timing(db_stats)
+                    logger.warning(
+                        "Slow request: method=%s path=%s status=%d duration_ms=%.1f%s",
+                        method,
+                        path,
+                        status_code,
+                        elapsed_ms,
+                        db_log_suffix,
+                    )
 
 
 @asynccontextmanager
@@ -69,6 +204,8 @@ async def lifespan(app: FastAPI):
     is_production = is_production_env(current_settings)
     if not is_serverless and not (os.getenv("SKIP_ALEMBIC_STARTUP") == "1" or current_settings.skip_alembic_startup or "inventory_system" in current_settings.database_url):
         try:
+            from alembic import command
+            from alembic.config import Config
             config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
             command.upgrade(config, "head")
         except Exception as e:
@@ -84,8 +221,14 @@ async def lifespan(app: FastAPI):
             "Skipping startup database seeding (is_serverless=%s, is_production=%s, skip_flag=%s)",
             is_serverless, is_production, os.getenv("SKIP_SEEDING_STARTUP") == "1"
         )
-    yield
-    # Shutdown
+    try:
+        yield
+    finally:
+        try:
+            from .services.chatbot import close_http_client
+            await close_http_client()
+        except Exception:
+            logger.debug("Ignoring chatbot HTTP client shutdown error", exc_info=True)
 
 
 app = FastAPI(
@@ -109,47 +252,14 @@ _is_prod = is_production_env(settings)
 _cors_kwargs: dict = {
     "allow_origins": settings.cors_origin_list,
     "allow_credentials": True,
-    "allow_methods": ["*"],
-    "allow_headers": ["*"],
+    "allow_methods": ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"] if _is_prod else ["*"],
+    "allow_headers": ["Authorization", "Content-Type", "X-Requested-With", "Accept"] if _is_prod else ["*"],
 }
 if not _is_prod:
     _cors_kwargs["allow_origin_regex"] = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
 app.add_middleware(CORSMiddleware, **_cors_kwargs)
-app.add_middleware(GZipMiddleware, minimum_size=1000)
-
-
-@app.middleware("http")
-async def csrf_and_security_headers_middleware(request: Request, call_next):
-    current_settings = get_settings()
-    is_prod = is_production_env(current_settings)
-
-    if request.method in MUTATING_METHODS:
-        authorization = request.headers.get("authorization", "")
-        has_bearer = authorization.lower().startswith("bearer ") and bool(authorization[7:].strip())
-        has_auth_cookie = any(bool(request.cookies.get(name)) for name in AUTH_COOKIE_NAMES)
-        if has_auth_cookie and not has_bearer:
-            request_origin = _extract_request_origin(request)
-            allowed_origins = {origin.rstrip("/") for origin in current_settings.cors_origin_list}
-            if request_origin:
-                if request_origin not in allowed_origins:
-                    return JSONResponse(
-                        status_code=403,
-                        content={"error": {"message": "CSRF origin validation failed", "status": 403}},
-                    )
-            elif is_prod:
-                return JSONResponse(
-                    status_code=403,
-                    content={"error": {"message": "Origin or Referer header required for cookie-authenticated requests", "status": 403}},
-                )
-
-    response = await call_next(request)
-    response.headers.setdefault("X-Content-Type-Options", "nosniff")
-    response.headers.setdefault("X-Frame-Options", "DENY")
-    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
-    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-    if is_prod:
-        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
-    return response
+app.add_middleware(GZipMiddleware, minimum_size=500)
+app.add_middleware(SecurityAndCSRFMiddleware)
 
 
 @app.exception_handler(StarletteHTTPException)

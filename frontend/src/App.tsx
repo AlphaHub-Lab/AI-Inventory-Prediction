@@ -30,6 +30,7 @@ function App() {
     return VALID_PAGES.includes(hash) ? hash : 'dashboard'
   })
   const [checking, setChecking] = useState(true)
+  const [slowBoot, setSlowBoot] = useState(false)
   const [bootError, setBootError] = useState('')
 
   const setPage = (newPage: PageKey) => {
@@ -101,7 +102,23 @@ function App() {
     window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
   }
 
-  if (checking) return <LoadingState className="boot-screen" label="Connecting securely to Stockwise AI…" />
+  useEffect(() => {
+    if (!checking) {
+      setSlowBoot(false)
+      return
+    }
+    const timer = window.setTimeout(() => setSlowBoot(true), 4_000)
+    return () => window.clearTimeout(timer)
+  }, [checking])
+
+  if (checking) {
+    return (
+      <LoadingState
+        className="boot-screen"
+        label={slowBoot ? 'Waking up the server… This may take a moment.' : 'Connecting securely to Stockwise AI…'}
+      />
+    )
+  }
   if (!user) {
     return (
       <>

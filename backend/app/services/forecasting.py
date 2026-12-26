@@ -5,6 +5,8 @@ import importlib.util
 import math
 import os
 from pathlib import Path
+import threading
+import time
 from typing import Any
 
 from sqlalchemy import func
@@ -12,7 +14,25 @@ from sqlalchemy.orm import Session
 
 from ..config import get_settings
 from ..models import Forecast, Product, Sale
-from .forecast_model import get_forecast_artifact_status, load_model_bundle, predict_sku_day
+from .forecast_model import ARTIFACT_PATH, get_forecast_artifact_status, load_model_bundle, predict_sku_day
+
+_ENGINE_STATUS_CACHE_TTL_S = 60.0
+_ENGINE_STATUS_LOCK = threading.Lock()
+_ENGINE_STATUS_CACHE: tuple[float, tuple[Any, ...], dict[str, Any]] | None = None
+
+
+def clear_forecast_engine_status_cache() -> None:
+    """Clear the cached engine status descriptor (used by tests or after model deployment)."""
+    global _ENGINE_STATUS_CACHE
+    with _ENGINE_STATUS_LOCK:
+        _ENGINE_STATUS_CACHE = None
+
+
+def _artifact_mtime_ns() -> int | None:
+    try:
+        return Path(ARTIFACT_PATH).stat().st_mtime_ns
+    except OSError:
+        return None
 
 
 def _hf_model_cached(model_id: str) -> bool:
@@ -26,9 +46,30 @@ def _hf_model_cached(model_id: str) -> bool:
 
 
 def get_forecast_engine_status() -> dict[str, Any]:
+    global _ENGINE_STATUS_CACHE
     settings = get_settings()
     requested = settings.forecast_engine.strip().lower()
+    cache_key = (
+        requested,
+        settings.chronos_model_id,
+        settings.timesfm_model_id,
+        os.environ.get("HF_HOME", ""),
+        _artifact_mtime_ns(),
+    )
+    now = time.monotonic()
+    with _ENGINE_STATUS_LOCK:
+        if _ENGINE_STATUS_CACHE is not None:
+            cached_at, cached_key, cached_val = _ENGINE_STATUS_CACHE
+            if cached_key == cache_key and (now - cached_at) < _ENGINE_STATUS_CACHE_TTL_S:
+                return dict(cached_val)
 
+    result = _compute_forecast_engine_status(settings, requested)
+    with _ENGINE_STATUS_LOCK:
+        _ENGINE_STATUS_CACHE = (now, cache_key, dict(result))
+    return result
+
+
+def _compute_forecast_engine_status(settings: Any, requested: str) -> dict[str, Any]:
     if requested in {"xgboost", "auto"}:
         artifact = get_forecast_artifact_status()
         deps_ok = bool(artifact["ml_dependencies_available"])
@@ -371,9 +412,17 @@ def forecast_product(
             row.horizon_days = horizon_days
         generated.append(row)
     if commit:
+        product_id = product.id
         db.commit()
-        for row in generated:
-            db.refresh(row)
+        return (
+            db.query(Forecast)
+            .filter(
+                Forecast.product_id == product_id,
+                Forecast.forecast_date.in_(dates),
+            )
+            .order_by(Forecast.forecast_date.asc())
+            .all()
+        )
     return generated
 
 

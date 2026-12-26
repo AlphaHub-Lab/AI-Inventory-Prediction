@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useRef, useState } from 'react'
 import { Bot, Cpu, RefreshCw, Send, Sparkles, User as UserIcon } from 'lucide-react'
-import { api } from '../lib/api'
+import { api, cachedGet } from '../lib/api'
 
 type Message = {
   id: string
@@ -42,7 +42,7 @@ export default function ChatPage() {
 
   useEffect(() => {
     const controller = new AbortController()
-    api<{ llm_model?: string }>('/api/system/info', { signal: controller.signal })
+    cachedGet<{ llm_model?: string }>('/api/system/info', 30_000, controller.signal)
       .then(res => {
         if (!controller.signal.aborted && res.llm_model) setModelName(res.llm_model)
       })
@@ -210,7 +210,7 @@ export default function ChatPage() {
           <form className="chat-input" onSubmit={submit}>
             <input
               aria-label="Ask Stockwise AI"
-              maxLength={2000}
+              maxLength={1000}
               value={text}
               onChange={e => setText(e.target.value)}
               placeholder="Ask about inventory, low stock, demand forecast, expiry risk, reorders..."

@@ -19,6 +19,10 @@
 --        - medical_local, medical_master
 --        - food_local, food_master
 --        - stationery_local, stationery_master
+--   3. Deprecated `catalog` schema and ~30 extra legacy `public` tables
+--      (outside the canonical Alembic baseline, including `public.stores`,
+--      `public.store_memberships`, and `public.audit_log`) — verify unused
+--      before archiving and dropping.
 --
 -- Never hardcode passwords or commit connection strings into source control.
 -- Export MIGRATION_DATABASE_URL (owner/admin role) in your shell before running.
@@ -29,7 +33,7 @@
 -- ----------------------------------------------------------------------------
 -- Verify canonical Alembic revision on `postgres`:
 SELECT version_num FROM public.alembic_version;
--- Expected: 0001_baseline_schema
+-- Expected: 0004_optimize_rls_and_indexes
 
 -- Inspect all physical databases on the cluster:
 SELECT datname, pg_size_pretty(pg_database_size(datname)) AS size
@@ -116,7 +120,7 @@ ORDER BY srvname;
 --   pg_restore --list "<BACKUP_DIR>/${db}.dump" > "<BACKUP_DIR>/${db}.toc.txt"
 -- done
 --
--- # 2b. Archive all 8 legacy schemas (plus optional deprecated catalog schema) from `postgres`:
+-- # 2b. Archive all 8 legacy schemas and deprecated catalog schema from `postgres`:
 -- pg_dump --format=custom --no-owner --no-acl \
 --   --host="<HOST>" --port="<PORT>" --username="<OWNER_USER>" \
 --   --dbname="postgres" \
@@ -124,9 +128,10 @@ ORDER BY srvname;
 --   --schema=medical_local --schema=medical_master \
 --   --schema=food_local --schema=food_master \
 --   --schema=stationery_local --schema=stationery_master \
---   --file="<BACKUP_DIR>/postgres_legacy_8_schemas.dump"
--- pg_restore --list "<BACKUP_DIR>/postgres_legacy_8_schemas.dump" \
---   > "<BACKUP_DIR>/postgres_legacy_8_schemas.toc.txt"
+--   --schema=catalog \
+--   --file="<BACKUP_DIR>/postgres_legacy_schemas_and_catalog.dump"
+-- pg_restore --list "<BACKUP_DIR>/postgres_legacy_schemas_and_catalog.dump" \
+--   > "<BACKUP_DIR>/postgres_legacy_schemas_and_catalog.toc.txt"
 --
 -- Verify every *.dump file is non-empty and every *.toc.txt contains expected
 -- tables before moving backups to durable archival storage.
@@ -178,9 +183,14 @@ ORDER BY srvname;
 --
 -- Optional follow-up review (do NOT drop until verified unused):
 -- Older startup code created RLS-bypassing views under `catalog.*` inside
--- `postgres`, and legacy SQL migrations created `public.stores`,
--- `public.store_memberships`, and `public.audit_log`. Inspect dependencies
--- before removing them:
+-- `postgres`, and legacy SQL migrations left ~30 extra tables in `public`
+-- outside the canonical Alembic schema (including `public.stores`,
+-- `public.store_memberships`, and `public.audit_log`). List all unexpected
+-- `public` tables and inspect dependencies before archiving and removing them:
+--   SELECT table_name
+--   FROM information_schema.tables
+--   WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+--   ORDER BY table_name;
 --   DROP SCHEMA IF EXISTS catalog CASCADE;
 --   DROP TABLE IF EXISTS public.store_memberships;
 --   DROP TABLE IF EXISTS public.audit_log;

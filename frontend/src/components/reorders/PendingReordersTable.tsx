@@ -28,6 +28,8 @@ interface PendingReordersTableProps {
   flags: StoreCapabilityFlags
   editingItemId: number | null
   editQty: string
+  savingItemId?: number | null
+  deletingItemId?: number | null
   setEditingItemId: (id: number | null) => void
   setEditQty: (val: string) => void
   onUpdateQty: (id: number) => void
@@ -57,6 +59,8 @@ export default function PendingReordersTable({
   flags,
   editingItemId,
   editQty,
+  savingItemId = null,
+  deletingItemId = null,
   setEditingItemId,
   setEditQty,
   onUpdateQty,
@@ -159,7 +163,7 @@ export default function PendingReordersTable({
             className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs transition"
           >
             <Plus size={14} />
-            <span>+ Add Manual Reorder</span>
+            <span>Add Manual Reorder</span>
           </button>
         </div>
       ) : (
@@ -221,7 +225,7 @@ export default function PendingReordersTable({
                           </span>
                         )}
                         {isClothing && (item.size || item.color) && (
-                          <span className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-300 border border-purple-200 text-[10px] font-sans">
+                          <span className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200 text-[10px] font-sans">
                             {item.color ? `${item.color} / ` : ''}{item.size || ''}
                           </span>
                         )}
@@ -256,15 +260,17 @@ export default function PendingReordersTable({
                           />
                           <button
                             type="button"
+                            disabled={savingItemId === item.id || deletingItemId === item.id}
                             onClick={() => onUpdateQty(item.id)}
-                            className="px-2 py-1 rounded bg-indigo-600 text-white text-xs font-semibold"
+                            className="px-2 py-1 rounded bg-indigo-600 text-white text-xs font-semibold disabled:opacity-50"
                           >
-                            Save
+                            {savingItemId === item.id ? 'Saving…' : 'Save'}
                           </button>
                           <button
                             type="button"
+                            disabled={savingItemId === item.id}
                             onClick={() => setEditingItemId(null)}
-                            className="text-xs text-slate-600 hover:text-slate-900"
+                            className="text-xs text-slate-600 hover:text-slate-900 disabled:opacity-50"
                           >
                             Cancel
                           </button>
@@ -279,7 +285,7 @@ export default function PendingReordersTable({
                               setEditingItemId(item.id)
                               setEditQty(String(item.selected_quantity))
                             }}
-                            className="p-1 text-slate-600 hover:text-indigo-400 transition"
+                            className="p-1 text-slate-600 hover:text-indigo-700 transition"
                             title="Edit requested quantity"
                           >
                             <Edit2 size={13} />
@@ -311,7 +317,7 @@ export default function PendingReordersTable({
                           item.source === 'expired_stock' || item.source === 'expired_and_low'
                             ? 'bg-amber-50 text-amber-700 border border-amber-200'
                             : item.source === 'manual'
-                            ? 'bg-purple-50 text-purple-400 border border-purple-200'
+                            ? 'bg-purple-50 text-purple-700 border border-purple-200'
                             : 'bg-rose-50 text-rose-700 border border-rose-200'
                         }`}
                       >
@@ -326,7 +332,7 @@ export default function PendingReordersTable({
                             : item.status === 'partially_received'
                             ? 'bg-amber-50 text-amber-700 border border-amber-200'
                             : item.status === 'ordered'
-                            ? 'bg-blue-50 text-blue-400 border border-blue-200'
+                            ? 'bg-blue-50 text-blue-700 border border-blue-200'
                             : 'bg-indigo-50 text-indigo-700 border border-indigo-200'
                         }`}
                       >
@@ -346,9 +352,10 @@ export default function PendingReordersTable({
 
                       <button
                         type="button"
+                        disabled={deletingItemId === item.id || savingItemId === item.id}
                         aria-label={`Remove ${item.product_name} from reorder list`}
                         onClick={() => onRemoveItem(item.id, item.product_name)}
-                        className="p-1.5 rounded-lg text-slate-600 hover:text-rose-400 hover:bg-rose-500/10 transition inline-flex items-center"
+                        className="p-1.5 rounded-lg text-slate-600 hover:text-rose-700 hover:bg-rose-500/10 transition inline-flex items-center disabled:opacity-50"
                         title="Remove from reorder list (does not delete product)"
                       >
                         <Trash2 size={15} />

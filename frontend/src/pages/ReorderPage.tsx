@@ -1,5 +1,5 @@
 import { handleTabNavigation } from '../lib/tabNavigation'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Calendar,
@@ -26,9 +26,9 @@ import SuggestedReordersTab from '../components/reorders/SuggestedReordersTab'
 import PreviouslyOrderedTab from '../components/reorders/PreviouslyOrderedTab'
 import CompletedReordersTab from '../components/reorders/CompletedReordersTab'
 import HistoryTab from '../components/reorders/HistoryTab'
-import ReceiveModal from '../components/reorders/ReceiveModal'
-import WholesalerModal from '../components/reorders/WholesalerModal'
-import ManualAddModal from '../components/reorders/ManualAddModal'
+const ReceiveModal = lazy(() => import('../components/reorders/ReceiveModal'))
+const WholesalerModal = lazy(() => import('../components/reorders/WholesalerModal'))
+const ManualAddModal = lazy(() => import('../components/reorders/ManualAddModal'))
 import {
   ALLOWED_WHOLESALER_EXTENSIONS,
   MAX_WHOLESALER_FILE_BYTES,
@@ -64,7 +64,15 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
 
   const [editingItemId, setEditingItemId] = useState<number | null>(null)
   const [editQty, setEditQty] = useState<string>('10')
+  const [savingItemId, setSavingItemId] = useState<number | null>(null)
+  const [deletingItemId, setDeletingItemId] = useState<number | null>(null)
   const [selectedItemIds, setSelectedItemIds] = useState<number[]>([])
+  const overviewAbortRef = useRef<AbortController | null>(null)
+  const overviewSeqRef = useRef(0)
+
+  useEffect(() => () => {
+    overviewAbortRef.current?.abort()
+  }, [])
 
   const [showAddModal, setShowAddModal] = useState(false)
 
@@ -138,16 +146,24 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
   }
 
   const loadOverview = useCallback(async () => {
+    overviewAbortRef.current?.abort()
+    const controller = new AbortController()
+    overviewAbortRef.current = controller
+    const seq = ++overviewSeqRef.current
     setLoading(true)
     setError(null)
     try {
-      const res = await api<ReorderOverview>('/api/reorders/overview')
+      const res = await api<ReorderOverview>('/api/reorders/overview', { signal: controller.signal })
+      if (seq !== overviewSeqRef.current || controller.signal.aborted) return
       setData(res)
       setHistoryRefreshKey((k) => k + 1)
     } catch (err) {
+      if (seq !== overviewSeqRef.current || controller.signal.aborted) return
       showError(err instanceof Error ? err.message : 'Failed to load reorder overview')
     } finally {
-      setLoading(false)
+      if (seq === overviewSeqRef.current && !controller.signal.aborted) {
+        setLoading(false)
+      }
     }
   }, [showError])
 
@@ -219,6 +235,7 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
   }
 
   async function updatePendingItemQty(id: number) {
+    if (savingItemId !== null || deletingItemId === id) return
     const qty = Number(editQty)
     if (!Number.isFinite(qty) || qty <= 0) {
       showError('Enter a valid requested quantity greater than zero.')
@@ -228,6 +245,7 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
       showError('Enter a whole-number quantity because this store tracks integer units.')
       return
     }
+    setSavingItemId(id)
     try {
       await api(`/api/reorders/item/${id}`, {
         method: 'PUT',
@@ -238,13 +256,17 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
       await loadOverview()
     } catch (err) {
       showError(err instanceof Error ? err.message : 'Could not update quantity')
+    } finally {
+      setSavingItemId(null)
     }
   }
 
   async function removePendingItem(id: number, productName: string) {
+    if (deletingItemId !== null || savingItemId === id) return
     if (!window.confirm(`Are you sure you want to remove "${productName}" from the pending reorder list? (This will not delete the product itself).`)) {
       return
     }
+    setDeletingItemId(id)
     try {
       await api(`/api/reorders/item/${id}`, { method: 'DELETE' })
       setSelectedItemIds((prev) => prev.filter((x) => x !== id))
@@ -252,6 +274,8 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
       await loadOverview()
     } catch (err) {
       showError(err instanceof Error ? err.message : 'Could not remove item')
+    } finally {
+      setDeletingItemId(null)
     }
   }
 
@@ -395,7 +419,32 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
               ...prev.summary,
               matched: updatedItems.filter((i) => i.status === 'matched').length,
               needs_review: updatedItems.filter((i) => i.status === 'needs_review').length,
-              ready_to_add: updatedItems.filter((i) => i.status === 'matched').length
+              ready_to_add: updatedItems.filter((i) => i.status === 'matched' && Number.isFinite(i.quantity) && i.quantity > 0).length
+            }
+          : undefined
+      }
+    })
+  }
+
+  function handleClearCandidate(rowIndex: number) {
+    setWholesalerData((prev) => {
+      if (!prev) return null
+      const updatedItems = [...prev.items]
+      updatedItems[rowIndex] = {
+        ...updatedItems[rowIndex],
+        matched_product_id: null,
+        matched_product_name: null,
+        status: 'needs_review'
+      }
+      return {
+        ...prev,
+        items: updatedItems,
+        summary: prev.summary
+          ? {
+              ...prev.summary,
+              matched: updatedItems.filter((i) => i.status === 'matched').length,
+              needs_review: updatedItems.filter((i) => i.status === 'needs_review').length,
+              ready_to_add: updatedItems.filter((i) => i.status === 'matched' && Number.isFinite(i.quantity) && i.quantity > 0).length
             }
           : undefined
       }
@@ -534,13 +583,13 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
     <div className="reorder-page theme-workspace space-y-6 p-4 md:p-6 max-w-7xl mx-auto">
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-200 pb-5">
         <div className="flex items-center gap-3">
-          <span className="p-2.5 rounded-xl bg-indigo-50 text-indigo-400 border border-indigo-200 shadow-sm">
+          <span className="p-2.5 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-sm">
             <ShoppingCart size={24} />
           </span>
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-2xl font-bold tracking-tight text-slate-900">Universal Reorder &amp; Stock Engine</h1>
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-400 border border-emerald-200 capitalize">
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 capitalize">
                 {capability.name}
               </span>
             </div>
@@ -570,19 +619,19 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
       </div>
 
       {successNotice && (
-        <div role="status" className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-300 text-sm flex items-center justify-between transition-opacity duration-200">
+        <div role="status" className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm flex items-center justify-between transition-opacity duration-200">
           <div className="flex items-center gap-2"><CheckCircle2 size={18} className="text-emerald-700" /><span>{successNotice}</span></div>
           <button type="button" aria-label="Dismiss notice" onClick={() => setSuccessNotice(null)} className="text-xs text-emerald-700 hover:underline">Dismiss</button>
         </div>
       )}
       {error && (
-        <div role="alert" className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-300 text-sm flex items-center justify-between gap-2">
+        <div role="alert" className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-sm flex items-center justify-between gap-2">
           <div className="flex items-center gap-2"><AlertTriangle size={18} /><span>{error}</span></div>
           <button type="button" aria-label="Dismiss error message" onClick={() => setError(null)} className="text-xs text-rose-700 hover:underline">Dismiss</button>
         </div>
       )}
 
-      <div className={`grid grid-cols-2 ${flags.supportsExpiry ? 'sm:grid-cols-6' : 'sm:grid-cols-4'} gap-3`}>
+      <div className={`grid grid-cols-2 ${flags.supportsExpiry ? 'md:grid-cols-3 xl:grid-cols-6' : 'md:grid-cols-2 xl:grid-cols-4'} gap-3`}>
         <button type="button" onClick={() => setActiveTab('pending')} className={`text-left p-3.5 rounded-xl bg-white border cursor-pointer transition hover:border-indigo-500/40 ${activeTab === 'pending' ? 'border-indigo-500 ring-1 ring-indigo-500/30' : 'border-slate-200'}`}>
           <div className="text-[11px] font-semibold uppercase tracking-wider text-indigo-700 flex items-center gap-1.5"><ShoppingCart size={14} /> Total Reorder Items</div>
           <div className="text-2xl font-bold text-slate-900 mt-1">{summary.total_reorders}</div>
@@ -620,32 +669,32 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
       </div>
 
       <div className="flex border-b border-slate-200 overflow-x-auto space-x-2 [scrollbar-width:none]" role="tablist" onKeyDown={handleTabNavigation} aria-label="Reorder sections">
-        <button type="button" role="tab" id="tab-pending" aria-controls="panel-pending" aria-selected={activeTab === 'pending'} onClick={() => setActiveTab('pending')} className={tabClass('pending', 'border-indigo-500 text-indigo-400')}>
+        <button type="button" role="tab" id="tab-pending" aria-controls="panel-pending" aria-selected={activeTab === 'pending'} onClick={() => setActiveTab('pending')} className={tabClass('pending', 'border-indigo-500 text-indigo-700')}>
           <ShoppingCart size={15} /><span>Reorder Stock Table ({summary.total_reorders})</span>
         </button>
-        <button type="button" role="tab" id="tab-low-stock" aria-controls="panel-low-stock" aria-selected={activeTab === 'low_stock'} onClick={() => setActiveTab('low_stock')} className={tabClass('low_stock', 'border-rose-500 text-rose-400')}>
+        <button type="button" role="tab" id="tab-low-stock" aria-controls="panel-low-stock" aria-selected={activeTab === 'low_stock'} onClick={() => setActiveTab('low_stock')} className={tabClass('low_stock', 'border-rose-500 text-rose-700')}>
           <AlertTriangle size={15} /><span>Low Stock ({summary.low_stock_count})</span>
         </button>
         {flags.supportsExpiry && (
-          <button type="button" role="tab" id="tab-expired-stock" aria-controls="panel-expired-stock" aria-selected={activeTab === 'expired_stock'} onClick={() => setActiveTab('expired_stock')} className={tabClass('expired_stock', 'border-amber-500 text-amber-400')}>
+          <button type="button" role="tab" id="tab-expired-stock" aria-controls="panel-expired-stock" aria-selected={activeTab === 'expired_stock'} onClick={() => setActiveTab('expired_stock')} className={tabClass('expired_stock', 'border-amber-500 text-amber-700')}>
             <Clock size={15} /><span>Expired Stock ({summary.expired_count})</span>
           </button>
         )}
         {flags.supportsExpiry && (
-          <button type="button" role="tab" id="tab-expiring-soon" aria-controls="panel-expiring-soon" aria-selected={activeTab === 'expiring_soon'} onClick={() => setActiveTab('expiring_soon')} className={tabClass('expiring_soon', 'border-yellow-500 text-yellow-400')}>
+          <button type="button" role="tab" id="tab-expiring-soon" aria-controls="panel-expiring-soon" aria-selected={activeTab === 'expiring_soon'} onClick={() => setActiveTab('expiring_soon')} className={tabClass('expiring_soon', 'border-yellow-500 text-yellow-800')}>
             <Calendar size={15} /><span>Expiring Soon ({summary.expiring_soon_count})</span>
           </button>
         )}
-        <button type="button" role="tab" id="tab-suggested" aria-controls="panel-suggested" aria-selected={activeTab === 'suggested'} onClick={() => setActiveTab('suggested')} className={tabClass('suggested', 'border-purple-500 text-purple-400')}>
+        <button type="button" role="tab" id="tab-suggested" aria-controls="panel-suggested" aria-selected={activeTab === 'suggested'} onClick={() => setActiveTab('suggested')} className={tabClass('suggested', 'border-purple-500 text-purple-700')}>
           <TrendingUp size={15} /><span>Suggested</span>
         </button>
-        <button type="button" role="tab" id="tab-previously-ordered" aria-controls="panel-previously-ordered" aria-selected={activeTab === 'previously_ordered'} onClick={() => setActiveTab('previously_ordered')} className={tabClass('previously_ordered', 'border-blue-500 text-blue-400')}>
+        <button type="button" role="tab" id="tab-previously-ordered" aria-controls="panel-previously-ordered" aria-selected={activeTab === 'previously_ordered'} onClick={() => setActiveTab('previously_ordered')} className={tabClass('previously_ordered', 'border-blue-500 text-blue-700')}>
           <History size={15} /><span>Past Orders</span>
         </button>
-        <button type="button" role="tab" id="tab-completed" aria-controls="panel-completed" aria-selected={activeTab === 'completed'} onClick={() => setActiveTab('completed')} className={tabClass('completed', 'border-emerald-500 text-emerald-400')}>
+        <button type="button" role="tab" id="tab-completed" aria-controls="panel-completed" aria-selected={activeTab === 'completed'} onClick={() => setActiveTab('completed')} className={tabClass('completed', 'border-emerald-500 text-emerald-700')}>
           <FileCheck2 size={15} /><span>Purchase Orders ({data?.completed_reorders.length || 0})</span>
         </button>
-        <button type="button" role="tab" id="tab-history" aria-controls="panel-history" aria-selected={activeTab === 'history'} onClick={() => setActiveTab('history')} className={tabClass('history', 'border-cyan-500 text-cyan-400')}>
+        <button type="button" role="tab" id="tab-history" aria-controls="panel-history" aria-selected={activeTab === 'history'} onClick={() => setActiveTab('history')} className={tabClass('history', 'border-cyan-500 text-cyan-700')}>
           <Layers size={15} /><span>Reorder &amp; Receipt History</span>
         </button>
       </div>
@@ -659,6 +708,8 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
           flags={flags}
           editingItemId={editingItemId}
           editQty={editQty}
+          savingItemId={savingItemId}
+          deletingItemId={deletingItemId}
           setEditingItemId={setEditingItemId}
           setEditQty={setEditQty}
           onUpdateQty={(id) => void updatePendingItemQty(id)}
@@ -710,54 +761,67 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
         <HistoryTab overviewReceipts={data?.receiving_history} refreshKey={historyRefreshKey} />
       )}
 
-      <ManualAddModal
-        open={showAddModal}
-        flags={flags}
-        onClose={() => setShowAddModal(false)}
-        onError={(msg) => showError(msg)}
-        onAdded={async (msg) => {
-          showNotice(msg, 5000)
-          await loadOverview()
-          setActiveTab('pending')
-        }}
-      />
+      {showAddModal && (
+        <Suspense fallback={<LoadingState label="Loading modal…" />}>
+          <ManualAddModal
+            open={showAddModal}
+            flags={flags}
+            onClose={() => setShowAddModal(false)}
+            onError={(msg) => showError(msg)}
+            onAdded={async (msg) => {
+              showNotice(msg, 5000)
+              await loadOverview()
+              setActiveTab('pending')
+            }}
+          />
+        </Suspense>
+      )}
 
-      <ReceiveModal
-        open={showReceiveModal}
-        items={receiveItemsList}
-        setItems={setReceiveItemsList}
-        generalNote={generalReceiveNote}
-        setGeneralNote={setGeneralReceiveNote}
-        error={receiveError}
-        submitting={receivingSubmitting}
-        flags={flags}
-        onClose={() => {
-          setShowReceiveModal(false)
-          setReceiveError(null)
-        }}
-        onConfirm={() => void handleConfirmReceiveStock()}
-      />
+      {showReceiveModal && (
+        <Suspense fallback={<LoadingState label="Loading modal…" />}>
+          <ReceiveModal
+            open={showReceiveModal}
+            items={receiveItemsList}
+            setItems={setReceiveItemsList}
+            generalNote={generalReceiveNote}
+            setGeneralNote={setGeneralReceiveNote}
+            error={receiveError}
+            submitting={receivingSubmitting}
+            flags={flags}
+            onClose={() => {
+              setShowReceiveModal(false)
+              setReceiveError(null)
+            }}
+            onConfirm={() => void handleConfirmReceiveStock()}
+          />
+        </Suspense>
+      )}
 
-      <WholesalerModal
-        open={showWholesalerModal}
-        data={wholesalerData}
-        uploading={wholesalerUploading}
-        confirming={wholesalerConfirming}
-        error={wholesalerError}
-        supportsExpiry={flags.supportsExpiry}
-        onClose={() => {
-          setShowWholesalerModal(false)
-          setWholesalerData(null)
-          setWholesalerError(null)
-        }}
-        onUploadFile={(file) => void handleWholesalerFileUpload(file)}
-        onResetFile={() => {
-          setWholesalerData(null)
-          setWholesalerError(null)
-        }}
-        onSelectCandidate={handleSelectCandidate}
-        onConfirm={() => void handleConfirmWholesalerIntoStock()}
-      />
+      {showWholesalerModal && (
+        <Suspense fallback={<LoadingState label="Loading modal…" />}>
+          <WholesalerModal
+            open={showWholesalerModal}
+            data={wholesalerData}
+            uploading={wholesalerUploading}
+            confirming={wholesalerConfirming}
+            error={wholesalerError}
+            supportsExpiry={flags.supportsExpiry}
+            onClose={() => {
+              setShowWholesalerModal(false)
+              setWholesalerData(null)
+              setWholesalerError(null)
+            }}
+            onUploadFile={(file) => void handleWholesalerFileUpload(file)}
+            onResetFile={() => {
+              setWholesalerData(null)
+              setWholesalerError(null)
+            }}
+            onSelectCandidate={handleSelectCandidate}
+            onClearCandidate={handleClearCandidate}
+            onConfirm={() => void handleConfirmWholesalerIntoStock()}
+          />
+        </Suspense>
+      )}
     </div>
   )
 }

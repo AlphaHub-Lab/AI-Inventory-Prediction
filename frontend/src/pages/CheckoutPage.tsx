@@ -1,5 +1,5 @@
 import { parseApiDate } from '../lib/format'
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { CheckCircle2, Download, Minus, Plus, Printer, Search, ShoppingBag, Trash2, X } from 'lucide-react'
 import { api } from '../lib/api'
 import type { User } from '../types'
@@ -15,14 +15,37 @@ const toGrams = (value: number, unit: 'kg' | 'g') => Math.round(value * (unit ==
 const weightedTotalPaise = (pricePerKg: number, grams: number) => Math.round((toPaise(pricePerKg) * grams) / 1000)
 function getSavedCart(): CartLine[] {
   try {
-    const value = JSON.parse(sessionStorage.getItem('inventory_checkout_cart') || '[]')
+    const value: unknown = JSON.parse(sessionStorage.getItem('inventory_checkout_cart') || '[]')
     if (!Array.isArray(value)) return []
     const seen = new Set<number>()
     const clean: CartLine[] = []
-    for (const line of value) {
-      if (!line || !line.product || typeof line.product.id !== 'number' || seen.has(line.product.id)) continue
-      seen.add(line.product.id)
-      clean.push({ ...line, sellingPrice: Number.isFinite(Number(line.sellingPrice)) ? Number(line.sellingPrice) : (line.product.price ?? 0) })
+    for (const raw of value) {
+      if (!raw || typeof raw !== 'object') continue
+      const line = raw as Partial<CartLine> & { product?: Partial<Product> }
+      const prod = line.product
+      if (
+        !prod ||
+        typeof prod.id !== 'number' ||
+        !Number.isFinite(prod.id) ||
+        typeof prod.name !== 'string' ||
+        !prod.name.trim() ||
+        typeof prod.price !== 'number' ||
+        !Number.isFinite(prod.price) ||
+        prod.price < 0 ||
+        seen.has(prod.id)
+      ) continue
+      const isWeight = Boolean(prod.is_weight_based)
+      const quantity = Number(line.quantity)
+      if (!Number.isFinite(quantity) || quantity <= 0 || !Number.isInteger(quantity)) continue
+      if (isWeight) {
+        if (typeof line.selectedWeightG !== 'number' || !Number.isFinite(line.selectedWeightG) || line.selectedWeightG <= 0) continue
+      } else if (typeof prod.stock !== 'number' || !Number.isFinite(prod.stock) || prod.stock < 0) {
+        continue
+      }
+      const rawSellingPrice = Number(line.sellingPrice)
+      const sellingPrice = Number.isFinite(rawSellingPrice) && rawSellingPrice >= 0 ? rawSellingPrice : prod.price
+      seen.add(prod.id)
+      clean.push({ ...(line as CartLine), quantity, sellingPrice })
     }
     return clean
   } catch { return [] }
@@ -47,7 +70,7 @@ export default function CheckoutPage({ currentUser }: { currentUser: User }) {
   const [cart, setCart] = useState<CartLine[]>(getSavedCart)
   const [discountRate, setDiscountRate] = useState(0)
   const [customDiscount, setCustomDiscount] = useState('')
-  const [tax, setTax] = useState(0)
+  const [taxDraft, setTaxDraft] = useState('0')
   const [customerName, setCustomerName] = useState('')
   const [customerPhone, setCustomerPhone] = useState('')
   const [customerId, setCustomerId] = useState('')
@@ -58,6 +81,12 @@ export default function CheckoutPage({ currentUser }: { currentUser: User }) {
   const [amountReceived, setAmountReceived] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
+  const searchErrorActiveRef = useRef(false)
+  const tax = useMemo(() => {
+    if (taxDraft.trim() === '') return 0
+    const parsed = Number(taxDraft)
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0
+  }, [taxDraft])
   const [invoice, setInvoice] = useState<Invoice | null>(null)
   const [customerHistory, setCustomerHistory] = useState<CustomerHistory[]>([])
   const [receiptView, setReceiptView] = useState<'consumer' | 'business'>('consumer')
@@ -73,6 +102,10 @@ export default function CheckoutPage({ currentUser }: { currentUser: User }) {
           const seen = new Set<number>()
           const uniqueItems = items.filter(p => { if (seen.has(p.id)) return false; seen.add(p.id); return true })
           setProducts(uniqueItems)
+          if (searchErrorActiveRef.current) {
+            setError('')
+            searchErrorActiveRef.current = false
+          }
           setCart(current => current.map(line => {
             const fresh = uniqueItems.find(product => product.id === line.product.id)
             if (!fresh) return line
@@ -83,7 +116,12 @@ export default function CheckoutPage({ currentUser }: { currentUser: User }) {
             return next
           }))
         })
-        .catch(err => { if (!controller.signal.aborted) setError(err instanceof Error ? err.message : 'Unable to load products.') })
+        .catch(err => {
+          if (!controller.signal.aborted) {
+            searchErrorActiveRef.current = true
+            setError(err instanceof Error ? err.message : 'Unable to load products.')
+          }
+        })
     }, query ? 200 : 0)
     return () => { controller.abort(); window.clearTimeout(timer) }
   }, [query])
@@ -118,7 +156,7 @@ export default function CheckoutPage({ currentUser }: { currentUser: User }) {
 
   const subtotalPaise = useMemo(() => cart.reduce((sum, line) => sum + (
     line.product.is_weight_based
-      ? weightedTotalPaise(line.sellingPrice ?? line.product.price, line.selectedWeightG || 0)
+      ? (line.weightError ? 0 : weightedTotalPaise(line.sellingPrice ?? line.product.price, line.selectedWeightG || 0))
       : toPaise(line.sellingPrice ?? line.product.price) * line.quantity
   ), 0), [cart])
   const discountPaise = Math.min(subtotalPaise, Math.round((subtotalPaise * discountRate) / 100))
@@ -138,6 +176,7 @@ export default function CheckoutPage({ currentUser }: { currentUser: User }) {
   const setQuantity = (productId: number, quantity: number) => setCart(current => current.map(line => line.product.id === productId ? { ...line, quantity: Math.max(1, Math.min(line.product.stock, quantity)) } : line))
   const addProduct = (product: Product) => {
     setError('')
+    searchErrorActiveRef.current = false
     const available = product.is_weight_based ? (product.weight_stock_g || 0) : product.stock
     if (available < 1) { setError(`${product.name} is out of stock.`); return }
     if (product.expiry_date && new Date(`${product.expiry_date}T00:00:00`) < new Date(new Date().toDateString())) { setError(`${product.name} is expired and cannot be sold.`); return }
@@ -215,7 +254,7 @@ export default function CheckoutPage({ currentUser }: { currentUser: User }) {
         return sold ? (p.is_weight_based ? { ...p, weight_stock_g: Math.max(0, (p.weight_stock_g || 0) - (sold.selected_weight_g || 0)) } : { ...p, stock: Math.max(0, p.stock - sold.quantity) }) : p
       }))
       setCustomerName(''); setCustomerPhone(''); setCustomerId(''); setDoctor(''); setCustomerAddress(''); setCustomerHistory([])
-      setDiscountRate(0); setCustomDiscount(''); setTax(0); setPaymentMethod('cash'); setAmountReceived(''); setPaymentOpen(false); setQuery('')
+      setDiscountRate(0); setCustomDiscount(''); setTaxDraft('0'); setPaymentMethod('cash'); setAmountReceived(''); setPaymentOpen(false); setQuery('')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to complete the sale. Please try again.')
     } finally { setBusy(false) }
@@ -234,12 +273,12 @@ export default function CheckoutPage({ currentUser }: { currentUser: User }) {
     <header className="page-header"><div><p className="eyebrow">POINT OF SALE</p><h1>Checkout</h1><p>Search products, build a bill, and complete a sale.</p></div>{invoice && <button type="button" className="secondary-button" onClick={() => setInvoice(null)}><ShoppingBag size={15}/> New sale</button>}</header>
     {error && <div className="checkout-error" role="alert">{error}</div>}
     {invoice ? <section className="panel checkout-success"><div className="success-title"><CheckCircle2/><div><h2>Payment successful</h2><p>Invoice {invoice.invoice_id} · {money(invoice.total)} paid by {invoice.payment_method.toUpperCase()}</p></div></div><div className="receipt-switch"><button type="button" className={receiptView === 'consumer' ? 'active' : ''} onClick={() => setReceiptView('consumer')}>Customer receipt</button><button type="button" className={receiptView === 'business' ? 'active' : ''} onClick={() => setReceiptView('business')}>Business copy</button></div><Receipt invoice={invoice} variant={receiptView}/><div className="checkout-actions"><button type="button" className="secondary-button" onClick={() => window.print()}><Printer size={15}/> Print {receiptView === 'consumer' ? 'customer receipt' : 'business copy'}</button><button type="button" className="primary-button" onClick={downloadInvoice}><Download size={15}/> Download invoice</button></div></section> : <div className="checkout-grid">
-      <section className="panel checkout-products"><div className="panel-heading"><div><h2>Find products</h2><p>Search by product name or SKU.</p></div></div><label className="checkout-search"><Search size={17}/><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search product..." aria-label="Search product"/></label><div className="checkout-results">{filteredProducts.map(product => { const available = product.is_weight_based ? (product.weight_stock_g || 0) : product.stock; return <article className="checkout-product" key={product.id}><div><strong>{product.name}</strong><small>SKU: {product.sku} · {product.is_weight_based ? `${money(product.price)} / kg · Stock: ${formatWeight(available, product.weight_unit)} ${product.weight_unit}` : `${money(product.price)} · Stock: ${product.stock}`}{product.expiry_date ? ` · Expiry: ${new Date(`${product.expiry_date}T00:00:00`).toLocaleDateString()}` : ''}</small>{available <= 0 && <small className="danger-text">Out of stock</small>}</div><button type="button" className="secondary-button" disabled={available <= 0} onClick={() => addProduct(product)}><Plus size={15}/> Add</button></article>})}{filteredProducts.length === 0 && <p className="checkout-empty">{query ? 'No matching products found.' : 'No active products available.'}</p>}</div></section>
+      <section className="panel checkout-products"><div className="panel-heading"><div><h2>Find products</h2><p>Search by product name or SKU.</p></div></div><label className="checkout-search"><Search size={17}/><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search product..." aria-label="Search product"/></label><div className="checkout-results">{filteredProducts.map(product => { const available = product.is_weight_based ? (product.weight_stock_g || 0) : product.stock; return <article className="checkout-product" key={product.id}><div><strong>{product.name}</strong><small>SKU: {product.sku} · {product.is_weight_based ? `${money(product.price)} / kg · Stock: ${formatWeight(available, product.weight_unit)} ${product.weight_unit}` : `${money(product.price)} · Stock: ${product.stock}`}{product.expiry_date ? ` · Expiry: ${new Date(`${product.expiry_date}T00:00:00`).toLocaleDateString()}` : ''}</small>{available <= 0 && <small className="danger-text">Out of stock</small>}</div><button type="button" className="secondary-button" disabled={available <= 0} onClick={() => addProduct(product)}><Plus size={15}/> Add</button></article>})}{filteredProducts.length === 0 && <p className="checkout-empty">{query ? 'No matching products found.' : 'No active products available.'}</p>}{products.length >= 20 && <p className="subtle-text" style={{ marginTop: 8, fontSize: 12 }}>Showing first 20 matches — refine your search.</p>}</div></section>
       <section className="panel checkout-bill"><div className="panel-heading"><div><h2>Current bill</h2><p>Customer: {customerName.trim() || 'Walk-in Customer'}</p></div><span className="checkout-count">{cart.reduce((n, l) => n + l.quantity, 0)} items</span></div>
         <div className="customer-fields"><input aria-label="Customer name" placeholder="Customer name (optional)" value={customerName} onChange={e => setCustomerName(e.target.value)}/><input aria-label="Phone number" type="tel" placeholder="Customer mobile (optional)" value={customerPhone} onChange={e => setCustomerPhone(e.target.value)}/><input aria-label="Customer ID" placeholder="Customer ID (optional)" value={customerId} onChange={e => setCustomerId(e.target.value)}/>{isMedical && <><input aria-label="Prescribing doctor" placeholder="Prescribed by doctor (optional)" value={doctor} onChange={e => setDoctor(e.target.value)}/><input aria-label="Customer address" placeholder="Customer address (optional)" value={customerAddress} onChange={e => setCustomerAddress(e.target.value)}/></>}</div>
         {customerHistory.length > 0 && <div className="customer-history"><strong>Customer history · {customerHistory.length} recent bills</strong>{customerHistory.map(row => <div key={row.invoice_id}><span>{row.invoice_id} · {new Date(row.created_at).toLocaleDateString()}<small>{row.items.map(item => `${item.name} × ${item.quantity}`).join(', ')}</small></span><strong>{money(row.total)}</strong></div>)}</div>}
-        <div className="checkout-cart">{cart.length ? cart.map(line => { const { product, quantity } = line; const available = product.is_weight_based ? (product.weight_stock_g || 0) : product.stock; const unit = line.weightUnit || product.weight_unit; const unitPrice = line.sellingPrice ?? product.price; const lineTotal = (product.is_weight_based ? weightedTotalPaise(unitPrice, line.selectedWeightG || 0) : toPaise(unitPrice) * quantity) / 100; return <div className={`cart-line ${product.is_weight_based ? 'weight-cart-line' : ''}`} key={product.id}><div className="cart-item-name"><strong>{product.name}</strong><small>{product.is_weight_based ? `${money(unitPrice)} / kg · ${formatWeight(available, unit)} ${unit} available` : `${money(unitPrice)} each · ${product.stock} available`}</small>{canEditPrice && <label className="sale-price">Selling price<input aria-label={`Selling price for ${product.name}`} type="number" min="0" step="0.01" value={unitPrice} onChange={e => { const amount = Math.max(0, Number(e.target.value) || 0); setCart(items => items.map(item => item.product.id === product.id ? { ...item, sellingPrice: amount } : item)) }}/>{product.is_weight_based ? ' / kg' : ' each'}</label>}</div>{product.is_weight_based ? <div className="weight-management"><div className="quantity-controls"><button type="button" aria-label={`Decrease ${product.name} weight`} disabled={(line.selectedWeightG || 0) - product.weight_increment_g < product.minimum_weight_g} onClick={() => adjustWeight(line, -1)}><Minus size={13}/></button><span>{formatWeight(line.selectedWeightG || 0, unit)} {unit}</span><button type="button" aria-label={`Increase ${product.name} weight`} disabled={(line.selectedWeightG || 0) + product.weight_increment_g > Math.min(product.maximum_weight_g, available)} onClick={() => adjustWeight(line, 1)}><Plus size={13}/></button></div><label className="weight-custom">Custom weight<input aria-label={`Custom weight for ${product.name}`} type="number" min={unit === 'kg' ? product.minimum_weight_g / 1000 : product.minimum_weight_g} max={unit === 'kg' ? Math.min(product.maximum_weight_g, available) / 1000 : Math.min(product.maximum_weight_g, available)} step={unit === 'kg' ? '0.001' : '1'} value={line.weightDraft || ''} onChange={e => changeWeight(product.id, e.target.value, unit)}/><select aria-label={`Weight unit for ${product.name}`} value={unit} onChange={e => switchWeightUnit(product.id, e.target.value as 'kg' | 'g')}><option value="kg">kg</option><option value="g">g</option></select></label>{line.weightError && <small className="weight-error" role="alert">{line.weightError}</small>}</div> : <div className="quantity-controls"><button type="button" aria-label={`Decrease ${product.name}`} disabled={quantity <= 1} onClick={() => setQuantity(product.id, quantity - 1)}><Minus size={13}/></button><span>{quantity}</span><button type="button" aria-label={`Increase ${product.name}`} disabled={quantity >= product.stock} onClick={() => setQuantity(product.id, quantity + 1)}><Plus size={13}/></button></div>}<strong className="cart-line-total">{money(lineTotal)}</strong><button type="button" className="remove-line" aria-label={`Remove ${product.name}`} onClick={() => setCart(items => items.filter(item => item.product.id !== product.id))}><Trash2 size={15}/></button></div>}) : <div className="checkout-empty"><ShoppingBag size={24}/><span>Your bill is empty. Add products to start a sale.</span></div>}</div>
-        <div className="checkout-adjustments"><div className="discount-control"><span>Discount</span><div className="discount-presets">{[2, 5, 10, 15, 20].map(rate => <button key={rate} className={discountRate === rate ? 'active' : ''} type="button" aria-pressed={discountRate === rate} onClick={() => { setDiscountRate(rate); setCustomDiscount('') }}>{rate}%</button>)}</div><label>Custom discount %<input type="number" min="0" max="100" step="0.1" value={customDiscount} placeholder="0" onChange={e => { const value = e.target.value; setCustomDiscount(value); setDiscountRate(Math.min(100, Math.max(0, Number(value) || 0))) }}/></label></div><label>Tax (₹)<input type="number" min="0" step="0.01" value={tax} onChange={e => setTax(Math.max(0, Number(e.target.value) || 0))}/></label></div><div className="checkout-totals"><div><span>Subtotal</span><strong>{money(actualSubtotal)}</strong></div><div><span>Discount ({discountRate}%)</span><strong>−{money(discount)}</strong></div><div><span>Tax</span><strong>{money(taxPaise / 100)}</strong></div><div className="total-row"><span>Total</span><strong>{money(grandTotal)}</strong></div></div><button type="button" className="primary-button checkout-pay" disabled={!cart.length || grandTotalPaise <= 0 || hasInvalidWeight} onClick={() => { setPaymentOpen(true); setAmountReceived((grandTotalPaise / 100).toFixed(2)) }}>Pay {money(grandTotal)}</button>
+        <div className="checkout-cart">{cart.length ? cart.map(line => { const { product, quantity } = line; const available = product.is_weight_based ? (product.weight_stock_g || 0) : product.stock; const unit = line.weightUnit || product.weight_unit; const unitPrice = line.sellingPrice ?? product.price; const lineTotal = (product.is_weight_based ? weightedTotalPaise(unitPrice, line.selectedWeightG || 0) : toPaise(unitPrice) * quantity) / 100; return <div className={`cart-line ${product.is_weight_based ? 'weight-cart-line' : ''}`} key={product.id}><div className="cart-item-name"><strong>{product.name}</strong><small>{product.is_weight_based ? `${money(unitPrice)} / kg · ${formatWeight(available, unit)} ${unit} available` : `${money(unitPrice)} each · ${product.stock} available`}</small>{canEditPrice && <label className="sale-price">Selling price<input aria-label={`Selling price for ${product.name}`} type="number" min="0" step="0.01" value={unitPrice} onChange={e => { const amount = Math.max(0, Number(e.target.value) || 0); setCart(items => items.map(item => item.product.id === product.id ? { ...item, sellingPrice: amount } : item)) }}/>{product.is_weight_based ? ' / kg' : ' each'}</label>}</div>{product.is_weight_based ? <div className="weight-management"><div className="quantity-controls"><button type="button" aria-label={`Decrease ${product.name} weight`} disabled={(line.selectedWeightG || 0) - product.weight_increment_g < product.minimum_weight_g} onClick={() => adjustWeight(line, -1)}><Minus size={13}/></button><span>{formatWeight(line.selectedWeightG || 0, unit)} {unit}</span><button type="button" aria-label={`Increase ${product.name} weight`} disabled={(line.selectedWeightG || 0) + product.weight_increment_g > Math.min(product.maximum_weight_g, available)} onClick={() => adjustWeight(line, 1)}><Plus size={13}/></button></div><label className="weight-custom">Custom weight<input aria-label={`Custom weight for ${product.name}`} type="number" min={unit === 'kg' ? product.minimum_weight_g / 1000 : product.minimum_weight_g} max={unit === 'kg' ? Math.min(product.maximum_weight_g, available) / 1000 : Math.min(product.maximum_weight_g, available)} step={unit === 'kg' ? '0.001' : '1'} value={line.weightDraft || ''} onChange={e => changeWeight(product.id, e.target.value, unit)}/><select aria-label={`Weight unit for ${product.name}`} value={unit} onChange={e => switchWeightUnit(product.id, e.target.value as 'kg' | 'g')}><option value="kg">kg</option><option value="g">g</option></select></label>{line.weightError && <small className="weight-error" role="alert">{line.weightError}</small>}</div> : <div className="quantity-controls"><button type="button" aria-label={`Decrease ${product.name}`} disabled={quantity <= 1} onClick={() => setQuantity(product.id, quantity - 1)}><Minus size={13}/></button><span>{quantity}</span><button type="button" aria-label={`Increase ${product.name}`} disabled={quantity >= product.stock} onClick={() => setQuantity(product.id, quantity + 1)}><Plus size={13}/></button></div>}<strong className="cart-line-total">{product.is_weight_based && line.weightError ? '—' : money(lineTotal)}</strong><button type="button" className="remove-line" aria-label={`Remove ${product.name}`} onClick={() => setCart(items => items.filter(item => item.product.id !== product.id))}><Trash2 size={15}/></button></div>}) : <div className="checkout-empty"><ShoppingBag size={24}/><span>Your bill is empty. Add products to start a sale.</span></div>}</div>
+        <div className="checkout-adjustments"><div className="discount-control"><span>Discount</span><div className="discount-presets">{[2, 5, 10, 15, 20].map(rate => <button key={rate} className={discountRate === rate ? 'active' : ''} type="button" aria-pressed={discountRate === rate} onClick={() => { setDiscountRate(rate); setCustomDiscount('') }}>{rate}%</button>)}</div><label>Custom discount %<input type="number" min="0" max="100" step="0.1" value={customDiscount} placeholder="0" onChange={e => { const value = e.target.value; setCustomDiscount(value); setDiscountRate(Math.min(100, Math.max(0, Number(value) || 0))) }}/></label></div><label>Tax (₹)<input type="number" min="0" step="0.01" inputMode="decimal" value={taxDraft} placeholder="0" onChange={e => setTaxDraft(e.target.value)}/></label></div><div className="checkout-totals"><div><span>Subtotal</span><strong>{money(actualSubtotal)}</strong></div><div><span>Discount ({discountRate}%)</span><strong>−{money(discount)}</strong></div><div><span>Tax</span><strong>{money(taxPaise / 100)}</strong></div><div className="total-row"><span>Total</span><strong>{money(grandTotal)}</strong></div></div><button type="button" className="primary-button checkout-pay" disabled={!cart.length || grandTotalPaise <= 0 || hasInvalidWeight} onClick={() => { setPaymentOpen(true); setAmountReceived((grandTotalPaise / 100).toFixed(2)) }}>Pay {money(grandTotal)}</button>
       </section>
     </div>}
     {paymentOpen && <div className="checkout-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget && !busy) setPaymentOpen(false) }}><section className="panel payment-modal" role="dialog" aria-modal="true" aria-labelledby="payment-heading"><button type="button" className="payment-close" aria-label="Close payment" disabled={busy} onClick={() => setPaymentOpen(false)}><X size={18}/></button><p className="eyebrow">PAYMENT</p><h2 id="payment-heading">Collect {money(grandTotal)}</h2><p>Choose the payment method to complete the sale.</p><div className="payment-methods">{['cash', 'upi', 'card', 'other'].map(method => <label key={method}><input type="radio" name="payment" value={method} checked={paymentMethod === method} onChange={() => setPaymentMethod(method)}/>{method.toUpperCase()}</label>)}</div>{paymentMethod === 'cash' ? <><label className="payment-amount">Amount received<input type="number" min={grandTotal} step="0.01" value={amountReceived} onChange={e => setAmountReceived(e.target.value)}/></label><div className="change-due">Change due <strong>{money(changeDuePaise / 100)}</strong></div></> : <div className="payment-pending">{paymentMethod === 'other' ? 'Confirm that payment was received before finalizing.' : 'Confirm that UPI/card payment was received before finalizing.'}</div>}{error && <div className="checkout-error" role="alert">{error}</div>}<button type="button" className="primary-button checkout-pay" disabled={busy || (paymentMethod === 'cash' && (!Number.isFinite(amountReceivedPaise) || amountReceivedPaise < grandTotalPaise))} onClick={completeSale}>{busy ? 'Completing sale…' : paymentMethod === 'cash' ? 'Confirm cash payment' : 'Confirm payment'}</button></section></div>}

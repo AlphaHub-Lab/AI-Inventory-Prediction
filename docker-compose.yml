@@ -5,7 +5,7 @@ services:
       POSTGRES_DB: inventory
       POSTGRES_USER: inventory
       POSTGRES_PASSWORD: inventory
-      APP_DATABASE_PASSWORD: ${APP_DATABASE_PASSWORD:-inventory_app_dev_only}
+      APP_DATABASE_PASSWORD: ${APP_DATABASE_PASSWORD:-stockwise_app_dev_only}
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U inventory -d inventory"]
       interval: 5s
@@ -16,22 +16,40 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./database/init:/docker-entrypoint-initdb.d:ro
+  migrate:
+    build: ./backend
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://inventory:inventory@db:5432/inventory
+      MIGRATION_DATABASE_URL: postgresql+psycopg://inventory:inventory@db:5432/inventory
+      ADMIN_DB_NAME: ""
+      SUPABASE_URL: ""
+      RUNTIME_DB_ROLE: stockwise_app
+      DATABASE_TOPOLOGY: shared
+      SKIP_ALEMBIC_STARTUP: "1"
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
   backend:
     build: ./backend
     env_file: .env
     environment:
-      DATABASE_URL: postgresql+psycopg://inventory_app:${APP_DATABASE_PASSWORD:-inventory_app_dev_only}@db:5432/inventory
+      DATABASE_URL: postgresql+psycopg://stockwise_app:${APP_DATABASE_PASSWORD:-stockwise_app_dev_only}@db:5432/inventory
       MIGRATION_DATABASE_URL: ""
       ADMIN_DB_NAME: ""
       SUPABASE_URL: ""
-      RUNTIME_DB_ROLE: inventory_app
-      DATABASE_TOPOLOGY: dedicated
-      SKIP_ALEMBIC_STARTUP: "0"
+      RUNTIME_DB_ROLE: stockwise_app
+      DATABASE_TOPOLOGY: shared
+      SKIP_ALEMBIC_STARTUP: "1"
       STOCKWISE_MODEL_DIR: /workspace/model-artifacts
       HF_HOME: /workspace/hf-cache
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     ports: ["8000:8000"]
     volumes:
       - ./ml/artifacts:/workspace/model-artifacts:ro
@@ -40,12 +58,12 @@ services:
     build: ./backend
     env_file: .env
     environment:
-      DATABASE_URL: ${SCHEDULER_DATABASE_URL:-postgresql+psycopg://inventory_app:${APP_DATABASE_PASSWORD:-inventory_app_dev_only}@db:5432/inventory}
+      DATABASE_URL: ${SCHEDULER_DATABASE_URL:-postgresql+psycopg://stockwise_app:${APP_DATABASE_PASSWORD:-stockwise_app_dev_only}@db:5432/inventory}
       MIGRATION_DATABASE_URL: ""
       ADMIN_DB_NAME: ""
       SUPABASE_URL: ""
-      RUNTIME_DB_ROLE: inventory_app
-      DATABASE_TOPOLOGY: ${DATABASE_TOPOLOGY:-dedicated}
+      RUNTIME_DB_ROLE: stockwise_app
+      DATABASE_TOPOLOGY: shared
       SKIP_ALEMBIC_STARTUP: "1"
       STOCKWISE_MODEL_DIR: /workspace/model-artifacts
       HF_HOME: /workspace/hf-cache
@@ -55,6 +73,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     volumes:
       - ./ml/artifacts:/workspace/model-artifacts:ro
       - ./.hf_cache:/workspace/hf-cache
