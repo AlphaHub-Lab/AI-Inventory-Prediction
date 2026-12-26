@@ -199,7 +199,7 @@ export default function PendingReordersTable({
                 return (
                   <tr
                     key={item.id}
-                    className={`transition ${isSelected ? 'bg-indigo-950/20' : 'hover:bg-slate-50'}`}
+                    className={`transition ${isSelected ? 'bg-indigo-50' : 'hover:bg-slate-50'}`}
                   >
                     <td className="py-3 px-3 text-center">
                       <button
@@ -234,7 +234,7 @@ export default function PendingReordersTable({
                       <span
                         className={`px-2 py-0.5 rounded text-xs ${
                           item.reorder_level > 0 && item.current_stock * 5 < item.reorder_level
-                            ? 'bg-rose-50 text-rose-400 font-semibold'
+                            ? 'bg-rose-50 text-rose-700 font-semibold'
                             : 'text-slate-700'
                         }`}
                       >
@@ -309,10 +309,10 @@ export default function PendingReordersTable({
                       <span
                         className={`px-2 py-0.5 rounded-full text-xs font-semibold ${
                           item.source === 'expired_stock' || item.source === 'expired_and_low'
-                            ? 'bg-amber-50 text-amber-400 border border-amber-200'
+                            ? 'bg-amber-50 text-amber-700 border border-amber-200'
                             : item.source === 'manual'
                             ? 'bg-purple-50 text-purple-400 border border-purple-200'
-                            : 'bg-rose-50 text-rose-400 border border-rose-200'
+                            : 'bg-rose-50 text-rose-700 border border-rose-200'
                         }`}
                       >
                         {item.reason || item.source}
@@ -322,12 +322,12 @@ export default function PendingReordersTable({
                       <span
                         className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold uppercase ${
                           item.status === 'received'
-                            ? 'bg-emerald-50 text-emerald-400 border border-emerald-200'
+                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                             : item.status === 'partially_received'
-                            ? 'bg-amber-50 text-amber-400 border border-amber-200'
+                            ? 'bg-amber-50 text-amber-700 border border-amber-200'
                             : item.status === 'ordered'
                             ? 'bg-blue-50 text-blue-400 border border-blue-200'
-                            : 'bg-indigo-50 text-indigo-400 border border-indigo-200'
+                            : 'bg-indigo-50 text-indigo-700 border border-indigo-200'
                         }`}
                       >
                         {item.status.replaceAll('_', ' ')}
@@ -337,7 +337,7 @@ export default function PendingReordersTable({
                       <button
                         type="button"
                         onClick={() => onReceiveSingle(item)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-600 text-emerald-300 hover:text-white border border-emerald-200 text-xs font-medium transition"
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-600 text-emerald-700 hover:text-white border border-emerald-200 text-xs font-medium transition"
                         title="Directly receive physical delivery into local stock"
                       >
                         <Truck size={13} />

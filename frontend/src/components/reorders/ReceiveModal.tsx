@@ -71,7 +71,7 @@ export default function ReceiveModal({
       </div>
 
       {error && (
-        <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-300 text-xs flex items-center gap-2">
+        <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
           <AlertTriangle size={16} />
           <span>{error}</span>
         </div>
@@ -143,11 +143,11 @@ export default function ReceiveModal({
                   </td>
                   <td className="py-2.5 px-3">
                     {isPartial ? (
-                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-400 border border-amber-200">
+                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
                         Partial ({Number(remaining.toFixed(3))} remaining)
                       </span>
                     ) : (
-                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-400 border border-emerald-200">
+                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
                         Full Delivery
                       </span>
                     )}

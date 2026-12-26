@@ -22,8 +22,14 @@ export default function ManualAddModal({
   flags,
   onClose,
   onAdded,
-  onError
+  onError: notifyError
 }: ManualAddModalProps) {
+  const [modalError, setModalError] = useState('')
+  function onError(message: string) {
+    setModalError(message)
+    if (!message) notifyError('')
+  }
+
   const { capability, isClothing, allowDecimals } = flags
   const [manualEntryMode, setManualEntryMode] = useState<'catalog' | 'new'>('catalog')
   const [searchQuery, setSearchQuery] = useState('')
@@ -39,6 +45,7 @@ export default function ManualAddModal({
 
   useEffect(() => {
     if (open) {
+      setModalError('')
       setSelectedProduct(null)
       setDuplicatePrompt(null)
     } else {
@@ -197,6 +204,7 @@ export default function ManualAddModal({
   return (
     <Modal
       open={open}
+      error={modalError}
       onClose={() => {
         if (!manualAdding) onClose()
       }}

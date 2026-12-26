@@ -29,6 +29,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Upl
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from ..dependencies import get_local_db, get_master_db, require_permission
@@ -1353,6 +1354,10 @@ async def upload_wholesaler_document(
     6. Does NOT immediately modify stock — presents structured review preview for store manager confirmation.
     """
     file_bytes = await read_upload_limited(file)
+    return await run_in_threadpool(_process_wholesaler_document, file, file_bytes, user, local_db, master_db)
+
+
+def _process_wholesaler_document(file, file_bytes, user, local_db, master_db):
     ext = validate_receipt_file(file, file_bytes)
 
     # 1. Compute file hash and check duplicate delivery

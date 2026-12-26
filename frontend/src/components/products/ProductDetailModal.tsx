@@ -1,4 +1,4 @@
-import { FormEvent } from 'react'
+import { FormEvent, useEffect, useState } from 'react'
 import { SlidersHorizontal, X } from 'lucide-react'
 import Modal from '../Modal'
 import { api } from '../../lib/api'
@@ -28,8 +28,15 @@ export default function ProductDetailModal({
   onClose,
   onProductUpdated,
   onAdjusted,
-  onError
+  onError: notifyError
 }: ProductDetailModalProps) {
+  const [modalError, setModalError] = useState('')
+  function onError(message: string) {
+    setModalError(message)
+    if (!message) notifyError('')
+  }
+
+  useEffect(() => { setModalError('') }, [product?.id])
   function handleRequestClose() {
     if (!busy) onClose()
   }
@@ -89,6 +96,7 @@ export default function ProductDetailModal({
   return (
     <Modal
       open={Boolean(product)}
+      error={modalError}
       onClose={handleRequestClose}
       closeOnBackdrop={!busy}
       titleId="product-detail-heading"

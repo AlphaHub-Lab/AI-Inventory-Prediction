@@ -134,7 +134,7 @@ export default function HistoryTab({ overviewReceipts = [], refreshKey }: Histor
       </div>
 
       {historyError && (
-        <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-300 text-xs flex items-center gap-2">
+        <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
           <AlertTriangle size={15} />
           <span>{historyError}</span>
         </div>

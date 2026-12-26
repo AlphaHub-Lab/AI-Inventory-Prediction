@@ -1,4 +1,4 @@
-import { FormEvent, useState } from 'react'
+import { FormEvent, useEffect, useState } from 'react'
 import Modal from '../Modal'
 import { api } from '../../lib/api'
 import type { Product, Supplier } from '../../types'
@@ -33,8 +33,15 @@ export default function CreateProductModal({
   setBusy,
   onClose,
   onCreated,
-  onError
+  onError: notifyError
 }: CreateProductModalProps) {
+  const [modalError, setModalError] = useState('')
+  function onError(message: string) {
+    setModalError(message)
+    if (!message) notifyError('')
+  }
+
+  useEffect(() => { if (open) setModalError('') }, [open])
   const [categoryId, setCategoryId] = useState('')
   const [weightBased, setWeightBased] = useState(false)
   const [weightUnit, setWeightUnit] = useState<'kg' | 'g'>('kg')
@@ -119,6 +126,7 @@ export default function CreateProductModal({
   return (
     <Modal
       open={open}
+      error={modalError}
       onClose={handleRequestClose}
       closeOnBackdrop={!busy}
       title="Add Custom Local Product"

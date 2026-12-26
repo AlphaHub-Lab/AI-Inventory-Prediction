@@ -19,9 +19,11 @@ export default function ProductsPage() {
   const [categories, setCategories] = useState<Category[]>([])
   const [suppliers, setSuppliers] = useState<Supplier[]>([])
   const [query, setQuery] = useState('')
+  const [searchTerm, setSearchTerm] = useState('')
   const [viewMode, setViewMode] = useState<'local' | 'master'>('local')
   const [showProductForm, setShowProductForm] = useState(false)
   const [showBatchModal, setShowBatchModal] = useState(false)
+  const [batchError, setBatchError] = useState('')
   const [batchLineCount, setBatchLineCount] = useState(1)
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null)
   const [productBatches, setProductBatches] = useState<InventoryBatch[]>([])
@@ -38,7 +40,7 @@ export default function ProductsPage() {
       setLoadingProducts(true)
       try {
         const response = await api<{ items: Product[]; total?: number }>(
-          `/api/products?page=${targetPage}&page_size=${PAGE_SIZE}`,
+          `/api/products?page=${targetPage}&page_size=${PAGE_SIZE}&q=${encodeURIComponent(searchTerm)}`,
           { signal }
         )
         if (signal?.aborted) return
@@ -54,8 +56,16 @@ export default function ProductsPage() {
         if (!signal?.aborted) setLoadingProducts(false)
       }
     },
-    [page]
+    [page, searchTerm]
   )
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setSearchTerm(query.trim())
+      setPage(1)
+    }, 250)
+    return () => clearTimeout(timer)
+  }, [query])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -118,7 +128,7 @@ export default function ProductsPage() {
     event.preventDefault()
     if (busy) return
     setBusy(true)
-    setError('')
+    setBatchError('')
     const form = new FormData(event.currentTarget)
     const batches = Array.from({ length: batchLineCount }, (_, index) => ({
       product_id: Number(form.get(`product_id_${index}`)),
@@ -140,15 +150,13 @@ export default function ProductsPage() {
         await openProductDetail(selectedProduct)
       }
     } catch (e) {
-      setError(e instanceof Error ? e.message : 'Could not receive batch')
+      setBatchError(e instanceof Error ? e.message : 'Could not receive batch')
     } finally {
       setBusy(false)
     }
   }
 
-  const shown = products.filter((p) =>
-    `${p.name} ${p.sku} ${p.category_name || ''}`.toLowerCase().includes(query.toLowerCase())
-  )
+  const shown = products
 
   return (
     <>
@@ -407,8 +415,9 @@ export default function ProductsPage() {
 
       <Modal
         open={showBatchModal}
+        error={batchError}
         onClose={() => {
-          if (!busy) setShowBatchModal(false)
+          if (!busy) { setShowBatchModal(false); setBatchError('') }
         }}
         closeOnBackdrop={!busy}
         title="Receive Inventory Batches"

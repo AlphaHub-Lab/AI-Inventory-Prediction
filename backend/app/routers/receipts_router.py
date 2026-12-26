@@ -12,6 +12,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from ..database_manager import get_master_session
 from ..db import get_db
@@ -122,6 +123,10 @@ async def upload_and_process_receipt(
     """
     _set_receipt_tenant(shared_db, user)
     file_bytes = await read_upload_limited(file)
+    return await run_in_threadpool(_process_receipt_upload, file, file_bytes, user, shared_db)
+
+
+def _process_receipt_upload(file: UploadFile, file_bytes: bytes, user: User, shared_db: Session):
     ext = validate_receipt_file(file, file_bytes)
 
     # Extract text locally for image uploads; no hosted OCR service is called.
@@ -196,6 +201,7 @@ def list_receipt_imports(
             for key, value in serialize_receipt(
                 row,
                 supplier_gstin=gstin_map.get(str(row.supplier_id)) if row.supplier_id is not None else None,
+                include_items=False,
             ).items()
             if key != "items"
         }

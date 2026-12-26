@@ -44,14 +44,14 @@ def run_forecasts(horizon_days: int = 14) -> dict[str, int]:
                 totals["businesses"] += 1
                 for product in products:
                     try:
-                        totals["forecast_rows"] += len(
-                            forecast_product(local_db, product, horizon_days=horizon_days, persist=True)
-                        )
+                        with local_db.begin_nested():
+                            count = len(forecast_product(local_db, product, horizon_days=horizon_days, persist=True, commit=False))
+                        totals["forecast_rows"] += count
                         totals["products"] += 1
                     except Exception:
-                        local_db.rollback()
                         totals["errors"] += 1
                         logger.exception("Forecast failed for business %s product %s", business.id, product.id)
+                local_db.commit()
                 try:
                     monitoring = summarize_forecast_accuracy(
                         local_db,

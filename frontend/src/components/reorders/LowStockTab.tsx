@@ -68,7 +68,7 @@ export default function LowStockTab({
                     </div>
                   </td>
                   <td className="py-3 px-4">
-                    <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-50 text-rose-400 border border-rose-200">
+                    <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-rose-50 text-rose-700 border border-rose-200">
                       {item.current_stock}/{item.reorder_level}
                     </span>
                   </td>

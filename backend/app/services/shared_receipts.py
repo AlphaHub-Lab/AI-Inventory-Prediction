@@ -230,9 +230,9 @@ def save_shared_receipt(
     return receipt.id
 
 
-def serialize_receipt(receipt: ReceiptImport, supplier_gstin: str | None = None) -> dict[str, Any]:
+def serialize_receipt(receipt: ReceiptImport, supplier_gstin: str | None = None, *, include_items: bool = True) -> dict[str, Any]:
     resolved_gstin = supplier_gstin
-    if not resolved_gstin and receipt.supplier_id is not None:
+    if include_items and not resolved_gstin and receipt.supplier_id is not None:
         session = object_session(receipt)
         if session is not None:
             resolved_gstin = session.scalar(select(Supplier.gstin).where(Supplier.id == receipt.supplier_id).limit(1))
@@ -261,7 +261,7 @@ def serialize_receipt(receipt: ReceiptImport, supplier_gstin: str | None = None)
             "batch_number": row.batch_number, "expiry_date": row.expiry_date.isoformat() if row.expiry_date else None,
             "confidence_score": float(row.confidence_score or 0), "confidence_level": row.confidence_level,
             "review_status": row.review_status, "barcode": row.barcode, "serial_number": row.serial_number,
-        } for row in receipt.items],
+        } for row in receipt.items] if include_items else [],
     }
 
 

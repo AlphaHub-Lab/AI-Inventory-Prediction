@@ -67,14 +67,14 @@ export default function WholesalerModal({
       </div>
 
       {error && (
-        <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-300 text-xs flex items-center gap-2">
+        <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
           <AlertTriangle size={16} />
           <span>{error}</span>
         </div>
       )}
 
       {data?.duplicate_delivery_warning && (
-        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-300 text-xs flex items-center gap-2">
+        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-700 text-xs flex items-center gap-2">
           <AlertTriangle size={18} className="text-amber-700 shrink-0" />
           <span>{data.duplicate_delivery_warning}</span>
         </div>
@@ -128,16 +128,16 @@ export default function WholesalerModal({
                 <span className="px-2.5 py-1 rounded bg-slate-50 text-slate-700">
                   Total Rows: <strong>{data.summary.total_rows}</strong>
                 </span>
-                <span className="px-2.5 py-1 rounded bg-emerald-50 text-emerald-400 border border-emerald-200">
+                <span className="px-2.5 py-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
                   Matched: <strong>{data.summary.matched}</strong>
                 </span>
                 {data.summary.needs_review > 0 && (
-                  <span className="px-2.5 py-1 rounded bg-amber-50 text-amber-400 border border-amber-200">
+                  <span className="px-2.5 py-1 rounded bg-amber-50 text-amber-700 border border-amber-200">
                     Needs Review: <strong>{data.summary.needs_review}</strong>
                   </span>
                 )}
                 {data.summary.invalid > 0 && (
-                  <span className="px-2.5 py-1 rounded bg-rose-50 text-rose-400 border border-rose-200">
+                  <span className="px-2.5 py-1 rounded bg-rose-50 text-rose-700 border border-rose-200">
                     Invalid: <strong>{data.summary.invalid}</strong>
                   </span>
                 )}
@@ -234,12 +234,12 @@ export default function WholesalerModal({
                         <span
                           className={`px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase ${
                             isMatched
-                              ? 'bg-emerald-50 text-emerald-400 border border-emerald-200'
+                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                               : isReview
-                              ? 'bg-amber-50 text-amber-400 border border-amber-200'
+                              ? 'bg-amber-50 text-amber-700 border border-amber-200'
                               : isNotFound
                               ? 'bg-blue-50 text-blue-400 border border-blue-200'
-                              : 'bg-rose-50 text-rose-400 border border-rose-200'
+                              : 'bg-rose-50 text-rose-700 border border-rose-200'
                           }`}
                         >
                           {item.status?.replaceAll('_', ' ') || 'Unknown'}

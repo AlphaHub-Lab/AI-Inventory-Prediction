@@ -15,6 +15,7 @@ from math import ceil, isfinite
 from decimal import Decimal, ROUND_HALF_UP
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy import String, case, cast, func, or_, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
@@ -132,12 +133,12 @@ def product_data(product: Product) -> dict:
             "manufacturing_date": product.manufacturing_date, "expiry_date": product.expiry_date, "current_stock": product.current_stock, "minimum_stock": product.minimum_stock,
             "maximum_stock": product.maximum_stock, "reorder_point": product.reorder_point, "safety_stock": product.safety_stock, "target_service_level": product.target_service_level, "lead_time_days": product.lead_time_days,
             "status": product.status, "is_weight_based": product.is_weight_based, "category_is_grocery": bool(product.category and product.category.is_grocery),
-            "weight_unit": product.weight_unit or (product.category.default_weight_unit if product.category else "kg"),
-            "default_weight_g": product.default_weight_g or (product.category.default_weight_g if product.category else 1000),
-            "weight_increment_g": product.weight_increment_g or (product.category.weight_increment_g if product.category else 500),
-            "minimum_weight_g": product.minimum_weight_g or (product.category.minimum_weight_g if product.category else 100),
-            "maximum_weight_g": product.maximum_weight_g or (product.category.maximum_weight_g if product.category else 100000),
-            "weight_stock_g": product.weight_stock_g, "created_at": product.created_at, "updated_at": product.updated_at}
+            "weight_unit": (product.weight_unit or (product.category.default_weight_unit if product.category else "kg")) if product.is_weight_based else None,
+            "default_weight_g": (product.default_weight_g or (product.category.default_weight_g if product.category else 1000)) if product.is_weight_based else None,
+            "weight_increment_g": (product.weight_increment_g or (product.category.weight_increment_g if product.category else 500)) if product.is_weight_based else None,
+            "minimum_weight_g": (product.minimum_weight_g or (product.category.minimum_weight_g if product.category else 100)) if product.is_weight_based else None,
+            "maximum_weight_g": (product.maximum_weight_g or (product.category.maximum_weight_g if product.category else 100000)) if product.is_weight_based else None,
+            "weight_stock_g": product.weight_stock_g if product.is_weight_based else None, "created_at": product.created_at, "updated_at": product.updated_at}
 
 
 def validate_product_weight(body: ProductInput, category: Category) -> None:
@@ -1783,19 +1784,41 @@ async def import_sales(file: UploadFile = File(...), db: Session = Depends(get_d
     raw = await file.read(MAX_SALES_IMPORT_BYTES + 1)
     if len(raw) > MAX_SALES_IMPORT_BYTES:
         raise HTTPException(413, f"CSV file exceeds maximum allowed size of {MAX_SALES_IMPORT_BYTES // (1024 * 1024)} MB")
+    return await run_in_threadpool(_import_sales_rows, raw, db, user)
+
+
+def _import_sales_rows(raw: bytes, db: Session, user: User):
     try:
         decoded = raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise HTTPException(400, "CSV file must be valid UTF-8 text") from exc
 
     reader = csv.DictReader(decoded.splitlines())
-    inserted = 0
-    errors = []
+    rows = []
+    product_ids = set()
     for line, row in enumerate(reader, start=2):
         if line - 1 > MAX_SALES_IMPORT_ROWS:
             raise HTTPException(422, f"CSV exceeds maximum allowed row count ({MAX_SALES_IMPORT_ROWS})")
+        rows.append((line, row))
         try:
-            product = db.get(Product, int(row["product_id"]))
+            product_id = int(row["product_id"])
+            if product_id > 0:
+                product_ids.add(product_id)
+        except (KeyError, ValueError, TypeError):
+            pass  # Report invalid IDs with the other row errors below.
+    products = {}
+    ids = list(product_ids)
+    for offset in range(0, len(ids), 500):
+        for product in db.query(Product).filter(Product.id.in_(ids[offset:offset + 500])).all():
+            products[str(product.id)] = product
+    inserted = 0
+    errors = []
+    for line, row in rows:
+        if line - 1 > MAX_SALES_IMPORT_ROWS:
+            raise HTTPException(422, f"CSV exceeds maximum allowed row count ({MAX_SALES_IMPORT_ROWS})")
+        try:
+            product_id = int(row["product_id"])
+            product = products.get(str(product_id))
             quantity = int(row["quantity_sold"])
             if not product:
                 raise ValueError("Unknown product_id")
@@ -1804,6 +1827,7 @@ async def import_sales(file: UploadFile = File(...), db: Session = Depends(get_d
             if quantity <= 0 or not isfinite(unit_price) or unit_price < 0 or not isfinite(discount) or not 0 <= discount <= 1:
                 raise ValueError("Quantity must be positive, price non-negative, and discount between 0 and 1")
             sale = Sale(
+                business_id=product.business_id,
                 date=date.fromisoformat(row["date"]),
                 product_id=product.id,
                 quantity_sold=quantity,
@@ -1818,8 +1842,8 @@ async def import_sales(file: UploadFile = File(...), db: Session = Depends(get_d
             )
             db.add(sale)
             inserted += 1
-        except (KeyError, ValueError, TypeError) as exc:
-            errors.append({"line": line, "error": str(exc)})
+        except (KeyError, ValueError, TypeError, HTTPException) as exc:
+            errors.append({"line": line, "error": str(exc.detail if isinstance(exc, HTTPException) else exc)})
     audit(db, user, "import", "sales", "csv", {"inserted": inserted, "errors": len(errors)})
     db.commit()
     return {"inserted": inserted, "total_errors": len(errors), "errors": errors[:100]}
@@ -1990,7 +2014,7 @@ def generate_forecasts(
 
     generated = []
     for p in products:
-        generated.extend(forecast_product(db, p, horizon_days=horizon, persist=True))
+        generated.extend(forecast_product(db, p, horizon_days=horizon, persist=True, commit=False))
 
     models = sorted({row.model_name for row in generated})
     total_generated = len(generated)
@@ -2081,11 +2105,12 @@ def what_if(body: WhatIfRequest, db: Session = Depends(get_db), _: User = Depend
     if not product: raise HTTPException(404, "Product not found")
     lead_time = body.lead_time_days if body.lead_time_days is not None else product.lead_time_days
     normal_demand = _forecast_sum_readonly(db, product, max(1, lead_time))
-    demand = round(normal_demand * (1 + body.demand_change_pct / 100))
+    demand_multiplier = (1 + body.demand_change_pct / 100) * (1.15 if body.promotion else 1)
+    demand = round(normal_demand * demand_multiplier)
     current_stock_val = float(product.current_stock or 0)
     order = max(0, demand + (product.safety_stock or 0) - current_stock_val)
     shelf = max(0, (product.expiry_date - date.today()).days) if product.expiry_date else 365
-    shelf_demand = round(_forecast_sum_readonly(db, product, min(30, shelf)) * (1 + body.demand_change_pct / 100)) if shelf > 0 else 0
+    shelf_demand = round(_forecast_sum_readonly(db, product, min(30, shelf)) * demand_multiplier) if shelf > 0 else 0
     waste_units = max(0.0, current_stock_val - shelf_demand)
     return {
         "product": product.name,

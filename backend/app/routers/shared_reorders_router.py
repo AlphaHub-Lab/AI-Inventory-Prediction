@@ -6,6 +6,7 @@ from fastapi import APIRouter, Depends, File, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from ..db import get_db
 from ..dependencies import require_permission
@@ -256,8 +257,8 @@ async def upload_wholesaler(
     set_tenant_context(db, user)
     raw = await read_upload_limited(file)
     ext = validate_receipt_file(file, raw)
-    return process_shared_wholesaler_upload(
-        db,
+    return await run_in_threadpool(
+        process_shared_wholesaler_upload, db,
         user=user,
         filename=file.filename or "delivery",
         ext=ext,

@@ -10,6 +10,7 @@ export interface ModalProps {
   backdropClassName?: string
   children: React.ReactNode
   closeOnBackdrop?: boolean
+  error?: string
 }
 
 const FOCUSABLE_SELECTOR = [
@@ -30,7 +31,8 @@ export default function Modal({
   className,
   backdropClassName,
   children,
-  closeOnBackdrop = true
+  closeOnBackdrop = true,
+  error
 }: ModalProps): JSX.Element | null {
   const generatedId = useId()
   const resolvedTitleId = titleId ?? (title ? generatedId : undefined)
@@ -132,6 +134,7 @@ export default function Modal({
             </button>
           </div>
         )}
+        {error && <div className="error-state" role="alert">{error}</div>}
         {children}
       </div>
     </div>

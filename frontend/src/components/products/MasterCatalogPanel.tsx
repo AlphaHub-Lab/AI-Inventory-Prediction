@@ -22,6 +22,7 @@ export default function MasterCatalogPanel({
   const [masterQuery, setMasterQuery] = useState('')
   const [masterProducts, setMasterProducts] = useState<MasterCatalogItem[]>([])
   const [searchingMaster, setSearchingMaster] = useState(false)
+  const [importError, setImportError] = useState('')
   const [importingProduct, setImportingProduct] = useState<MasterCatalogItem | null>(null)
   const [importSellingPrice, setImportSellingPrice] = useState<number>(100)
   const [importPurchasePrice, setImportPurchasePrice] = useState<number>(75)
@@ -45,10 +46,13 @@ export default function MasterCatalogPanel({
     setSearchingMaster(true)
     onError('')
     try {
-      const res = await api<{ master_products: MasterCatalogItem[] }>(
+      const res = await api<{ master_products: MasterCatalogItem[]; master_catalog_available?: boolean }>(
         `/api/catalog/search?q=${encodeURIComponent(q)}`
       )
       setMasterProducts(res.master_products || [])
+      if (res.master_catalog_available === false) {
+        onError('The master catalog is temporarily unavailable. Please retry your search.')
+      }
     } catch (err) {
       onError(err instanceof Error ? err.message : 'Could not query master catalog')
     } finally {
@@ -59,6 +63,7 @@ export default function MasterCatalogPanel({
   async function executeImport(e: FormEvent) {
     e.preventDefault()
     if (!importingProduct || busy) return
+    setImportError('')
     setBusy(true)
     onError('')
     try {
@@ -77,7 +82,7 @@ export default function MasterCatalogPanel({
       setImportingProduct(null)
       await onImported(importedName)
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Import failed')
+      setImportError(err instanceof Error ? err.message : 'Import failed')
     } finally {
       setBusy(false)
     }
@@ -190,8 +195,9 @@ export default function MasterCatalogPanel({
 
       <Modal
         open={Boolean(importingProduct)}
+        error={importError}
         onClose={() => {
-          if (!busy) setImportingProduct(null)
+          if (!busy) { setImportingProduct(null); setImportError('') }
         }}
         closeOnBackdrop={!busy}
         titleId="import-product-heading"

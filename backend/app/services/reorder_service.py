@@ -988,21 +988,29 @@ def build_shared_overview(db: Session, user: User) -> dict[str, Any]:
     basket_rows = list_active_shared_baskets(db)
     pending = [serialize_shared_basket_row(r) for r in basket_rows if r.status in OPEN_BASKET_STATUSES]
 
-    purchase_rows = (
-        db.scalars(
+    # Aggregate the complete history in SQL; a fixed global limit can hide
+    # older products and makes the average equal to the last purchase.
+    purchase_stats = (
+        db.execute(
+            select(
+                PurchaseItem.product_id,
+                func.count(PurchaseItem.id),
+                func.avg(PurchaseItem.quantity),
+                func.max(PurchaseItem.id),
+            ).group_by(PurchaseItem.product_id)
+        ).all()
+    )
+    counts = {product_id: count for product_id, count, _, _ in purchase_stats}
+    averages = {product_id: float(average or 0) for product_id, _, average, _ in purchase_stats}
+    latest_ids = [latest_id for _, _, _, latest_id in purchase_stats if latest_id is not None]
+    last = {}
+    for offset in range(0, len(latest_ids), 500):
+        items = db.scalars(
             select(PurchaseItem)
             .options(joinedload(PurchaseItem.purchase))
-            .order_by(PurchaseItem.id.desc())
-            .limit(300)
-        )
-        .unique()
-        .all()
-    )
-    counts: dict[int, int] = {}
-    last: dict[int, PurchaseItem] = {}
-    for item in purchase_rows:
-        counts[item.product_id] = counts.get(item.product_id, 0) + 1
-        last.setdefault(item.product_id, item)
+            .where(PurchaseItem.id.in_(latest_ids[offset:offset + 500]))
+        ).all()
+        last.update({item.product_id: item for item in items})
 
     previously, frequently, recently = [], [], []
     for product in products:
@@ -1015,8 +1023,8 @@ def build_shared_overview(db: Session, user: User) -> dict[str, Any]:
             last_order_quantity=float(item.quantity),
             last_order_date=item.purchase.purchase_date.isoformat() if item.purchase else None,
             purchase_id=item.purchase_id,
-            average_order_quantity=float(item.quantity),
-            average_quantity=float(item.quantity),
+            average_order_quantity=averages[product.id],
+            average_quantity=averages[product.id],
         )
         previously.append(row)
         if counts[product.id] >= 3:

@@ -35,7 +35,7 @@ export default function SuggestedReordersTab({
                     <h3 className="font-semibold text-slate-900 text-base">{item.product_name}</h3>
                     <p className="text-xs text-slate-600 mt-0.5">Supplier: {item.supplier_name}</p>
                   </div>
-                  <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-400 border border-amber-200">
+                  <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
                     {item.reason}
                   </span>
                 </div>

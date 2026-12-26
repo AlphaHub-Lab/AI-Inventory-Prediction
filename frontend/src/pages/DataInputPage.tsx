@@ -298,12 +298,12 @@ export default function DataInputPage() {
           manufacturer: editingProduct.manufacturer ?? null,
           prescription_required: Boolean(editingProduct.prescription_required),
           is_weight_based: Boolean(editingProduct.is_weight_based),
-          weight_unit: editingProduct.weight_unit ?? null,
-          default_weight_g: editingProduct.default_weight_g ?? null,
-          weight_increment_g: editingProduct.weight_increment_g ?? null,
-          minimum_weight_g: editingProduct.minimum_weight_g ?? null,
-          maximum_weight_g: editingProduct.maximum_weight_g ?? null,
-          weight_stock_g: editingProduct.weight_stock_g ?? null,
+          weight_unit: editingProduct.is_weight_based ? editingProduct.weight_unit ?? null : null,
+          default_weight_g: editingProduct.is_weight_based ? editingProduct.default_weight_g ?? null : null,
+          weight_increment_g: editingProduct.is_weight_based ? editingProduct.weight_increment_g ?? null : null,
+          minimum_weight_g: editingProduct.is_weight_based ? editingProduct.minimum_weight_g ?? null : null,
+          maximum_weight_g: editingProduct.is_weight_based ? editingProduct.maximum_weight_g ?? null : null,
+          weight_stock_g: editingProduct.is_weight_based ? editingProduct.weight_stock_g ?? null : null,
         })
       })
       setEditingProduct(null)

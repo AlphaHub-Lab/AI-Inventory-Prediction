@@ -58,7 +58,7 @@ export function ExpiredStockTab({ items, busyItem, onAddToReorder }: ExpiredStoc
                     </div>
                   </td>
                   <td className="py-3 px-4">
-                    <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-400 border border-amber-200">
+                    <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
                       {item.expired_quantity || 0} {item.unit || 'units'} expired
                     </span>
                   </td>
