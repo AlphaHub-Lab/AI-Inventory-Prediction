@@ -1,9 +1,23 @@
+import os as _os
+from urllib.parse import urlparse as _urlparse, urlunparse as _urlunparse
+def _require_db_url(_dbname=None):
+    _raw = _os.environ.get("MIGRATION_DATABASE_URL") or _os.environ.get("DATABASE_URL") or ""
+    if not _raw:
+        raise RuntimeError("Set MIGRATION_DATABASE_URL or DATABASE_URL in your environment before running this script.")
+    _raw = _raw.replace("postgresql+psycopg://", "postgresql://").replace("postgresql+psycopg2://", "postgresql://").replace("postgres://", "postgresql://")
+    if _dbname is None:
+        return _raw
+    _p = _urlparse(_raw)
+    return _urlunparse(_p._replace(path="/" + _dbname))
+def _require_base_db_url():
+    _u = _require_db_url("")
+    return _u if _u.endswith("/") else _u + "/"
 import sys
 from pathlib import Path
 from datetime import date, datetime, timedelta
 import uuid
-import psycopg2
-from psycopg2.extras import RealDictCursor
+import psycopg as psycopg2
+from psycopg.rows import dict_row as _dict_row
 
 BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND))
@@ -12,8 +26,8 @@ from app.security import hash_password
 
 # Use pooler connection provided by user, with fallback to direct
 CONNECTION_STRINGS = [
-    "postgresql://postgres.ahgkvgbrwtbrmkoendfd:InventoryDatabase123@aws-0-ap-southeast-2.pooler.supabase.com:5432/postgres",
-    "postgresql://postgres:InventoryDatabase123@db.ahgkvgbrwtbrmkoendfd.supabase.co:5432/postgres"
+    (_require_db_url("postgres")),
+    (_require_db_url("postgres"))
 ]
 
 def get_connection():
@@ -585,7 +599,7 @@ CREATE TABLE IF NOT EXISTS products (
 
 def deploy():
     conn = get_connection()
-    cur = conn.cursor(cursor_factory=RealDictCursor)
+    cur = conn.cursor(row_factory=_dict_row)
 
     print("Deploying DDL schema to postgres...")
     cur.execute(SCHEMA_SQL)
@@ -708,8 +722,8 @@ def deploy():
         unit_ids[row["name"]] = row["id"]
 
     print("Seeding users...")
-    admin_hash = hash_password("Admin123!")
-    owner_hash = hash_password("Owner123!")
+    admin_hash = hash_password(_os.environ["DEMO_ADMIN_PASSWORD"])
+    owner_hash = hash_password(_os.environ["DEMO_OWNER_PASSWORD"])
 
     # 1. Admin Users
     for email, uname in [

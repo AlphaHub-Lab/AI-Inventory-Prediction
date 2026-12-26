@@ -3,6 +3,7 @@ import { Bot, Cpu, RefreshCw, Send, Sparkles, User as UserIcon } from 'lucide-re
 import { api } from '../lib/api'
 
 type Message = {
+  id: string
   role: 'user' | 'assistant'
   content: string
   citations?: { title: string; section: string }[]
@@ -19,9 +20,12 @@ const SUGGESTED_QUESTIONS = [
 ]
 
 export default function ChatPage() {
+  const msgSeqRef = useRef(1)
+  const requestSeqRef = useRef(0)
   const [modelName, setModelName] = useState('Grounded Decision Support')
   const [messages, setMessages] = useState<Message[]>([
     {
+      id: 'msg-0',
       role: 'assistant',
       content:
         'Hi! I am your Stockwise AI decision support assistant. I am connected to live operational inventory databases, demand forecasting models, and policy knowledge retrieval. Ask me about real-time stock levels, demand forecasts, expiry dates, surplus waste risks, purchase orders, suppliers, or what-if scenarios.',
@@ -34,12 +38,16 @@ export default function ChatPage() {
   const [error, setError] = useState('')
   const endRef = useRef<HTMLDivElement>(null)
 
+  const nextMsgId = () => `msg-${msgSeqRef.current++}`
+
   useEffect(() => {
-    api<{ llm_model?: string }>('/api/system/info')
+    const controller = new AbortController()
+    api<{ llm_model?: string }>('/api/system/info', { signal: controller.signal })
       .then(res => {
-        if (res.llm_model) setModelName(res.llm_model)
+        if (!controller.signal.aborted && res.llm_model) setModelName(res.llm_model)
       })
       .catch(() => {})
+    return () => controller.abort()
   }, [])
 
   useEffect(() => {
@@ -56,7 +64,9 @@ export default function ChatPage() {
     const query = value.trim()
     if (!query || busy) return
 
+    const seq = ++requestSeqRef.current
     const userMsg: Message = {
+      id: nextMsgId(),
       role: 'user',
       content: query,
       time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
@@ -77,10 +87,13 @@ export default function ChatPage() {
         body: JSON.stringify({ message: query, conversation_id: conversationId })
       })
 
+      if (seq !== requestSeqRef.current) return
+
       setConversationId(result.conversation_id)
       setMessages(prev => [
         ...prev,
         {
+          id: nextMsgId(),
           role: 'assistant',
           content: result.response,
           citations: result.citations,
@@ -88,9 +101,12 @@ export default function ChatPage() {
         }
       ])
     } catch (e) {
+      if (seq !== requestSeqRef.current) return
       setError(e instanceof Error ? e.message : 'Could not communicate with the AI assistant')
     } finally {
-      setBusy(false)
+      if (seq === requestSeqRef.current) {
+        setBusy(false)
+      }
     }
   }
 
@@ -100,9 +116,12 @@ export default function ChatPage() {
   }
 
   function resetChat() {
+    requestSeqRef.current += 1
+    setBusy(false)
     setConversationId(undefined)
     setMessages([
       {
+        id: nextMsgId(),
         role: 'assistant',
         content:
           'Started a fresh session. How can I assist your inventory operations today?',
@@ -145,7 +164,7 @@ export default function ChatPage() {
         <div className="chat-panel">
           <div className="chat-messages">
             {messages.map((message, i) => (
-              <div key={i} className={`message ${message.role}`}>
+              <div key={message.id ?? `${message.role}-${i}`} className={`message ${message.role}`}>
                 <div className="message-avatar">
                   {message.role === 'assistant' ? <Bot size={18} /> : <UserIcon size={18} />}
                 </div>
@@ -158,7 +177,7 @@ export default function ChatPage() {
                   {message.citations && message.citations.length > 0 && (
                     <div className="citations-block">
                       {message.citations.map((c, idx) => (
-                        <span className="citation" key={idx}>
+                        <span className="citation" key={`${c.title}-${c.section}-${idx}`}>
                           Source: <strong>{c.title}</strong> ({c.section})
                         </span>
                       ))}
@@ -190,6 +209,8 @@ export default function ChatPage() {
 
           <form className="chat-input" onSubmit={submit}>
             <input
+              aria-label="Ask Stockwise AI"
+              maxLength={2000}
               value={text}
               onChange={e => setText(e.target.value)}
               placeholder="Ask about inventory, low stock, demand forecast, expiry risk, reorders..."

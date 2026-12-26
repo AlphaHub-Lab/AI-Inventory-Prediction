@@ -54,6 +54,28 @@ const allLinks: NavLinkItem[] = [
   { key: 'admin', label: 'Administrator Portal', icon: ShieldCheck, adminOnly: true },
 ]
 
+export function canAccessPage(user: User, page: PageKey): boolean {
+  const link = allLinks.find(item => item.key === page)
+  if (!link) return false
+
+  if (user.role === 'admin') {
+    return page === 'dashboard' || page === 'admin' || page === 'settings'
+  }
+
+  if (user.role === 'associate') {
+    if (link.generalAi) return false
+    if (link.adminOnly || link.ownerOnly || page === 'settings') return false
+    if (link.receiptAi) {
+      if (!user.permissions || user.permissions.length === 0) return false
+      return user.permissions.some(p => p.startsWith('receipt.') || p === 'all')
+    }
+    return true
+  }
+
+  // Business Owner sees all business tools, receipt AI, general AI, and associate management
+  return !link.adminOnly
+}
+
 export default function Layout({
   page,
   setPage,
@@ -75,36 +97,16 @@ export default function Layout({
       : 'Associate'
 
   // Determine allowed navigation links strictly according to RBAC
-  const visibleLinks = allLinks.filter(link => {
-    if (user.role === 'admin') {
-      // Admin sees Global overview, Administrator Portal, Settings, or full portal
-      return link.key === 'dashboard' || link.key === 'admin' || link.key === 'settings'
-    }
-
-    if (user.role === 'associate') {
-      // ASSOCIATES MUST NOT SEE GENERAL AI
-      if (link.generalAi) return false
-      // ASSOCIATES CANNOT SEE ADMIN OR OWNER-ONLY USER MANAGEMENT
-      if (link.adminOnly || link.ownerOnly || link.key === 'settings') return false
-
-      // Receipt AI operational exception: allowed if user has receipt permissions
-      if (link.receiptAi) {
-        if (!user.permissions || user.permissions.length === 0) return true
-        return user.permissions.some(p => p.startsWith('receipt.') || p === 'all')
+  const visibleLinks = allLinks
+    .filter(link => canAccessPage(user, link.key))
+    .map(link => {
+      if (user.role === 'admin' && link.key === 'dashboard') {
+        return { ...link, label: 'Global Overview' }
       }
+      return link
+    })
 
-      return true
-    }
-
-    // Business Owner sees all business tools, receipt AI, general AI, and associate management
-    if (link.adminOnly) return false
-    return true
-  }).map(link => {
-    if (user.role === 'admin' && link.key === 'dashboard') {
-      return { ...link, label: 'Global Overview' }
-    }
-    return link
-  })
+  const avatarInitial = (user.full_name || '?').trim().charAt(0).toUpperCase() || '?'
 
   return (
     <div className="app-shell">
@@ -115,11 +117,13 @@ export default function Layout({
             Stockwise <b>AI</b>
           </span>
         </div>
-        <nav>
+        <nav aria-label="Primary navigation">
           {visibleLinks.map(({ key, label, icon: Icon }) => (
             <button
               key={key}
+              type="button"
               title={label}
+              aria-current={page === key ? 'page' : undefined}
               onClick={() => setPage(key)}
               className={page === key ? 'nav-link active' : 'nav-link'}
             >
@@ -129,7 +133,7 @@ export default function Layout({
           ))}
         </nav>
         <div className="sidebar-user">
-          <div className="avatar">{user.full_name ? user.full_name[0] : 'U'}</div>
+          <div className="avatar">{avatarInitial}</div>
           <div>
             <strong>{user.full_name}</strong>
             <small>{roleLabel}</small>
@@ -137,7 +141,7 @@ export default function Layout({
               <small className="sidebar-business">{user.business_name}</small>
             )}
           </div>
-          <button aria-label="Log out" className="icon-button" onClick={onLogout} title="Sign Out">
+          <button type="button" aria-label="Log out" className="icon-button logout-button" onClick={onLogout} title="Sign Out">
             <LogOut size={17} />
           </button>
         </div>

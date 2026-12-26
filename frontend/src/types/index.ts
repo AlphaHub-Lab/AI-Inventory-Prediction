@@ -1,13 +1,58 @@
 export type User = {
-  id: string
+  id: string | number
   email: string
   full_name: string
   role: 'admin' | 'business_owner' | 'associate'
   is_active: boolean
-  business_id?: string | null
+  business_id?: string | number | null
   business_name?: string | null
   business_type?: 'medical' | 'grocery' | 'restaurant' | 'food' | 'stationery' | 'dairy' | 'clothing' | 'others' | string | null
   permissions?: string[]
+}
+
+export type Supplier = {
+  id: string | number
+  name: string
+  contact_name?: string | null
+  email?: string | null
+  phone?: string | null
+  address?: string | null
+  gstin?: string | null
+  lead_time_days?: number
+  min_order_quantity?: number
+  reliability_score?: number
+}
+
+export type Business = {
+  id: string | number
+  name: string
+  business_type?: string
+  is_active?: boolean
+  owner_email?: string
+  phone?: string | null
+  address?: string | null
+  created_at?: string
+}
+
+export type PurchaseOrderItem = {
+  id: string | number
+  product_id: number
+  product_name: string
+  quantity: number
+  received_quantity: number
+  unit_price: number
+}
+
+export type PurchaseOrder = {
+  id: string | number
+  po_number?: string
+  supplier_id?: string | number | null
+  supplier_name?: string
+  status: string
+  total_amount?: number
+  created_at?: string
+  expected_delivery?: string | null
+  items?: PurchaseOrderItem[]
 }
 
 export type InventoryBatch = {
@@ -36,7 +81,7 @@ export type Product = {
   supplier_name?: string
   price: number
   selling_price?: number
-  purchase_price?: number
+  purchase_price?: number | null
   mrp?: number | null
   current_stock: number
   minimum_stock?: number
@@ -111,6 +156,7 @@ export type ReceiptImport = {
   file_name: string
   uploaded_by: string
   supplier_name?: string | null
+  supplier_gstin?: string | null
   invoice_number?: string | null
   invoice_date?: string | null
   processing_status: 'uploaded' | 'processing' | 'extracted' | 'review_required' | 'partially_reviewed' | 'confirmed' | 'imported' | 'failed'
@@ -262,7 +308,7 @@ export type ReorderOverview = {
   suggested_reorders: ReorderItem[]
   pending_reorders: PendingReorderItem[]
   completed_reorders: {
-    id: number
+    id: string | number
     po_number: string
     supplier_id?: string
     supplier_name: string
@@ -316,6 +362,7 @@ export type WholesalerDocResponse = {
   file_hash?: string
   duplicate_delivery_warning?: string | null
   supplier_name: string
+  supplier_gstin?: string | null
   invoice_number: string
   invoice_date: string
   subtotal: number
@@ -334,12 +381,12 @@ export type WholesalerDocResponse = {
 }
 
 export type AssociateUser = {
-  id: string
+  id: string | number
   full_name: string
   email: string
   is_active: boolean
   role: string
-  business_id: string
+  business_id: string | number
   created_at?: string | null
   permissions: string[]
 }

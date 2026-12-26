@@ -1,15 +1,102 @@
 from datetime import date, timedelta
 from functools import lru_cache
+import importlib.util
 import math
 import os
 from pathlib import Path
+from typing import Any
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from ..config import get_settings
 from ..models import Forecast, Product, Sale
-from .forecast_model import load_model_bundle, predict_sku_day
+from .forecast_model import get_forecast_artifact_status, load_model_bundle, predict_sku_day
+
+
+def _hf_model_cached(model_id: str) -> bool:
+    project_cache = Path(__file__).resolve().parents[3] / ".hf_cache"
+    hf_home = Path(os.environ.get("HF_HOME", str(project_cache)))
+    snapshots = hf_home / "hub" / f"models--{model_id.replace('/', '--')}" / "snapshots"
+    try:
+        return any(entry.is_dir() and any(entry.iterdir()) for entry in snapshots.iterdir())
+    except OSError:
+        return False
+
+
+def get_forecast_engine_status() -> dict[str, Any]:
+    settings = get_settings()
+    requested = settings.forecast_engine.strip().lower()
+
+    if requested in {"xgboost", "auto"}:
+        artifact = get_forecast_artifact_status()
+        deps_ok = bool(artifact["ml_dependencies_available"])
+        artifact_ok = bool(artifact["artifact_present"])
+        if deps_ok and artifact_ok:
+            return {
+                "requested_engine": requested,
+                "active_engine": "xgboost",
+                "fallback_active": False,
+                "fallback_reason": None,
+                "ml_dependencies_available": True,
+                "artifact_present": True,
+            }
+        reasons: list[str] = []
+        if artifact["missing_dependencies"]:
+            reasons.append(f"Missing ML dependencies: {', '.join(artifact['missing_dependencies'])}")
+        if not artifact_ok:
+            reasons.append(f"Forecast artifact not found at {artifact['artifact_path']}")
+        return {
+            "requested_engine": requested,
+            "active_engine": "seasonal_baseline",
+            "fallback_active": True,
+            "fallback_reason": "; ".join(reasons) if reasons else "XGBoost forecast model unavailable",
+            "ml_dependencies_available": deps_ok,
+            "artifact_present": artifact_ok,
+        }
+
+    if requested == "chronos2":
+        missing = [pkg for pkg in ("chronos", "pandas") if importlib.util.find_spec(pkg) is None]
+        deps_ok = not missing
+        artifact_ok = _hf_model_cached(settings.chronos_model_id)
+        return {
+            "requested_engine": requested,
+            "active_engine": "chronos2" if deps_ok else "unavailable",
+            "fallback_active": False,
+            "fallback_reason": (
+                None
+                if deps_ok
+                else f"Missing optional Chronos-2 dependencies ({', '.join(missing)}); install ml/requirements-chronos.txt"
+            ),
+            "ml_dependencies_available": deps_ok,
+            "artifact_present": artifact_ok,
+        }
+
+    if requested in {"timesfm25", "timesfm-2.5"}:
+        missing = [pkg for pkg in ("timesfm", "numpy") if importlib.util.find_spec(pkg) is None]
+        deps_ok = not missing
+        artifact_ok = _hf_model_cached(settings.timesfm_model_id)
+        return {
+            "requested_engine": requested,
+            "active_engine": "timesfm25" if deps_ok else "unavailable",
+            "fallback_active": False,
+            "fallback_reason": (
+                None
+                if deps_ok
+                else f"Missing optional TimesFM 2.5 dependencies ({', '.join(missing)}); install ml/requirements-timesfm.txt"
+            ),
+            "ml_dependencies_available": deps_ok,
+            "artifact_present": artifact_ok,
+        }
+
+    return {
+        "requested_engine": requested,
+        "active_engine": "unavailable",
+        "fallback_active": False,
+        "fallback_reason": f"Unsupported FORECAST_ENGINE '{requested}'",
+        "ml_dependencies_available": False,
+        "artifact_present": False,
+    }
 
 
 @lru_cache(maxsize=1)
@@ -203,7 +290,13 @@ def _trained_product_forecast(db: Session, product: Product, horizon_days: int):
     return generated, bundle["model_name"], bundle["version"]
 
 
-def forecast_product(db: Session, product: Product, horizon_days: int = 7, persist: bool = True) -> list[Forecast]:
+def forecast_product(
+    db: Session,
+    product: Product,
+    horizon_days: int = 7,
+    persist: bool = True,
+    commit: bool = True,
+) -> list[Forecast]:
     engine = get_settings().forecast_engine
     if engine == "chronos2":
         trained = _chronos_product_forecast(db, product, horizon_days)
@@ -231,6 +324,20 @@ def forecast_product(db: Session, product: Product, horizon_days: int = 7, persi
             weekend_factor = 1.12 if target.weekday() in (5, 6) else 0.96
             predictions.append((target, max(0.0, round(velocity * weekend_factor, 2)), "seasonal_baseline", "v1"))
 
+    if not persist:
+        return [
+            Forecast(
+                business_id=product.business_id,
+                product_id=product.id,
+                forecast_date=target,
+                predicted_quantity=round(predicted, 2),
+                model_name=model_name,
+                model_version=version,
+                horizon_days=horizon_days,
+            )
+            for target, predicted, model_name, version in predictions
+        ]
+
     dates = [target for target, _, _, _ in predictions]
     existing_rows = db.query(Forecast).filter(
         Forecast.product_id == product.id,
@@ -257,19 +364,24 @@ def forecast_product(db: Session, product: Product, horizon_days: int = 7, persi
                 model_version=version,
                 horizon_days=horizon_days,
             )
-            if persist:
-                db.add(row)
+            db.add(row)
         else:
             row.predicted_quantity = round(predicted, 2)
             row.horizon_days = horizon_days
         generated.append(row)
-    if persist:
+    if commit:
         db.commit()
         for row in generated:
             db.refresh(row)
     return generated
 
 
-def forecast_sum(db: Session, product: Product, days: int) -> int:
-    rows = forecast_product(db, product, max(days, 1))
+def forecast_sum(
+    db: Session,
+    product: Product,
+    days: int,
+    persist: bool = True,
+    commit: bool = True,
+) -> int:
+    rows = forecast_product(db, product, max(days, 1), persist=persist, commit=commit)
     return int(math.ceil(sum(row.predicted_quantity for row in rows[:days])))

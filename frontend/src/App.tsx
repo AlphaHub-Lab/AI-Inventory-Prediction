@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from 'react'
-import Layout, { type PageKey } from './components/Layout'
-import { api, clearSession } from './lib/api'
+import Layout, { canAccessPage, type PageKey } from './components/Layout'
+import { api, clearSession, type ApiError } from './lib/api'
 import type { User } from './types'
 import LoginPage from './pages/LoginPage'
 const DashboardPage = lazy(() => import('./pages/DashboardPage'))
@@ -30,10 +30,12 @@ function App() {
     return VALID_PAGES.includes(hash) ? hash : 'dashboard'
   })
   const [checking, setChecking] = useState(true)
+  const [bootError, setBootError] = useState('')
 
   const setPage = (newPage: PageKey) => {
-    setPageState(newPage)
-    window.location.hash = newPage
+    const target = user && !canAccessPage(user, newPage) ? 'dashboard' : newPage
+    setPageState(target)
+    window.location.hash = target
   }
 
   useEffect(() => {
@@ -48,36 +50,73 @@ function App() {
   }, [])
 
   useEffect(() => {
-    const onSessionExpired = () => setUser(null)
+    const onSessionExpired = () => {
+      sessionStorage.removeItem('inventory_checkout_cart')
+      setUser(null)
+    }
     window.addEventListener('session-expired', onSessionExpired)
     return () => window.removeEventListener('session-expired', onSessionExpired)
   }, [])
 
   useEffect(() => {
+    const controller = new AbortController()
     // Real-time cookie session authentication check on startup
-    api<User>('/api/auth/me')
-      .then(setUser)
-      .catch(() => {
+    api<User>('/api/auth/me', { signal: controller.signal })
+      .then(profile => {
+        setBootError('')
+        setUser(profile)
+      })
+      .catch((err: unknown) => {
+        if (controller.signal.aborted) return
         clearSession()
         setUser(null)
+        const status = (err as ApiError | undefined)?.status
+        if (status !== 401) {
+          setBootError(err instanceof Error ? err.message : 'Unable to reach the server to verify your session.')
+        }
       })
-      .finally(() => setChecking(false))
+      .finally(() => {
+        if (!controller.signal.aborted) setChecking(false)
+      })
+    return () => controller.abort()
   }, [])
+
+  useEffect(() => {
+    if (!user) return
+    if (!canAccessPage(user, page)) {
+      setPageState('dashboard')
+      if (window.location.hash !== '#dashboard') {
+        window.location.hash = 'dashboard'
+      }
+    }
+  }, [user, page])
 
   const logout = () => {
     void api('/api/auth/logout', { method: 'POST' }).catch(() => {})
     clearSession()
     sessionStorage.removeItem('inventory_checkout_cart')
+    setBootError('')
     setUser(null)
-    setPage('dashboard')
+    setPageState('dashboard')
+    window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`)
   }
 
   if (checking) return <LoadingState className="boot-screen" label="Connecting securely to Stockwise AI…" />
-  if (!user) return <LoginPage onLogin={setUser}/>
+  if (!user) {
+    return (
+      <>
+        {bootError && (
+          <div className="error-state" role="alert" style={{ margin: '12px 16px 0', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+            <span>{bootError}</span>
+            <button type="button" className="text-action" onClick={() => setBootError('')}>Dismiss</button>
+          </div>
+        )}
+        <LoginPage onLogin={loggedIn => { setBootError(''); setUser(loggedIn) }}/>
+      </>
+    )
+  }
 
-  const activePage = user.role === 'admin'
-    ? (page === 'admin' || page === 'settings' ? page : 'dashboard')
-    : (page === 'admin' ? 'dashboard' : page)
+  const activePage: PageKey = canAccessPage(user, page) ? page : 'dashboard'
   let view: React.ReactNode
   if (activePage === 'dashboard' && user.role === 'admin') view = <AdminDashboardPage onNavigate={setPage}/>
   else if (activePage === 'dashboard') view = <DashboardPage onNavigate={setPage}/>
@@ -92,7 +131,7 @@ function App() {
 
   return (
     <Layout page={activePage} setPage={setPage} user={user} onLogout={logout}>
-      <ErrorBoundary>
+      <ErrorBoundary key={activePage}>
         <Suspense fallback={<LoadingState label="Loading workspace…" />}>
           {view}
         </Suspense>

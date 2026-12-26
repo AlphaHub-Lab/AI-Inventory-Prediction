@@ -283,6 +283,8 @@ function createMenu() {
       { label: `About ${APP_NAME}`, click: () => dialog.showMessageBox(mainWindow || setupWindow, { title: `About ${APP_NAME}`, message: APP_NAME, detail: `Version ${app.getVersion()}\nInventory forecasting and operations desktop app.` }) },
     ] },
   ]
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template))
+}
 
 async function openDatabaseSetup() {
   await stopBackend()
@@ -291,8 +293,6 @@ async function openDatabaseSetup() {
   if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close()
   if (!setupWindow || setupWindow.isDestroyed()) createSetupWindow()
   setupWindow.focus()
-}
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template))
 }
 
 async function checkForUpdates() {

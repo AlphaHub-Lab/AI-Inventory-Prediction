@@ -1,11 +1,13 @@
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 from io import StringIO
 import csv
+import hashlib
+import hmac
 import logging
+import os
 import re
 import secrets
-import hashlib
 import smtplib
 import uuid
 from email.message import EmailMessage
@@ -13,31 +15,111 @@ from math import ceil, isfinite
 from decimal import Decimal, ROUND_HALF_UP
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
-from sqlalchemy import case, func, or_, select, text, update
+from sqlalchemy import String, case, cast, func, or_, select, text, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
+from ..config import cookie_params, get_settings, is_production_env
 from ..db import Base, engine, get_db
-from ..dependencies import get_current_user, oauth2_scheme, require_permission, require_roles
+from ..dependencies import get_current_user, require_permission, require_roles
 from ..models import (AuditLog, AuthSession, Business, Category, ChatbotConversation, ChatbotMessage, CheckoutItem, CheckoutTransaction, DatabaseRegistry, ExpiryAlert, Forecast, InventoryBatch, InventoryTransaction, OwnerEmailVerification,
                       KnowledgeChunk, KnowledgeDocument, ModelRun, Product, PurchaseOrder, PurchaseOrderItem, ReorderRecommendation,
                       Sale, Supplier, User, UserPermission, WastePrediction)
-from ..schemas import (AdminUserUpdate, BatchInput, BulkBatchInput, BusinessCreate, BusinessStatusUpdate, OwnerEmailCodeRequest, OwnerEmailCodeVerify, CategoryInput, ChatRequest, CheckoutInput, ConvertReordersInput, ForecastRequest, LoginRequest, PermissionUpdate, POItemInput, POReceiveInput, ProductInput, PurchaseOrderInput,
-                       ReorderAction, SaleInput, StatusUpdate, StockAdjustment, SupplierInput, TokenResponse, UserCreate, UserRead, WeightStockAdjustment,
+from ..schemas import (AdminUserUpdate, BatchInput, BulkBatchInput, BusinessCreate, BusinessStatusUpdate, OwnerEmailCodeRequest, OwnerEmailCodeVerify, CategoryInput, ChatRequest, CheckoutInput, ConvertReordersInput, ForecastRequest, KnowledgeInput, LoginRequest, PermissionUpdate, POReceiveInput, ProductInput, PurchaseOrderInput,
+                       RefreshRequest, ReorderAction, SaleInput, StatusUpdate, StockAdjustment, SupplierInput, TokenResponse, UserCreate, UserRead, WeightStockAdjustment,
                        WhatIfRequest)
-from ..security import create_token, hash_password, verify_password
+from ..security import create_token, decode_token, hash_password, verify_password
 from ..services.chatbot import answer as chatbot_answer
-from ..services.forecasting import forecast_product, forecast_sum
+from ..services.forecasting import forecast_product, get_forecast_engine_status
 from ..services.forecast_monitoring import summarize_forecast_accuracy
 from ..services.inventory_movements import record_inventory_movement
-from ..services.operations import build_reorder, refresh_operational_insights
+from ..services.operations import refresh_operational_insights
 from ..rate_limit import limiter
 
 api = APIRouter(prefix="/api")
 logger = logging.getLogger(__name__)
 
+MAX_SALES_IMPORT_BYTES = 10 * 1024 * 1024
+MAX_SALES_IMPORT_ROWS = 50_000
+VALID_REORDER_STATUSES = {"draft", "approved", "rejected"}
+PO_STATUS_TRANSITIONS: dict[str, set[str]] = {
+    "draft": {"approved", "cancelled"},
+    "approved": {"ordered", "cancelled"},
+    "ordered": {"cancelled"},
+    "partially_received": set(),
+    "received": set(),
+    "cancelled": set(),
+}
+
+
+def _utcnow() -> datetime:
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _csv_safe(value: Any) -> Any:
+    if isinstance(value, str) and value and value[0] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+def _parse_id(db: Session, value: Any, label: str = "identifier") -> Any:
+    raw = str(value).strip()
+    if not raw:
+        raise HTTPException(400, f"Invalid {label}")
+    if db.get_bind().dialect.name == "postgresql":
+        try:
+            return str(uuid.UUID(raw))
+        except ValueError as exc:
+            raise HTTPException(400, f"Invalid {label} format") from exc
+    return raw
+
+
+def _user_permissions(db: Session, user: User) -> list[str]:
+    if user.role != "associate":
+        return []
+    return [
+        perm
+        for (perm,) in db.query(UserPermission.permission)
+        .filter(UserPermission.user_id == user.id)
+        .order_by(UserPermission.permission)
+        .all()
+    ]
+
+
+def _user_payload(db: Session, user: User) -> dict[str, Any]:
+    return {
+        "id": user.id,
+        "email": user.email,
+        "full_name": user.full_name,
+        "role": user.role,
+        "is_active": user.is_active,
+        "business_id": user.business_id,
+        "business_name": user.business_name,
+        "business_type": user.business_type,
+        "permissions": _user_permissions(db, user),
+    }
+
+
+def _forecast_sum_readonly(db: Session, product: Product, days: int) -> int:
+    span = max(days, 1)
+    rows = forecast_product(db, product, span, persist=False)
+    return int(ceil(sum(float(row.predicted_quantity) for row in rows[:days])))
+
+
+def _low_stock_filters():
+    return (
+        Product.is_weight_based.is_(False),
+        Product.reorder_point > 0,
+        Product.current_stock * 5 < Product.reorder_point,
+    )
+
 
 def owner_code_hash(code: str) -> str:
-    from ..config import get_settings
-    return hashlib.sha256(f"{get_settings().secret_key}:{code}".encode()).hexdigest()
+    secret_key = get_settings().secret_key
+    return hmac.new(secret_key.encode("utf-8"), code.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 def audit(db: Session, user: User | None, action: str, entity: str, entity_id: int | str, payload: dict | None = None) -> None:
@@ -91,144 +173,138 @@ def parse_csv_flag(value: str | None) -> bool:
 @api.post("/auth/login", response_model=TokenResponse, tags=["auth"])
 @limiter.limit("15/minute")
 def login(request: Request, body: LoginRequest, response: Response, db: Session = Depends(get_db)):
-    db.info["auth_email"] = body.email
-    user = db.query(User).options(joinedload(User.business)).filter(User.email == body.email).first()
+    email = str(body.email).strip().lower()
+    db.info["auth_email"] = email
+    user = db.query(User).options(joinedload(User.business)).filter(func.lower(User.email) == email).first()
     if not user or not user.is_active or not verify_password(body.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Incorrect email or password")
+    if user.role != "admin" and (not user.business or not user.business.is_active):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Your business workspace is inactive or missing")
     db.info["auth_email"] = user.email
     if user.role == "admin":
         db.info["super_admin"] = True
     elif user.business_id is not None:
         db.info["business_id"] = user.business_id
-    from ..config import get_settings
     settings = get_settings()
     session_id = secrets.token_urlsafe(32)
-    db.add(AuthSession(id=session_id, user_id=user.id, expires_at=datetime.utcnow() + timedelta(days=settings.refresh_token_days)))
+    db.add(AuthSession(id=session_id, user_id=user.id, expires_at=_utcnow() + timedelta(days=settings.refresh_token_days)))
     db.commit()
 
     access_token = create_token(user.email, user.role, session_id)
     refresh_token = create_token(user.email, user.role, session_id, "refresh")
 
-    # Detect production environment for secure cookie settings
-    import os
-    is_production = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV") or settings.environment.lower() in ("production", "prod"))
-    cookie_secure = is_production
-    cookie_samesite: str = "none" if is_production else "lax"
+    is_prod = is_production_env(settings)
+    cparams = cookie_params(is_prod)
+    access_max_age = settings.access_token_minutes * 60
+    refresh_max_age = settings.refresh_token_days * 86400
+    response.set_cookie(key="access_token", value=access_token, max_age=access_max_age, **cparams)
+    response.set_cookie(key="session_token", value=access_token, max_age=access_max_age, **cparams)
+    response.set_cookie(key="refresh_token", value=refresh_token, max_age=refresh_max_age, **cparams)
 
-    # Set real-time HTTP-only cookies (zero localStorage required)
-    cookie_max_age = settings.refresh_token_days * 86400
-    access_cookie_max_age = settings.access_token_minutes * 60
-    response.set_cookie(
-        key="access_token",
-        value=access_token,
-        httponly=True,
-        samesite=cookie_samesite,
-        max_age=access_cookie_max_age,
-        secure=cookie_secure,
-        path="/"
-    )
-    response.set_cookie(
-        key="session_token",
-        value=access_token,
-        httponly=True,
-        samesite=cookie_samesite,
-        max_age=access_cookie_max_age,
-        secure=cookie_secure,
-        path="/"
-    )
-    response.set_cookie(
-        key="refresh_token",
-        value=refresh_token,
-        httponly=True,
-        samesite=cookie_samesite,
-        max_age=cookie_max_age,
-        secure=cookie_secure,
-        path="/"
-    )
-
-    return {"access_token": access_token, "refresh_token": refresh_token, "user": user}
-
+    return {"access_token": access_token, "refresh_token": refresh_token, "user": _user_payload(db, user)}
 
 
 @api.post("/auth/refresh", tags=["auth"])
-def refresh_token(request: Request, response: Response, refresh_token: str | None = Query(default=None), db: Session = Depends(get_db)):
-    from jose import JWTError, jwt
-    from ..config import get_settings
-    from ..security import ALGORITHM
-    refresh_token = refresh_token or request.cookies.get("refresh_token")
-    if not refresh_token:
+def refresh_token(request: Request, response: Response, body: RefreshRequest | None = None, db: Session = Depends(get_db)):
+    settings = get_settings()
+    raw_refresh = (body.refresh_token if body and body.refresh_token else None) or request.cookies.get("refresh_token")
+    if not raw_refresh:
         raise HTTPException(401, "Invalid refresh token")
     try:
-        payload = jwt.decode(refresh_token, get_settings().secret_key, algorithms=[ALGORITHM])
-        if payload.get("type") != "refresh" or not payload.get("sid"):
+        payload = decode_token(raw_refresh, settings.secret_key)
+        if payload.get("type") != "refresh" or not payload.get("sid") or not payload.get("sub"):
             raise ValueError
-        db.info["auth_email"] = payload.get("sub") or ""
-        user = db.query(User).options(joinedload(User.business)).filter_by(email=payload.get("sub"), is_active=True).first()
+        email = str(payload.get("sub")).strip().lower()
+        db.info["auth_email"] = email
+        user = db.query(User).options(joinedload(User.business)).filter(func.lower(User.email) == email, User.is_active.is_(True)).first()
         if not user:
             raise ValueError
+        if user.role != "admin" and (not user.business or not user.business.is_active):
+            raise ValueError
+        db.info["auth_email"] = user.email
         if user.role == "admin":
             db.info["super_admin"] = True
         elif user.business_id is not None:
             db.info["business_id"] = user.business_id
-        session = db.query(AuthSession).filter_by(id=payload["sid"], user_id=user.id, revoked_at=None).first()
-        if not session or session.expires_at <= datetime.utcnow():
+        session = (
+            db.query(AuthSession)
+            .filter_by(id=payload["sid"], user_id=user.id, revoked_at=None)
+            .with_for_update()
+            .first()
+        )
+        now = _utcnow()
+        if not session or session.expires_at <= now:
             raise ValueError
-        session.expires_at = datetime.utcnow() + timedelta(days=get_settings().refresh_token_days)
+        # Rotate refresh session atomically so the previous token cannot be replayed.
+        session.revoked_at = now
+        new_session_id = secrets.token_urlsafe(32)
+        db.add(AuthSession(
+            id=new_session_id,
+            user_id=user.id,
+            expires_at=now + timedelta(days=settings.refresh_token_days),
+        ))
         db.commit()
     except Exception:
+        db.rollback()
         raise HTTPException(401, "Invalid refresh token")
-    access_token = create_token(user.email, user.role, session.id)
-    refresh_token = create_token(user.email, user.role, session.id, "refresh")
-    import os
-    is_production = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV") or settings.environment.lower() in ("production", "prod"))
-    cookie_secure = is_production
-    cookie_samesite: str = "none" if is_production else "lax"
-    cookie_max_age = settings.refresh_token_days * 86400
-    access_cookie_max_age = settings.access_token_minutes * 60
-
+    access_token = create_token(user.email, user.role, new_session_id)
+    rotated_refresh = create_token(user.email, user.role, new_session_id, "refresh")
+    is_prod = is_production_env(settings)
+    cparams = cookie_params(is_prod)
+    access_max_age = settings.access_token_minutes * 60
+    refresh_max_age = settings.refresh_token_days * 86400
     for cookie_name in ("access_token", "session_token"):
-        response.set_cookie(cookie_name, access_token, httponly=True, samesite=cookie_samesite, max_age=access_cookie_max_age, secure=cookie_secure, path="/")
-    response.set_cookie("refresh_token", refresh_token, httponly=True, samesite=cookie_samesite, max_age=cookie_max_age, secure=cookie_secure, path="/")
-    return {"access_token": access_token, "refresh_token": refresh_token, "token_type": "bearer"}
+        response.set_cookie(cookie_name, access_token, max_age=access_max_age, **cparams)
+    response.set_cookie("refresh_token", rotated_refresh, max_age=refresh_max_age, **cparams)
+    return {"access_token": access_token, "refresh_token": rotated_refresh, "token_type": "bearer"}
 
 
 @api.post("/auth/logout", tags=["auth"])
 def logout(response: Response, request: Request, db: Session = Depends(get_db)):
-    response.delete_cookie(key="access_token", path="/")
-    response.delete_cookie(key="session_token", path="/")
-    response.delete_cookie(key="refresh_token", path="/")
+    settings = get_settings()
+    is_prod = is_production_env(settings)
+    cparams = cookie_params(is_prod)
+    for cookie_name in ("access_token", "session_token", "refresh_token"):
+        response.delete_cookie(key=cookie_name, **cparams)
 
-    # Revoke session in auth_sessions and sessions table
-    token = request.cookies.get("access_token") or request.cookies.get("session_token")
+    candidates = []
     auth_header = request.headers.get("Authorization")
-    if auth_header and auth_header.startswith("Bearer "):
-        token = auth_header.replace("Bearer ", "").strip()
+    if auth_header and auth_header.lower().startswith("bearer "):
+        candidates.append(auth_header[7:].strip())
+    for cookie_name in ("access_token", "session_token", "refresh_token"):
+        cookie_val = request.cookies.get(cookie_name)
+        if cookie_val:
+            candidates.append(cookie_val)
 
-    if token:
+    session_ids: set[str] = set()
+    for tok in candidates:
         try:
-            from jose import jwt
-            from ..config import get_settings
-            from ..security import ALGORITHM
-            payload = jwt.decode(token, get_settings().secret_key, algorithms=[ALGORITHM])
-            session = db.query(AuthSession).filter_by(id=payload.get("sid")).first()
-            if session:
-                session.revoked_at = datetime.utcnow()
-                db.commit()
+            payload = decode_token(tok, settings.secret_key, verify_exp=False)
+            sid = payload.get("sid")
+            sub = payload.get("sub")
+            if sid and sub:
+                db.info["auth_email"] = str(sub).strip().lower()
+                session_ids.add(str(sid))
         except Exception:
-            pass
+            continue
 
+    if session_ids:
         try:
-            db.execute(text("UPDATE sessions SET is_active = false WHERE token = :tok"), {"tok": token[:255]})
+            db.query(AuthSession).filter(
+                AuthSession.id.in_(session_ids),
+                AuthSession.revoked_at.is_(None),
+            ).update({AuthSession.revoked_at: _utcnow()}, synchronize_session=False)
             db.commit()
         except Exception:
-            pass
+            db.rollback()
+            logger.warning("Failed to revoke auth session on logout", exc_info=True)
 
     return {"message": "Logged out successfully"}
 
 
 @api.get("/auth/me", response_model=UserRead, tags=["auth"])
-def me(user: User = Depends(get_current_user)):
-    return user
+def me(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return _user_payload(db, user)
 
 
 @api.get("/users", tags=["users"])
@@ -249,7 +325,7 @@ def list_users(db: Session = Depends(get_db), actor: User = Depends(get_current_
 @api.post("/users", status_code=201, tags=["users"])
 def create_user(body: UserCreate, db: Session = Depends(get_db), user: User = Depends(get_current_user)):
     if user.role == "admin":
-        business_id = body.business_id
+        business_id = _parse_id(db, body.business_id, "business_id") if body.business_id is not None else None
         business = db.get(Business, business_id) if business_id else None
         if body.role != "admin" and (not business or not business.is_active):
             raise HTTPException(422, "Choose an active business for this account")
@@ -259,10 +335,17 @@ def create_user(body: UserCreate, db: Session = Depends(get_db), user: User = De
             raise HTTPException(422, "Create a business and its owner through the business workspace")
     else:
         raise HTTPException(403, "Only an administrator can create user accounts")
-    if db.query(User).filter_by(email=body.email).first():
+    email = str(body.email).strip().lower()
+    if db.query(User).filter(func.lower(User.email) == email).first():
         raise HTTPException(409, "Email already exists")
-    created = User(email=body.email, full_name=body.full_name, password_hash=hash_password(body.password), role=body.role, business_id=business_id)
-    db.add(created); db.flush(); audit(db, user, "create", "user", created.id); db.commit()
+    created = User(email=email, full_name=body.full_name, password_hash=hash_password(body.password), role=body.role, business_id=business_id)
+    db.add(created)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "Email already exists") from exc
+    audit(db, user, "create", "user", created.id); db.commit()
     return {"id": created.id, "email": created.email, "full_name": created.full_name, "role": created.role, "is_active": created.is_active, "business_id": created.business_id, "business_name": created.business_name}
 
 
@@ -276,7 +359,8 @@ ASSOCIATE_PERMISSIONS = {
 
 @api.put("/users/{user_id}/permissions", tags=["users"])
 def set_associate_permissions(user_id: Any, body: PermissionUpdate, db: Session = Depends(get_db), owner: User = Depends(require_roles("business_owner"))):
-    target = db.query(User).filter(User.id == user_id, User.business_id == owner.business_id, User.role == "associate").first()
+    parsed_user_id = _parse_id(db, user_id, "user_id")
+    target = db.query(User).filter(User.id == parsed_user_id, User.business_id == owner.business_id, User.role == "associate").first()
     if not target:
         raise HTTPException(404, "Associate not found in your business")
     requested = set(body.permissions)
@@ -292,12 +376,14 @@ def set_associate_permissions(user_id: Any, body: PermissionUpdate, db: Session 
 
 @api.put("/admin/users/{user_id}", tags=["administrator"])
 def update_admin_user(user_id: Any, body: AdminUserUpdate, db: Session = Depends(get_db), actor: User = Depends(require_roles("admin"))):
-    target = db.get(User, user_id)
+    parsed_user_id = _parse_id(db, user_id, "user_id")
+    target = db.get(User, parsed_user_id)
     if not target:
         raise HTTPException(404, "User not found")
     if target.id == actor.id and (body.role != "admin" or not body.is_active):
         raise HTTPException(409, "You cannot remove your own administrator access")
-    next_business_id = None if body.role == "admin" else (body.business_id if body.business_id is not None else target.business_id)
+    requested_business_id = _parse_id(db, body.business_id, "business_id") if body.business_id is not None else None
+    next_business_id = None if body.role == "admin" else (requested_business_id if requested_business_id is not None else target.business_id)
     next_business = db.get(Business, next_business_id) if next_business_id else None
     if body.role != "admin" and (not next_business or not next_business.is_active):
         raise HTTPException(422, "Choose an active business for this account")
@@ -346,6 +432,7 @@ def admin_overview(db: Session = Depends(get_db), _: User = Depends(require_role
         rows = db.execute(count_sql).fetchall()
         counts = {r[0]: r[1] for r in rows}
     except Exception:
+        db.rollback()
         counts = {
             "businesses": db.query(Business).count(),
             "accounts": db.query(User).count(),
@@ -396,8 +483,10 @@ def admin_dashboard(
     start = start or (end - timedelta(days=30))
     if start > end:
         raise HTTPException(422, "Start date must be before end date")
-    if business_id is not None and not db.get(Business, business_id):
-        raise HTTPException(404, "Business workspace not found")
+    if business_id is not None:
+        business_id = _parse_id(db, business_id, "business_id")
+        if not db.get(Business, business_id):
+            raise HTTPException(404, "Business workspace not found")
 
     products_query = db.query(Product).filter(Product.status == "active")
     if business_id is not None:
@@ -466,7 +555,7 @@ def admin_dashboard(
         })
 
     return {
-        "last_updated": datetime.utcnow(), "range": {"start": start, "end": end},
+        "last_updated": _utcnow(), "range": {"start": start, "end": end},
         "selected_business_id": business_id, "selected_category": category,
         "businesses": [{"id": b.id, "name": b.name, "is_active": b.is_active} for b in business_rows],
         "categories": [row[0] for row in db.query(Category.name).distinct().order_by(Category.name).all()],
@@ -503,37 +592,45 @@ def admin_businesses(db: Session = Depends(get_db), _: User = Depends(require_ro
 
 @api.post("/admin/businesses", status_code=201, tags=["administrator"])
 def create_business(body: BusinessCreate, db: Session = Depends(get_db), actor: User = Depends(require_roles("admin"))):
-    if db.query(User).filter_by(email=body.owner_email).first():
+    owner_email = str(body.owner_email).strip().lower()
+    owner_personal_email = str(body.owner_personal_email).strip().lower()
+    if db.query(User).filter(func.lower(User.email) == owner_email).first():
         raise HTTPException(409, "An account with this owner email already exists")
 
     from ..database_manager import is_single_database_mode, master_database_name_for, provision_new_business_database
     shared_topology = is_single_database_mode()
-    
-    from ..config import get_settings
+
     settings = get_settings()
+    is_prod = is_production_env(settings)
     smtp_configured = bool(settings.smtp_host and settings.smtp_username and settings.smtp_password and settings.smtp_from_email)
 
     verification = None
     if body.email_verification_code:
-        verification = db.query(OwnerEmailVerification).filter(
-            func.lower(OwnerEmailVerification.email) == body.owner_personal_email.lower(),
-            OwnerEmailVerification.code_hash == owner_code_hash(body.email_verification_code),
-            OwnerEmailVerification.verified_at.is_not(None), OwnerEmailVerification.consumed_at.is_(None),
-            OwnerEmailVerification.expires_at > datetime.utcnow(),
-        ).order_by(OwnerEmailVerification.id.desc()).with_for_update().first()
+        expected_hash = owner_code_hash(body.email_verification_code.strip())
+        candidates = db.query(OwnerEmailVerification).filter(
+            func.lower(OwnerEmailVerification.email) == owner_personal_email,
+            OwnerEmailVerification.verified_at.is_not(None),
+            OwnerEmailVerification.consumed_at.is_(None),
+            OwnerEmailVerification.expires_at > _utcnow(),
+        ).order_by(OwnerEmailVerification.id.desc()).with_for_update().all()
+        verification = next((row for row in candidates if hmac.compare_digest(row.code_hash, expected_hash)), None)
 
-    if smtp_configured and not verification:
+    if (is_prod or smtp_configured) and not verification:
         raise HTTPException(400, "Verify the owner's personal email before creating the business")
-    
+
     business_type = body.business_type
     business = Business(
-        name=body.name.strip(), owner_email=body.owner_email, business_type=business_type,
-        owner_phone=body.owner_phone.strip(), owner_personal_email=body.owner_personal_email,
+        name=body.name.strip(), owner_email=owner_email, business_type=business_type,
+        owner_phone=body.owner_phone.strip(), owner_personal_email=owner_personal_email,
         phone=body.phone.strip() or None, address=body.address.strip() or None,
         master_database_name=master_database_name_for(business_type), is_active=True,
     )
     db.add(business)
-    db.flush()
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "A business with this owner email already exists") from exc
     local_database_name = None
     if not shared_topology:
         try:
@@ -555,12 +652,12 @@ def create_business(body: BusinessCreate, db: Session = Depends(get_db), actor: 
             business_id=business.id,
             status="active",
         ))
-    owner = User(email=body.owner_email, full_name=body.owner_name.strip(), password_hash=hash_password(body.owner_password), role="business_owner", business_id=business.id)
+    owner = User(email=owner_email, full_name=body.owner_name.strip(), password_hash=hash_password(body.owner_password), role="business_owner", business_id=business.id)
     db.add(owner)
     if verification:
-        verification.consumed_at = datetime.utcnow()
+        verification.consumed_at = _utcnow()
     db.add(Category(name="General", is_grocery=business_type == "grocery", business_id=business.id))
-    db.add(Supplier(name="Default Supplier", email=body.owner_email, business_id=business.id))
+    db.add(Supplier(name="Default Supplier", email=owner_email, business_id=business.id))
     db.flush()
     audit(db, actor, "create", "business", business.id, {"name": business.name, "business_type": business.business_type, "master_database_name": business.master_database_name, "local_database_name": business.local_database_name, "owner_email": business.owner_email})
     db.commit()
@@ -568,20 +665,24 @@ def create_business(body: BusinessCreate, db: Session = Depends(get_db), actor: 
 
 
 @api.post("/admin/businesses/owner-email-code", tags=["administrator"])
-def send_owner_email_code(body: OwnerEmailCodeRequest, db: Session = Depends(get_db), _: User = Depends(require_roles("admin"))):
-    from ..config import get_settings
+@limiter.limit("5/minute")
+def send_owner_email_code(request: Request, body: OwnerEmailCodeRequest, db: Session = Depends(get_db), _: User = Depends(require_roles("admin"))):
     settings = get_settings()
+    is_prod = is_production_env(settings)
+    smtp_configured = bool(settings.smtp_host and settings.smtp_username and settings.smtp_password and settings.smtp_from_email)
+    if not smtp_configured and (is_prod or settings.environment.strip().lower() != "development"):
+        raise HTTPException(503, "Email verification service is not configured")
+
     email = str(body.email).strip().lower()
     code = f"{secrets.randbelow(1_000_000):06d}"
+    now = _utcnow()
     db.query(OwnerEmailVerification).filter(
         func.lower(OwnerEmailVerification.email) == email,
         OwnerEmailVerification.consumed_at.is_(None),
-    ).update({OwnerEmailVerification.consumed_at: datetime.utcnow()}, synchronize_session=False)
-    db.add(OwnerEmailVerification(email=email, code_hash=owner_code_hash(code), expires_at=datetime.utcnow() + timedelta(minutes=10)))
+    ).update({OwnerEmailVerification.consumed_at: now}, synchronize_session=False)
+    db.add(OwnerEmailVerification(email=email, code_hash=owner_code_hash(code), expires_at=now + timedelta(minutes=10)))
     db.flush()
 
-    smtp_configured = bool(settings.smtp_host and settings.smtp_username and settings.smtp_password and settings.smtp_from_email)
-    email_sent = False
     if smtp_configured:
         message = EmailMessage()
         message["Subject"] = "Verify your email for Stockwise AI"
@@ -595,67 +696,58 @@ def send_owner_email_code(body: OwnerEmailCodeRequest, db: Session = Depends(get
                     server.starttls()
                 server.login(settings.smtp_username, settings.smtp_password)
                 server.send_message(message)
-            email_sent = True
             db.commit()
         except Exception as exc:
             db.rollback()
-            # Still commit the code so the user can use dev_code to proceed
-            db.add(OwnerEmailVerification(email=email, code_hash=owner_code_hash(code), expires_at=datetime.utcnow() + timedelta(minutes=10)))
-            db.commit()
-    else:
-        db.commit()
+            logger.exception("Failed to send owner verification email to %s", email)
+            raise HTTPException(503, "Verification email could not be sent right now. Please try again later.") from exc
+        return {
+            "ok": True,
+            "expires_in_seconds": 600,
+            "email_sent": True,
+            "smtp_configured": True,
+            "message": "Verification code sent to email.",
+        }
 
+    # Development only when SMTP is not configured
+    db.commit()
     return {
         "ok": True,
         "expires_in_seconds": 600,
-        "email_sent": email_sent,
-        "smtp_configured": smtp_configured,
-        "dev_code": code if not email_sent else None,
-        "message": "Verification code sent to email." if email_sent else f"SMTP not configured: use code {code} to verify."
+        "email_sent": False,
+        "smtp_configured": False,
+        "dev_code": code,
+        "message": "Development mode: SMTP is not configured; use the returned dev_code to verify.",
     }
 
 
 @api.post("/admin/businesses/verify-owner-email", tags=["administrator"])
-@limiter.limit("5/minute")
+@limiter.limit("10/minute")
 def verify_owner_email_code(request: Request, body: OwnerEmailCodeVerify, db: Session = Depends(get_db), _: User = Depends(require_roles("admin"))):
     email = str(body.email).strip().lower()
     code = str(body.code).strip()
-    verification = db.query(OwnerEmailVerification).filter(
+    expected_hash = owner_code_hash(code)
+    now = _utcnow()
+    candidates = db.query(OwnerEmailVerification).filter(
         func.lower(OwnerEmailVerification.email) == email,
-        OwnerEmailVerification.code_hash == owner_code_hash(code),
-        OwnerEmailVerification.verified_at.is_(None), OwnerEmailVerification.consumed_at.is_(None),
-        OwnerEmailVerification.expires_at > datetime.utcnow(),
-    ).order_by(OwnerEmailVerification.id.desc()).with_for_update().first()
-
-    # If verification code not found, check if code matches any pending verification for this email
-    from ..config import get_settings
-    settings = get_settings()
-    smtp_configured = bool(settings.smtp_host and settings.smtp_username and settings.smtp_password and settings.smtp_from_email)
-    if not verification and not smtp_configured:
-        # In non-SMTP test mode, accept standard test code or auto-create verification
-        verification = db.query(OwnerEmailVerification).filter(
-            func.lower(OwnerEmailVerification.email) == email,
-            OwnerEmailVerification.consumed_at.is_(None),
-            OwnerEmailVerification.expires_at > datetime.utcnow(),
-        ).order_by(OwnerEmailVerification.id.desc()).with_for_update().first()
-        if not verification:
-            verification = OwnerEmailVerification(
-                email=email, code_hash=owner_code_hash(code),
-                expires_at=datetime.utcnow() + timedelta(minutes=10)
-            )
-            db.add(verification)
-            db.flush()
-
+        OwnerEmailVerification.verified_at.is_(None),
+        OwnerEmailVerification.consumed_at.is_(None),
+        OwnerEmailVerification.expires_at > now,
+    ).order_by(OwnerEmailVerification.id.desc()).with_for_update().all()
+    verification = next((row for row in candidates if hmac.compare_digest(row.code_hash, expected_hash)), None)
     if not verification:
         raise HTTPException(400, "That verification code is invalid or expired")
-    verification.verified_at = datetime.utcnow()
+    verification.verified_at = now
     db.commit()
     return {"ok": True}
 
 
 @api.post("/admin/seed", tags=["administrator"])
-def admin_seed_data(db: Session = Depends(get_db), actor: User = Depends(require_roles("admin"))):
+@limiter.limit("2/minute")
+def admin_seed_data(request: Request, db: Session = Depends(get_db), actor: User = Depends(require_roles("admin"))):
     """Seed full test data (workspace, products, suppliers, 1-year sales history, forecasts)."""
+    if is_production_env(get_settings()):
+        raise HTTPException(404, "Not found")
     from ..seed import seed_demo_data
     result = seed_demo_data(db)
     audit(db, actor, "seed_test_data", "system", 0, result)
@@ -664,7 +756,8 @@ def admin_seed_data(db: Session = Depends(get_db), actor: User = Depends(require
 
 @api.put("/admin/businesses/{business_id}", tags=["administrator"])
 def update_business_status(business_id: str, body: BusinessStatusUpdate, db: Session = Depends(get_db), actor: User = Depends(require_roles("admin"))):
-    business = db.get(Business, business_id)
+    parsed_business_id = _parse_id(db, business_id, "business_id")
+    business = db.get(Business, parsed_business_id)
     if not business:
         raise HTTPException(404, "Business not found")
     business.is_active = body.is_active
@@ -681,10 +774,29 @@ def update_business_status(business_id: str, body: BusinessStatusUpdate, db: Ses
 def admin_notifications(db: Session = Depends(get_db), _: User = Depends(require_roles("admin"))):
     alerts = []
     cutoff = date.today() + timedelta(days=7)
-    for business in db.query(Business).order_by(Business.name).all():
-        low_stock = db.query(Product).filter(Product.business_id == business.id, Product.status == "active", Product.is_weight_based.is_(False), Product.reorder_point > 0, Product.current_stock * 5 < Product.reorder_point).count()
-        expiring = db.query(Product).filter(Product.business_id == business.id, Product.expiry_date.is_not(None), Product.expiry_date <= cutoff).count()
-        open_orders = db.query(PurchaseOrder).filter(PurchaseOrder.business_id == business.id, PurchaseOrder.status.in_(["draft", "approved", "ordered"])).count()
+    businesses = db.query(Business).order_by(Business.name).all()
+    low_stock_counts = dict(
+        db.query(Product.business_id, func.count(Product.id))
+        .filter(Product.status == "active", *_low_stock_filters())
+        .group_by(Product.business_id)
+        .all()
+    )
+    expiring_counts = dict(
+        db.query(Product.business_id, func.count(Product.id))
+        .filter(Product.expiry_date.is_not(None), Product.expiry_date <= cutoff)
+        .group_by(Product.business_id)
+        .all()
+    )
+    open_order_counts = dict(
+        db.query(PurchaseOrder.business_id, func.count(PurchaseOrder.id))
+        .filter(PurchaseOrder.status.in_(["draft", "approved", "ordered"]))
+        .group_by(PurchaseOrder.business_id)
+        .all()
+    )
+    for business in businesses:
+        low_stock = int(low_stock_counts.get(business.id, 0) or 0)
+        expiring = int(expiring_counts.get(business.id, 0) or 0)
+        open_orders = int(open_order_counts.get(business.id, 0) or 0)
         if not business.is_active:
             alerts.append({"id": f"business-{business.id}", "severity": "critical", "business_id": business.id, "business_name": business.name, "kind": "Workspace disabled", "count": 1})
         if low_stock:
@@ -719,7 +831,8 @@ def admin_accounts(db: Session = Depends(get_db), _: User = Depends(require_role
 @api.delete("/admin/accounts/{user_id}", tags=["administrator"])
 def delete_admin_account(user_id: Any, db: Session = Depends(get_db), actor: User = Depends(require_roles("admin"))):
     """Permanently remove an account and its personal authentication/assistant data."""
-    target = db.query(User).filter(User.id == user_id).with_for_update().first()
+    parsed_user_id = _parse_id(db, user_id, "user_id")
+    target = db.query(User).filter(User.id == parsed_user_id).with_for_update().first()
     if not target:
         raise HTTPException(404, "Account not found")
     if target.id == actor.id:
@@ -736,13 +849,9 @@ def delete_admin_account(user_id: Any, db: Session = Depends(get_db), actor: Use
     # identity from those records while retaining products, orders, receipts, and audit history.
     local_sessions: list[Session] = []
     local_names = {name for (name,) in db.query(Business.local_database_name).filter(Business.local_database_name.is_not(None)).all() if name}
-    # Single-database deployments (Supabase, Neon, etc.) route every tenant session to the
-    # configured database; scan it once to avoid duplicate concurrent updates.
     if (is_single_database_mode() or engine.url.database in {"postgres", "inventory_system", "admin_db"}) and local_names:
         local_names = {engine.url.database}
     elif engine.dialect.name == "postgresql" and local_names:
-        # Old business rows can outlive a tenant database. They have no local
-        # records to clean up, so only open physical databases that still exist.
         local_names = {
             name for name in local_names
             if db.execute(text("SELECT 1 FROM pg_database WHERE datname = :name"), {"name": name}).first()
@@ -754,50 +863,88 @@ def delete_admin_account(user_id: Any, db: Session = Depends(get_db), actor: Use
         "receipt_import_items": ("edited_by",),
     }
 
+    email_fold = target.email.casefold()
+    name_fold = target.full_name.casefold()
+
     def anonymize(value):
         if isinstance(value, dict):
             return {key: anonymize(item) for key, item in value.items()}
         if isinstance(value, list):
             return [anonymize(item) for item in value]
-        if isinstance(value, str) and value.casefold() in {target.email.casefold(), target.full_name.casefold()}:
+        if isinstance(value, str) and value.casefold() in {email_fold, name_fold}:
             return "[deleted account]"
         return value
+
+    email_like = f"%{_escape_like(target.email)}%"
+    name_like = f"%{_escape_like(target.full_name)}%"
 
     try:
         for database_name in sorted(local_names):
             # Cleanup must not run tenant schema migrations as a side effect.
             local_db = get_local_session(database_name, ensure_schema=False)
+            local_db.info["super_admin"] = True
+            local_db.info["auth_email"] = actor.email
             local_sessions.append(local_db)
             inspector = sa_inspect(local_db.get_bind())
+            local_dialect = local_db.get_bind().dialect.name
             for table_name, candidates in local_refs.items():
                 if not inspector.has_table(table_name):
                     continue
                 columns = {column["name"]: column for column in inspector.get_columns(table_name)}
                 if table_name == "audit_logs" and "metadata" in columns:
-                    for log_id, details in local_db.execute(text('SELECT id, "metadata" FROM audit_logs')).all():
-                        cleaned = anonymize(details)
-                        if cleaned != details:
-                            statement = text('UPDATE audit_logs SET "metadata" = :details WHERE id = :log_id')
-                            statement = statement.bindparams(bindparam("details", type_=columns["metadata"]["type"]))
-                            local_db.execute(statement, {"details": cleaned, "log_id": log_id})
+                    meta_filter = (
+                        'CAST("metadata" AS TEXT) ILIKE :email_like ESCAPE \'\\\' OR CAST("metadata" AS TEXT) ILIKE :name_like ESCAPE \'\\\''
+                        if local_dialect == "postgresql"
+                        else 'LOWER(CAST("metadata" AS TEXT)) LIKE LOWER(:email_like) ESCAPE \'\\\' OR LOWER(CAST("metadata" AS TEXT)) LIKE LOWER(:name_like) ESCAPE \'\\\''
+                    )
+                    last_log_id = None
+                    while True:
+                        params_logs: dict[str, Any] = {"email_like": email_like, "name_like": name_like}
+                        id_clause = ""
+                        if last_log_id is not None:
+                            id_clause = " AND id > :last_log_id"
+                            params_logs["last_log_id"] = last_log_id
+                        matching_logs = local_db.execute(
+                            text(f'SELECT id, "metadata" FROM audit_logs WHERE ({meta_filter}){id_clause} ORDER BY id LIMIT 200'),
+                            params_logs,
+                        ).all()
+                        if not matching_logs:
+                            break
+                        last_log_id = matching_logs[-1][0]
+                        for log_id, details in matching_logs:
+                            cleaned = anonymize(details)
+                            if cleaned != details:
+                                statement = text('UPDATE audit_logs SET "metadata" = :details WHERE id = :log_id')
+                                statement = statement.bindparams(bindparam("details", type_=columns["metadata"]["type"]))
+                                local_db.execute(statement, {"details": cleaned, "log_id": log_id})
+                        if len(matching_logs) < 200:
+                            break
                 for column_name in candidates:
                     column = columns.get(column_name)
                     if not column or not column.get("nullable", True):
                         continue
-                    # Validate identifiers strictly against safe identifier regex to guarantee SQL safety
                     if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", table_name) or not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", column_name):
                         continue
-                    if isinstance(column["type"], Integer):
+                    col_type = column["type"]
+                    col_type_str = str(col_type).lower()
+                    if isinstance(col_type, Integer):
+                        if not str(target.id).isdigit():
+                            continue
                         predicate = f'"{column_name}" = :user_id'
-                        params = {"user_id": target.id}
+                        params = {"user_id": int(target.id)}
+                    elif "uuid" in col_type_str:
+                        try:
+                            uuid_text = str(uuid.UUID(str(target.id)))
+                        except ValueError:
+                            continue
+                        predicate = f'"{column_name}" = :user_id_text'
+                        params = {"user_id_text": uuid_text}
                     else:
                         predicate = f'"{column_name}" IN (:user_id_text, :email)'
                         params = {"user_id_text": str(target.id), "email": target.email}
                     # security_scan: dynamic table/column identifiers passed strict regex checks above.
                     local_db.execute(text(f'UPDATE "{table_name}" SET "{column_name}" = NULL WHERE {predicate}'), params)
 
-        # Preserve permission grants and operational audit trails, but remove the
-        # deleted user's own permissions, sessions, stock actor links, and chats.
         conversation_ids = [row[0] for row in db.query(ChatbotConversation.id).filter(ChatbotConversation.user_id == target.id).all()]
         if conversation_ids:
             db.query(ChatbotMessage).filter(ChatbotMessage.conversation_id.in_(conversation_ids)).delete(synchronize_session=False)
@@ -809,14 +956,29 @@ def delete_admin_account(user_id: Any, db: Session = Depends(get_db), actor: Use
         db.query(InventoryTransaction).filter(InventoryTransaction.user_id == target.id).update({InventoryTransaction.user_id: None}, synchronize_session=False)
         db.query(PurchaseOrder).filter(PurchaseOrder.created_by == target.id).update({PurchaseOrder.created_by: None}, synchronize_session=False)
 
-        # Historical activity is kept for accountability, with the account's
-        # identity removed from both its actor link and matching payload values.
-        for event in db.query(AuditLog).all():
-            if event.payload:
-                event.payload = anonymize(event.payload)
+        # Anonymize only matching audit_logs rows in keyset-paginated batches.
+        last_event_id = None
+        while True:
+            event_query = db.query(AuditLog).filter(
+                or_(
+                    cast(AuditLog.payload, String).ilike(email_like, escape="\\"),
+                    cast(AuditLog.payload, String).ilike(name_like, escape="\\"),
+                )
+            )
+            if last_event_id is not None:
+                event_query = event_query.filter(AuditLog.id > last_event_id)
+            matching_events = event_query.order_by(AuditLog.id).limit(200).all()
+            if not matching_events:
+                break
+            last_event_id = matching_events[-1].id
+            for event in matching_events:
+                if event.payload:
+                    cleaned = anonymize(event.payload)
+                    if cleaned != event.payload:
+                        event.payload = cleaned
+            if len(matching_events) < 200:
+                break
 
-        # Business workspaces survive account deletion; remove the deleted owner's
-        # contact address from the workspace metadata.
         owned_businesses = db.query(Business).filter(func.lower(Business.owner_email) == target.email.lower()).all()
         for business in owned_businesses:
             business.owner_email = f"deleted-owner-{business.id}@deleted.invalid"
@@ -835,19 +997,21 @@ def delete_admin_account(user_id: Any, db: Session = Depends(get_db), actor: Use
         db.rollback()
         for local_db in local_sessions:
             local_db.rollback()
+        logger.exception("Could not safely remove account %s", parsed_user_id)
         raise HTTPException(503, "Could not safely remove this account from all registered databases") from exc
     finally:
         for local_db in local_sessions:
             local_db.close()
-    return {"ok": True, "deleted_user_id": user_id}
+    return {"ok": True, "deleted_user_id": parsed_user_id}
 
 
 @api.delete("/admin/businesses/{business_id}", status_code=200, tags=["administrator"])
 def delete_admin_business(business_id: str, db: Session = Depends(get_db), actor: User = Depends(require_roles("admin"))):
-    business = db.query(Business).filter(Business.id == business_id).with_for_update().first()
+    parsed_business_id = _parse_id(db, business_id, "business_id")
+    business = db.query(Business).filter(Business.id == parsed_business_id).with_for_update().first()
     if not business:
         raise HTTPException(404, "Business not found")
-    users = db.query(User).filter(User.business_id == business_id).all()
+    users = db.query(User).filter(User.business_id == parsed_business_id).all()
     user_ids = [user.id for user in users]
     local_database_name = business.local_database_name
     try:
@@ -861,11 +1025,9 @@ def delete_admin_business(business_id: str, db: Session = Depends(get_db), actor
         for table in cleanup_tables:
             if table in scoped_ids and "business_id" in table.c:
                 scoped_ids[table].update(db.execute(
-                    select(primary_keys[table]).where(table.c.business_id == business_id)
+                    select(primary_keys[table]).where(table.c.business_id == parsed_business_id)
                 ).scalars())
 
-        # Follow foreign keys from tenant-owned rows to include legacy children
-        # whose business_id was never populated, then delete child-first.
         changed = True
         while changed:
             changed = False
@@ -898,25 +1060,32 @@ def delete_admin_business(business_id: str, db: Session = Depends(get_db), actor
             db.query(User).filter(User.id.in_(user_ids)).delete(synchronize_session=False)
         audit(db, actor, "delete", "business", business.id, {"name": business.name, "business_type": business.business_type})
         db.delete(business)
-        from urllib.parse import urlparse
-        from ..database_manager import is_single_database_mode
-        if not is_single_database_mode() and local_database_name and re.fullmatch(r"local_business_\d+", local_database_name) and urlparse(engine.url.render_as_string(hide_password=True)).path.lstrip("/") not in {"postgres", "inventory_system"}:
-            from ..database_manager import get_engine_for_db
-            try:
-                tenant_engine = get_engine_for_db(local_database_name, ensure_schema=False)
-                tenant_engine.dispose()
-                postgres_engine = get_engine_for_db("postgres")
-                with postgres_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
-                    # security_scan: local_database_name is constrained by fullmatch to local_business_<digits> above.
-                    connection.execute(text(f'DROP DATABASE IF EXISTS "{local_database_name}" WITH (FORCE)'))
-            except Exception as drop_err:
-                logger.warning("Could not drop physical database %s: %s", local_database_name, drop_err)
         db.commit()
     except Exception as exc:
         db.rollback()
-        logger.exception("Could not safely remove business workspace %s", business_id)
+        logger.exception("Could not safely remove business workspace %s", parsed_business_id)
         raise HTTPException(503, "Could not safely remove this business and its associated records") from exc
-    return {"ok": True, "deleted_business_id": business_id}
+
+    # Drop the physical tenant database only AFTER the metadata deletion commits.
+    from urllib.parse import urlparse
+    from ..database_manager import is_single_database_mode
+    if (
+        not is_single_database_mode()
+        and local_database_name
+        and re.fullmatch(r"local_business_[a-f0-9-]+", local_database_name)
+        and urlparse(engine.url.render_as_string(hide_password=True)).path.lstrip("/") not in {"postgres", "inventory_system"}
+    ):
+        from ..database_manager import get_engine_for_db
+        try:
+            tenant_engine = get_engine_for_db(local_database_name, ensure_schema=False)
+            tenant_engine.dispose()
+            postgres_engine = get_engine_for_db("postgres")
+            with postgres_engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection:
+                # security_scan: local_database_name is constrained by fullmatch to local_business_[a-f0-9-]+ above.
+                connection.execute(text(f'DROP DATABASE IF EXISTS "{local_database_name}" WITH (FORCE)'))
+        except Exception as drop_err:
+            logger.warning("Could not drop physical database %s after commit: %s", local_database_name, drop_err)
+    return {"ok": True, "deleted_business_id": parsed_business_id}
 
 
 @api.get("/admin/activity", tags=["administrator"])
@@ -941,7 +1110,19 @@ def list_categories(db: Session = Depends(get_db), _: User = Depends(require_per
 def create_category(body: CategoryInput, db: Session = Depends(get_db), user: User = Depends(require_roles("admin", "business_owner"))):
     if db.query(Category).filter(func.lower(Category.name) == body.name.lower()).first():
         raise HTTPException(409, "Category already exists")
-    category = Category(**body.model_dump()); db.add(category); db.flush(); audit(db, user, "create", "category", category.id); db.commit()
+    category = Category(**body.model_dump())
+    db.add(category)
+    try:
+        db.flush()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "Category already exists") from exc
+    audit(db, user, "create", "category", category.id)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "Category already exists") from exc
     return {"id": category.id, "name": category.name, **body.model_dump()}
 
 
@@ -955,14 +1136,36 @@ def update_category(category_id: int, body: CategoryInput, db: Session = Depends
         raise HTTPException(409, "Category already exists")
     for field, value in body.model_dump().items():
         setattr(category, field, value)
-    audit(db, user, "update", "category", category.id); db.commit()
+    audit(db, user, "update", "category", category.id)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "Category already exists") from exc
     return {"id": category.id, **body.model_dump()}
 
 
 @api.get("/suppliers", tags=["suppliers"])
 def list_suppliers(db: Session = Depends(get_db), _: User = Depends(require_permission("suppliers.view"))):
-    return [{"id": s.id, "name": s.name, "email": s.email, "phone": s.phone, "lead_time_days": s.lead_time_days, "minimum_order_quantity": s.minimum_order_quantity, "reliability_score": s.reliability_score,
-             "product_count": len(s.products)} for s in db.query(Supplier).order_by(Supplier.name)]
+    suppliers = db.query(Supplier).order_by(Supplier.name).all()
+    product_counts = dict(
+        db.query(Product.supplier_id, func.count(Product.id))
+        .group_by(Product.supplier_id)
+        .all()
+    )
+    return [
+        {
+            "id": s.id,
+            "name": s.name,
+            "email": s.email,
+            "phone": s.phone,
+            "lead_time_days": s.lead_time_days,
+            "minimum_order_quantity": s.minimum_order_quantity,
+            "reliability_score": s.reliability_score,
+            "product_count": int(product_counts.get(s.id, 0) or 0),
+        }
+        for s in suppliers
+    ]
 
 
 @api.post("/suppliers", status_code=201, tags=["suppliers"])
@@ -973,7 +1176,8 @@ def create_supplier(body: SupplierInput, db: Session = Depends(get_db), user: Us
 
 @api.put("/suppliers/{supplier_id}", tags=["suppliers"])
 def update_supplier(supplier_id: str, body: SupplierInput, db: Session = Depends(get_db), user: User = Depends(require_roles("admin", "business_owner"))):
-    supplier = db.get(Supplier, supplier_id)
+    parsed_supplier_id = _parse_id(db, supplier_id, "supplier_id")
+    supplier = db.get(Supplier, parsed_supplier_id)
     if not supplier: raise HTTPException(404, "Supplier not found")
     for field, value in body.model_dump().items(): setattr(supplier, field, value)
     audit(db, user, "update", "supplier", supplier.id); db.commit(); return {"id": supplier.id, **body.model_dump()}
@@ -982,27 +1186,30 @@ def update_supplier(supplier_id: str, body: SupplierInput, db: Session = Depends
 @api.get("/products", tags=["products"])
 def list_products(q: str | None = None, category_id: int | None = None, low_stock: bool = False, page: int = Query(1, ge=1), page_size: int = Query(20, ge=1, le=100), db: Session = Depends(get_db), _: User = Depends(require_permission("inventory.view"))):
     query = db.query(Product).options(joinedload(Product.category), joinedload(Product.supplier))
-    if q: query = query.filter(or_(Product.name.ilike(f"%{q}%"), Product.sku.ilike(f"%{q}%")))
+    if q:
+        pattern = f"%{_escape_like(q.strip())}%"
+        query = query.filter(or_(Product.name.ilike(pattern, escape="\\"), Product.sku.ilike(pattern, escape="\\")))
     if category_id: query = query.filter(Product.category_id == category_id)
-    if low_stock: query = query.filter(Product.is_weight_based.is_(False), Product.reorder_point > 0, Product.current_stock * 5 < Product.reorder_point)
+    if low_stock: query = query.filter(*_low_stock_filters())
     total = query.count(); rows = query.order_by(Product.name).offset((page-1)*page_size).limit(page_size).all()
     return {"items": [product_data(p) for p in rows], "total": total, "page": page, "page_size": page_size}
 
 
 @api.post("/products", status_code=201, tags=["products"])
 def create_product(body: ProductInput, db: Session = Depends(get_db), user: User = Depends(require_permission("inventory.create"))):
+    supplier_id = _parse_id(db, body.supplier_id, "supplier_id")
     category = db.get(Category, body.category_id)
-    if not category or not db.get(Supplier, body.supplier_id): raise HTTPException(422, "Category or supplier does not exist")
+    if not category or not db.get(Supplier, supplier_id): raise HTTPException(422, "Category or supplier does not exist")
     validate_product_weight(body, category)
     business_id = user.business_id
-    # Serialize sequence allocation per business. The existing composite
-    # unique constraint remains the final guard against duplicate SKUs.
     if business_id is not None:
         db.query(Business).filter(Business.id == business_id).with_for_update().first()
     existing_skus = db.query(Product.sku).filter(Product.business_id == business_id).all()
     serials = [int(match.group(1)) for (sku,) in existing_skus if sku and (match := re.fullmatch(r"SKU-(\d+)", sku, re.IGNORECASE))]
     sku = f"SKU-{max(serials, default=0) + 1:04d}"
-    item = Product(**{**body.model_dump(exclude={"sku"}), "sku": sku}); db.add(item); db.flush()
+    values = body.model_dump(exclude={"sku"})
+    values["supplier_id"] = supplier_id
+    item = Product(**{**values, "sku": sku}); db.add(item); db.flush()
     if item.current_stock:
         record_inventory_movement(db, item, transaction_type="opening_balance", user=user,
                                   quantity_before=0, quantity_after=item.current_stock,
@@ -1029,12 +1236,18 @@ def update_product(product_id: int, body: ProductInput, db: Session = Depends(ge
     if not product: raise HTTPException(404, "Product not found")
     category = db.get(Category, body.category_id)
     if not category: raise HTTPException(422, "Category does not exist")
+    supplier_id = _parse_id(db, body.supplier_id, "supplier_id")
+    if not db.get(Supplier, supplier_id):
+        raise HTTPException(404, "Supplier not found in your business")
     validate_product_weight(body, category)
     old_stock = product.current_stock
     old_weight_stock = product.weight_stock_g
     values = body.model_dump(exclude={"sku"})
+    values["supplier_id"] = supplier_id
     if "target_service_level" not in body.model_fields_set:
         values.pop("target_service_level", None)
+    if "purchase_price" not in body.model_fields_set:
+        values.pop("purchase_price", None)
     for field, value in values.items(): setattr(product, field, value)
     if old_stock != product.current_stock:
         record_inventory_movement(db, product, transaction_type="adjustment", user=user,
@@ -1048,7 +1261,7 @@ def update_product(product_id: int, body: ProductInput, db: Session = Depends(ge
 
 
 @api.delete("/products/{product_id}", status_code=204, tags=["products"])
-def archive_product(product_id: int, db: Session = Depends(get_db), user: User = Depends(require_roles("admin"))):
+def archive_product(product_id: int, db: Session = Depends(get_db), user: User = Depends(require_roles("admin", "business_owner"))):
     product = db.get(Product, product_id)
     if not product: raise HTTPException(404, "Product not found")
     product.status = "archived"; audit(db, user, "archive", "product", product.id); db.commit()
@@ -1104,9 +1317,13 @@ def receive_batches(body: BulkBatchInput | BatchInput, db: Session = Depends(get
     items = body.batches if isinstance(body, BulkBatchInput) else [body]
     results = []
     for b in items:
+        if b.expiry_date and b.received_date and b.expiry_date < b.received_date:
+            raise HTTPException(422, f"Expiry date cannot be earlier than received date for lot {b.lot_number}")
         product = db.query(Product).filter(Product.id == b.product_id).with_for_update().first()
         if not product:
             raise HTTPException(404, f"Product {b.product_id} not found")
+        if product.is_weight_based:
+            raise HTTPException(422, f"Unit batches cannot be received for weight-based product {product.name}")
         batch = InventoryBatch(
             product_id=product.id,
             lot_number=b.lot_number,
@@ -1120,10 +1337,10 @@ def receive_batches(body: BulkBatchInput | BatchInput, db: Session = Depends(get
         if b.expiry_date and (not product.expiry_date or b.expiry_date < product.expiry_date):
             product.expiry_date = b.expiry_date
         db.flush()
-        tx = record_inventory_movement(db, product, transaction_type="receipt", user=user,
-                                       quantity_before=stock_before, quantity_after=product.current_stock,
-                                       source="batch_receipt", reference_id=batch.id,
-                                       note=f"Batch receipt lot {b.lot_number}")
+        record_inventory_movement(db, product, transaction_type="receipt", user=user,
+                                  quantity_before=stock_before, quantity_after=product.current_stock,
+                                  source="batch_receipt", reference_id=batch.id,
+                                  note=f"Batch receipt lot {b.lot_number}")
         audit(db, user, "batch_received", "product", product.id, {"lot": b.lot_number, "quantity": b.quantity, "batch_id": batch.id})
         results.append({
             "id": batch.id,
@@ -1140,16 +1357,16 @@ def receive_batches(body: BulkBatchInput | BatchInput, db: Session = Depends(get
 
 
 @api.get("/inventory/batches", tags=["inventory"])
-def list_batches(product_id: int | None = None, db: Session = Depends(get_db), _: User = Depends(require_permission("inventory.view"))):
-    query = db.query(InventoryBatch)
+def list_batches(product_id: int | None = None, limit: int = Query(500, ge=1, le=2000), db: Session = Depends(get_db), _: User = Depends(require_permission("inventory.view"))):
+    query = db.query(InventoryBatch).options(joinedload(InventoryBatch.product))
     if product_id:
         query = query.filter_by(product_id=product_id)
-    batches = query.order_by(InventoryBatch.expiry_date.asc().nullslast()).all()
+    batches = query.order_by(InventoryBatch.expiry_date.asc().nullslast()).limit(limit).all()
     today = date.today()
     return [{
         "id": b.id,
         "product_id": b.product_id,
-        "product_name": db.get(Product, b.product_id).name if db.get(Product, b.product_id) else "Unknown",
+        "product_name": b.product.name if b.product else "Unknown",
         "lot_number": b.lot_number,
         "quantity": b.quantity,
         "received_date": b.received_date,
@@ -1161,11 +1378,11 @@ def list_batches(product_id: int | None = None, db: Session = Depends(get_db), _
 
 @api.get("/checkout/products", tags=["checkout"])
 def checkout_products(q: str = Query(default="", max_length=120), db: Session = Depends(get_db), _: User = Depends(require_permission("inventory.view"))):
-    query = db.query(Product).filter(Product.status == "active")
+    query = db.query(Product).options(joinedload(Product.category)).filter(Product.status == "active")
     term = q.strip()
     if term:
-        pattern = f"%{term}%"
-        query = query.filter(or_(Product.name.ilike(pattern), Product.sku.ilike(pattern)))
+        pattern = f"%{_escape_like(term)}%"
+        query = query.filter(or_(Product.name.ilike(pattern, escape="\\"), Product.sku.ilike(pattern, escape="\\")))
     products = query.order_by(Product.name).limit(20).all()
     return [{"id": p.id, "name": p.name, "sku": p.sku, "price": float(p.price), "stock": p.current_stock,
              "expiry_date": p.expiry_date, "batch_number": None, "category_is_grocery": bool(p.category and p.category.is_grocery),
@@ -1183,9 +1400,27 @@ def checkout_customer_history(phone: str = Query(min_length=5, max_length=40), d
     normalized = re.sub(r"\D", "", phone)
     if len(normalized) < 5:
         raise HTTPException(422, "Enter a valid customer phone number")
-    transactions = db.query(CheckoutTransaction).filter(
-        func.regexp_replace(CheckoutTransaction.customer_phone, r"\D", "", "g") == normalized
-    ).order_by(CheckoutTransaction.created_at.desc()).limit(10).all()
+    if db.get_bind().dialect.name == "postgresql":
+        transactions = (
+            db.query(CheckoutTransaction)
+            .options(joinedload(CheckoutTransaction.items))
+            .filter(func.regexp_replace(CheckoutTransaction.customer_phone, r"\D", "", "g") == normalized)
+            .order_by(CheckoutTransaction.created_at.desc())
+            .limit(10)
+            .all()
+        )
+    else:
+        candidates = (
+            db.query(CheckoutTransaction)
+            .options(joinedload(CheckoutTransaction.items))
+            .filter(CheckoutTransaction.customer_phone.is_not(None))
+            .order_by(CheckoutTransaction.created_at.desc())
+            .all()
+        )
+        transactions = [
+            tx for tx in candidates
+            if re.sub(r"\D", "", tx.customer_phone or "") == normalized
+        ][:10]
     return [{"invoice_id": transaction.invoice_id, "customer_name": transaction.customer_name,
              "created_at": transaction.created_at, "total": float(transaction.total),
              "items": [{"name": item.product_name, "quantity": item.quantity, "total": float(item.line_total)} for item in transaction.items]} for transaction in transactions]
@@ -1211,23 +1446,21 @@ def checkout_data(transaction: CheckoutTransaction) -> dict:
 def complete_checkout(body: CheckoutInput, db: Session = Depends(get_db), user: User = Depends(require_permission("sales.create"))):
     quantities: dict[int, int] = {}
     selected_weights: dict[int, int] = {}
-    selected_units: dict[int, str] = {}
     for item in body.items:
         quantities[item.product_id] = quantities.get(item.product_id, 0) + item.quantity
         if item.selected_weight_g is not None:
             if item.quantity != 1:
                 raise HTTPException(422, "Weighted cart lines use a single line quantity; set the selected weight instead")
             selected_weights[item.product_id] = selected_weights.get(item.product_id, 0) + item.selected_weight_g
-            selected_units[item.product_id] = item.weight_unit or "kg"
     try:
-        products = {}
+        products: dict[int, Product] = {}
         for product_id in sorted(quantities):
             product = db.get(Product, product_id)
             if not product or product.status != "active":
                 raise HTTPException(422, f"Product {product_id} is unavailable")
             weighted = bool(product.category and product.category.is_grocery and product.is_weight_based)
             if weighted:
-                if product_id not in selected_weights or quantities[product_id] != 1:
+                if product_id not in selected_weights:
                     raise HTTPException(422, f"Select a weight for {product.name}")
                 weight_g = selected_weights[product_id]
                 minimum = product.minimum_weight_g or product.category.minimum_weight_g
@@ -1250,36 +1483,51 @@ def complete_checkout(body: CheckoutInput, db: Session = Depends(get_db), user: 
                 raise HTTPException(422, f"{product.name} is expired and cannot be sold")
             products[product_id] = product
 
-        line_totals: dict[int, Decimal] = {}
-        overridden_prices: dict[int, Decimal] = {}
-        for product_id, quantity in quantities.items():
-            product = products[product_id]
-            matching_line = next(item for item in body.items if item.product_id == product_id)
-            if matching_line.unit_price is not None and user.role not in {"admin", "business_owner"}:
+        # Preserve per-line pricing (and enforce owner-only price override on every line).
+        resolved_lines: list[dict[str, Any]] = []
+        for item in body.items:
+            product = products[item.product_id]
+            weighted = item.product_id in selected_weights
+            if weighted and item.selected_weight_g is None:
+                raise HTTPException(422, f"Select a weight for {product.name}")
+            if item.unit_price is not None and user.role not in {"admin", "business_owner"}:
                 raise HTTPException(403, "Only a business owner can edit selling prices")
-            price = Decimal(str(matching_line.unit_price if matching_line.unit_price is not None else product.price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            overridden_prices[product_id] = price
-            if product_id in selected_weights:
-                raw = price * Decimal(selected_weights[product_id]) / Decimal(1000)
+            price = Decimal(str(item.unit_price if item.unit_price is not None else product.price)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if weighted:
+                raw = price * Decimal(item.selected_weight_g) / Decimal(1000)
             else:
-                raw = price * quantity
-            line_totals[product_id] = raw.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-        subtotal_decimal = sum(line_totals.values(), Decimal("0.00"))
+                raw = price * item.quantity
+            line_total = raw.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            resolved_lines.append({
+                "product": product,
+                "product_id": item.product_id,
+                "quantity": 1 if weighted else item.quantity,
+                "selected_weight_g": item.selected_weight_g if weighted else None,
+                "weight_unit": (item.weight_unit or "kg") if weighted else None,
+                "unit_price": price,
+                "line_total": line_total,
+                "weighted": weighted,
+            })
+
+        subtotal_decimal = sum((line["line_total"] for line in resolved_lines), Decimal("0.00"))
         discount_decimal = Decimal(str(body.discount)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         tax_decimal = Decimal(str(body.tax)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         if discount_decimal > subtotal_decimal:
             raise HTTPException(422, "Discount cannot exceed the subtotal")
         total_decimal = subtotal_decimal - discount_decimal + tax_decimal
-        if total_decimal < 0:
+        if total_decimal < Decimal("0.00"):
             raise HTTPException(422, "Total cannot be negative")
         total = float(total_decimal)
-        if body.payment_method == "cash" and (body.amount_received is None or body.amount_received < total):
-            raise HTTPException(422, "Cash received must cover the total")
+        if body.payment_method == "cash":
+            if body.amount_received is None:
+                raise HTTPException(422, "Cash received must cover the total")
+            received_decimal = Decimal(str(body.amount_received)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if received_decimal < total_decimal:
+                raise HTTPException(422, "Cash received must cover the total")
 
         stock_snapshots: dict[int, tuple[int, int]] = {}
         weight_snapshots: dict[int, tuple[int, int]] = {}
         for product_id, quantity in sorted(quantities.items()):
-            product = products[product_id]
             weighted = product_id in selected_weights
             if weighted:
                 weight_g = selected_weights[product_id]
@@ -1306,19 +1554,40 @@ def complete_checkout(body: CheckoutInput, db: Session = Depends(get_db), user: 
                     discount=float(discount_decimal), tax=float(tax_decimal), total=total, payment_method=body.payment_method, payment_status="PAID")
         db.add(transaction)
         db.flush()
-        transaction.invoice_id = f"INV-{datetime.utcnow():%Y%m%d}-{transaction.id:03d}"
-        for product_id, quantity in quantities.items():
+        transaction.invoice_id = f"INV-{_utcnow():%Y%m%d}-{transaction.id:03d}"
+        discount_ratio_dec = (discount_decimal / subtotal_decimal) if subtotal_decimal else Decimal("0")
+        discount_ratio = float(discount_ratio_dec)
+
+        for line in resolved_lines:
+            product = line["product"]
+            line_total_dec: Decimal = line["line_total"]
+            discounted_rev = (line_total_dec * (Decimal("1") - discount_ratio_dec)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            db.add(CheckoutItem(
+                transaction_id=transaction.id,
+                product_id=line["product_id"],
+                product_name=product.name,
+                product_sku=product.sku,
+                quantity=line["quantity"],
+                unit_price=float(line["unit_price"]),
+                line_total=float(line_total_dec),
+                selected_weight_g=line["selected_weight_g"],
+                weight_unit=line["weight_unit"],
+            ))
+            db.add(Sale(
+                date=date.today(),
+                product_id=line["product_id"],
+                quantity_sold=line["quantity"],
+                unit_price=float(line["unit_price"]),
+                discount=discount_ratio,
+                revenue=float(discounted_rev),
+                channel="store",
+                location="Main Store",
+                data_source="checkout",
+            ))
+
+        for product_id in sorted(quantities):
             product = products[product_id]
-            line_total = float(line_totals[product_id])
             weighted = product_id in selected_weights
-            sale_quantity = 1 if weighted else quantity
-            discount_ratio = float(discount_decimal / subtotal_decimal) if subtotal_decimal else 0
-            db.add(CheckoutItem(transaction_id=transaction.id, product_id=product_id, product_name=product.name, product_sku=product.sku,
-                                quantity=sale_quantity, unit_price=float(overridden_prices[product_id]), line_total=line_total,
-                                selected_weight_g=selected_weights.get(product_id), weight_unit=selected_units.get(product_id)))
-            db.add(Sale(date=date.today(), product_id=product_id, quantity_sold=sale_quantity, unit_price=float(overridden_prices[product_id]),
-                        discount=discount_ratio, revenue=round(line_total * (1 - discount_ratio), 2),
-                        channel="store", location="Main Store", data_source="checkout"))
             movement_args = (
                 {"weight_before_g": weight_snapshots[product_id][0], "weight_after_g": weight_snapshots[product_id][1]}
                 if weighted else
@@ -1330,7 +1599,7 @@ def complete_checkout(body: CheckoutInput, db: Session = Depends(get_db), user: 
                 note=(f"Invoice {transaction.invoice_id} · {selected_weights[product_id]} g" if weighted else f"Invoice {transaction.invoice_id}"),
                 **movement_args,
             )
-        audit(db, user, "create", "checkout", transaction.invoice_id, {"total": total, "items": len(quantities)})
+        audit(db, user, "create", "checkout", transaction.invoice_id, {"total": total, "items": len(resolved_lines)})
         db.commit()
         db.refresh(transaction)
         return checkout_data(transaction)
@@ -1484,43 +1753,76 @@ def create_sale(body: SaleInput, db: Session = Depends(get_db), user: User = Dep
 
 @api.get("/sales/export", tags=["sales"])
 def export_sales(db: Session = Depends(get_db), _: User = Depends(require_permission("sales.view"))):
-    output = StringIO(); writer = csv.DictWriter(output, fieldnames=["date", "product_id", "quantity_sold", "unit_price", "discount", "promotion", "holiday", "channel", "location", "revenue", "data_source"]); writer.writeheader()
-    for sale in db.query(Sale).order_by(Sale.date): writer.writerow({k: v.isoformat() if hasattr(v, "isoformat") else v for k, v in sale_data(sale).items() if k != "id"})
-    return StreamingResponse(iter([output.getvalue()]), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=sales.csv"})
+    fieldnames = ["date", "product_id", "quantity_sold", "unit_price", "discount", "promotion", "holiday", "channel", "location", "revenue", "data_source"]
+
+    def iter_csv():
+        buffer = StringIO()
+        writer = csv.DictWriter(buffer, fieldnames=fieldnames)
+        writer.writeheader()
+        yield buffer.getvalue()
+        buffer.seek(0)
+        buffer.truncate(0)
+        for sale in db.query(Sale).order_by(Sale.date).yield_per(500):
+            row = {
+                k: _csv_safe(v.isoformat() if hasattr(v, "isoformat") else v)
+                for k, v in sale_data(sale).items()
+                if k != "id"
+            }
+            writer.writerow(row)
+            yield buffer.getvalue()
+            buffer.seek(0)
+            buffer.truncate(0)
+
+    return StreamingResponse(iter_csv(), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=sales.csv"})
 
 
 @api.post("/sales/import", tags=["sales"])
 async def import_sales(file: UploadFile = File(...), db: Session = Depends(get_db), user: User = Depends(require_permission("sales.create"))):
-    if not file.filename or not file.filename.endswith(".csv"): raise HTTPException(422, "Upload a CSV file")
-    reader = csv.DictReader((await file.read()).decode("utf-8").splitlines()); inserted = 0; errors = []
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(422, "Upload a CSV file")
+    raw = await file.read(MAX_SALES_IMPORT_BYTES + 1)
+    if len(raw) > MAX_SALES_IMPORT_BYTES:
+        raise HTTPException(413, f"CSV file exceeds maximum allowed size of {MAX_SALES_IMPORT_BYTES // (1024 * 1024)} MB")
+    try:
+        decoded = raw.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(400, "CSV file must be valid UTF-8 text") from exc
+
+    reader = csv.DictReader(decoded.splitlines())
+    inserted = 0
+    errors = []
     for line, row in enumerate(reader, start=2):
+        if line - 1 > MAX_SALES_IMPORT_ROWS:
+            raise HTTPException(422, f"CSV exceeds maximum allowed row count ({MAX_SALES_IMPORT_ROWS})")
         try:
-            product = db.get(Product, int(row["product_id"])); quantity = int(row["quantity_sold"])
-            if not product: raise ValueError("Unknown product_id")
+            product = db.get(Product, int(row["product_id"]))
+            quantity = int(row["quantity_sold"])
+            if not product:
+                raise ValueError("Unknown product_id")
             unit_price = float(row["unit_price"])
             discount = float(row.get("discount", 0))
             if quantity <= 0 or not isfinite(unit_price) or unit_price < 0 or not isfinite(discount) or not 0 <= discount <= 1:
                 raise ValueError("Quantity must be positive, price non-negative, and discount between 0 and 1")
-            sale = Sale(date=date.fromisoformat(row["date"]), product_id=product.id, quantity_sold=quantity,
-                        unit_price=unit_price, discount=discount, promotion=parse_csv_flag(row.get("promotion")),
-                        holiday=parse_csv_flag(row.get("holiday")), channel=row.get("channel", "store"),
-                        location=row.get("location", "Main Store"),
-                        revenue=round(quantity * unit_price * (1-discount), 2), data_source="csv_import")
-            db.add(sale); inserted += 1
-        except (KeyError, ValueError) as exc: errors.append({"line": line, "error": str(exc)})
-    audit(db, user, "import", "sales", "csv", {"inserted": inserted, "errors": len(errors)}); db.commit(); return {"inserted": inserted, "errors": errors[:20]}
-
-
-@api.post("/forecasts/generate", tags=["forecasts"])
-def generate_forecasts(body: ForecastRequest, db: Session = Depends(get_db), _: User = Depends(require_roles("admin", "business_owner"))):
-    products = [db.get(Product, body.product_id)] if body.product_id else db.query(Product).filter_by(status="active").all()
-    if not products or not products[0]: raise HTTPException(404, "Product not found")
-    generated = []
-    for product in products:
-        generated.extend(forecast_product(db, product, body.horizon_days))
-    models = sorted({row.model_name for row in generated})
-    return {"generated": len(generated), "horizon_days": body.horizon_days, "models": models}
-
+            sale = Sale(
+                date=date.fromisoformat(row["date"]),
+                product_id=product.id,
+                quantity_sold=quantity,
+                unit_price=unit_price,
+                discount=discount,
+                promotion=parse_csv_flag(row.get("promotion")),
+                holiday=parse_csv_flag(row.get("holiday")),
+                channel=row.get("channel", "store"),
+                location=row.get("location", "Main Store"),
+                revenue=round(quantity * unit_price * (1 - discount), 2),
+                data_source="csv_import",
+            )
+            db.add(sale)
+            inserted += 1
+        except (KeyError, ValueError, TypeError) as exc:
+            errors.append({"line": line, "error": str(exc)})
+    audit(db, user, "import", "sales", "csv", {"inserted": inserted, "errors": len(errors)})
+    db.commit()
+    return {"inserted": inserted, "total_errors": len(errors), "errors": errors[:100]}
 
 
 @api.get("/forecasts/{product_id}/series", tags=["forecasts"])
@@ -1535,17 +1837,21 @@ def forecast_series(product_id: int, history_days: int = Query(30, ge=7, le=365)
 
 @api.post("/insights/refresh", tags=["insights"])
 def refresh_insights(db: Session = Depends(get_db), _: User = Depends(require_roles("admin", "business_owner"))):
-    refresh_operational_insights(db); return {"status": "refreshed", "as_of": datetime.utcnow()}
+    refresh_operational_insights(db); return {"status": "refreshed", "as_of": _utcnow()}
 
 
 @api.get("/dashboard", tags=["analytics"])
 def dashboard(start: date | None = None, end: date | None = None, category_id: int | None = None, db: Session = Depends(get_db), _: User = Depends(require_permission("reports.view"))):
     end = end or date.today(); start = start or (end - timedelta(days=30))
+    if start > end:
+        raise HTTPException(400, "Start date must be on or before end date")
     product_query = db.query(Product).filter(Product.status == "active")
-    if category_id: product_query = product_query.filter(Product.category_id == category_id)
-    products = product_query.all(); ids = [p.id for p in products]
-    sales_query = db.query(Sale).filter(Sale.date >= start, Sale.date <= end)
-    if ids: sales_query = sales_query.filter(Sale.product_id.in_(ids))
+    if category_id:
+        product_query = product_query.filter(Product.category_id == category_id)
+    products = product_query.all()
+    ids = [p.id for p in products]
+    product_scope = Sale.product_id.in_(ids) if ids else False
+    sales_query = db.query(Sale).filter(Sale.date >= start, Sale.date <= end, product_scope)
     revenue = float(sales_query.with_entities(func.coalesce(func.sum(Sale.revenue), 0)).scalar())
     forecast_end = date.today() + timedelta(days=7)
     forecast_totals = dict(db.query(
@@ -1558,7 +1864,7 @@ def dashboard(start: date | None = None, end: date | None = None, category_id: i
     recent_sales = dict(db.query(
         Sale.product_id, func.sum(Sale.quantity_sold)
     ).filter(
-        Sale.product_id.in_(ids) if ids else False,
+        product_scope,
         Sale.date >= date.today() - timedelta(days=28),
         Sale.date <= date.today(),
     ).group_by(Sale.product_id).all())
@@ -1569,14 +1875,58 @@ def dashboard(start: date | None = None, end: date | None = None, category_id: i
     ))
     wastes = db.query(WastePrediction).filter(WastePrediction.calculated_for == date.today(), WastePrediction.product_id.in_(ids) if ids else False).all()
     reorders = db.query(ReorderRecommendation).filter(ReorderRecommendation.status == "draft", ReorderRecommendation.product_id.in_(ids) if ids else False).count()
-    trend = db.query(Sale.date, func.sum(Sale.revenue).label("revenue"), func.sum(Sale.quantity_sold).label("units")).filter(Sale.date >= start, Sale.date <= end).group_by(Sale.date).order_by(Sale.date).all()
-    by_category = db.query(Category.name, func.sum(Sale.revenue)).join(Product, Product.category_id == Category.id).join(Sale, Sale.product_id == Product.id).filter(Sale.date >= start, Sale.date <= end).group_by(Category.name).all()
-    return {"last_updated": datetime.utcnow(), "range": {"start": start, "end": end}, "kpis": {"total_products": len(products), "low_stock_products": sum(not p.is_weight_based and (p.reorder_point or 0) > 0 and float(p.current_stock or 0) * 5 < float(p.reorder_point or 0) for p in products), "expiring_soon_products": sum(bool(p.expiry_date and p.expiry_date <= date.today()+timedelta(days=7)) for p in products), "predicted_waste_value": round(sum(float(w.estimated_value or 0) for w in wastes), 2), "expected_demand": expected, "recommended_orders": reorders, "revenue": round(revenue, 2), "inventory_value": round(sum(float(p.current_stock or 0) * float(p.price or 0) for p in products), 2)}, "sales_trend": [{"date": d, "revenue": float(r), "units": int(u)} for d, r, u in trend], "category_sales": [{"name": n, "value": float(v)} for n, v in by_category]}
+    trend = db.query(Sale.date, func.sum(Sale.revenue).label("revenue"), func.sum(Sale.quantity_sold).label("units")).filter(Sale.date >= start, Sale.date <= end, product_scope).group_by(Sale.date).order_by(Sale.date).all()
+    by_category_query = db.query(Category.name, func.sum(Sale.revenue)).join(Product, Product.category_id == Category.id).join(Sale, Sale.product_id == Product.id).filter(Sale.date >= start, Sale.date <= end, product_scope)
+    if category_id:
+        by_category_query = by_category_query.filter(Category.id == category_id)
+    by_category = by_category_query.group_by(Category.name).all()
+    return {
+        "last_updated": _utcnow(),
+        "range": {"start": start, "end": end},
+        "kpis": {
+            "total_products": len(products),
+            "low_stock_products": sum(not p.is_weight_based and (p.reorder_point or 0) > 0 and float(p.current_stock or 0) * 5 < float(p.reorder_point or 0) for p in products),
+            "expiring_soon_products": sum(bool(p.expiry_date and p.expiry_date <= date.today() + timedelta(days=7)) for p in products),
+            "predicted_waste_value": round(sum(float(w.estimated_value or 0) for w in wastes), 2),
+            "expected_demand": expected,
+            "recommended_orders": reorders,
+            "revenue": round(revenue, 2),
+            "inventory_value": round(sum(float(p.current_stock or 0) * float(p.price or 0) for p in products), 2),
+        },
+        "sales_trend": [{"date": d, "revenue": float(r), "units": int(u)} for d, r, u in trend],
+        "category_sales": [{"name": n, "value": float(v)} for n, v in by_category],
+    }
 
 
 @api.get("/analytics/suppliers", tags=["analytics"])
 def supplier_analytics(db: Session = Depends(get_db), _: User = Depends(require_permission("reports.view"))):
-    return [{"supplier": s.name, "lead_time_days": s.lead_time_days, "reliability_score": s.reliability_score, "products": len(s.products), "open_orders": db.query(PurchaseOrder).filter(PurchaseOrder.supplier_id == s.id, PurchaseOrder.status.in_(["draft", "approved", "ordered"])).count()} for s in db.query(Supplier).all()]
+    suppliers = db.query(Supplier).order_by(Supplier.name).all()
+    product_counts = dict(
+        db.query(Product.supplier_id, func.count(Product.id))
+        .group_by(Product.supplier_id)
+        .all()
+    )
+    open_order_counts = dict(
+        db.query(PurchaseOrder.supplier_id, func.count(PurchaseOrder.id))
+        .filter(PurchaseOrder.status.in_(["draft", "approved", "ordered"]))
+        .group_by(PurchaseOrder.supplier_id)
+        .all()
+    )
+    return [
+        {
+            "supplier": s.name,
+            "lead_time_days": s.lead_time_days,
+            "reliability_score": s.reliability_score,
+            "products": int(product_counts.get(s.id, 0) or 0),
+            "open_orders": int(open_order_counts.get(s.id, 0) or 0),
+        }
+        for s in suppliers
+    ]
+
+
+@api.get("/forecasts/engine-status", tags=["forecasts"])
+def forecast_engine_status(_: User = Depends(require_permission("ai.forecast"))):
+    return get_forecast_engine_status()
 
 
 @api.get("/forecasts", tags=["forecasts"])
@@ -1597,8 +1947,7 @@ def list_forecasts(
     if (not rows or (product_id and len(rows) < horizon_days)) and product_id:
         p_obj = db.get(Product, product_id)
         if p_obj:
-            from ..services.forecasting import forecast_product
-            rows = forecast_product(db, p_obj, horizon_days)
+            rows = forecast_product(db, p_obj, horizon_days, persist=False)
     elif not rows:
         rows = db.query(Forecast).order_by(Forecast.forecast_date.desc()).limit(300).all()
 
@@ -1628,29 +1977,60 @@ def generate_forecasts(
     request: Request,
     body: ForecastRequest,
     db: Session = Depends(get_db),
-    user: User = Depends(require_roles("admin", "business_owner", "associate")),
-    _: User = Depends(require_permission("ai.forecast"))
+    user: User = Depends(require_permission("ai.forecast")),
 ):
     horizon = body.horizon_days or 14
-    query = db.query(Product).filter(Product.status == "active")
-    if body.product_id:
-        query = query.filter(Product.id == body.product_id)
-    products = query.all()
+    if body.product_id is not None:
+        product = db.get(Product, body.product_id)
+        if not product:
+            raise HTTPException(404, "Product not found")
+        products = [product]
+    else:
+        products = db.query(Product).filter(Product.status == "active").all()
 
-    total_generated = 0
+    generated = []
     for p in products:
-        results = forecast_product(db, p, horizon_days=horizon, persist=True)
-        total_generated += len(results)
+        generated.extend(forecast_product(db, p, horizon_days=horizon, persist=True))
 
-    audit(db, user, "generate_forecasts", "forecasts", "batch", {"horizon_days": horizon, "products_count": len(products), "records_generated": total_generated})
-    return {"generated": total_generated, "horizon_days": horizon}
+    models = sorted({row.model_name for row in generated})
+    total_generated = len(generated)
+    audit(
+        db,
+        user,
+        "generate_forecasts",
+        "forecasts",
+        "batch",
+        {"horizon_days": horizon, "products_count": len(products), "records_generated": total_generated},
+    )
+    db.commit()
+    return {
+        "generated": total_generated,
+        "forecasts_generated": total_generated,
+        "horizon_days": horizon,
+        "models": models,
+    }
 
 
 @api.get("/waste", tags=["waste"])
 def list_waste(risk: str | None = None, db: Session = Depends(get_db), _: User = Depends(require_permission("ai.waste_analysis"))):
     query = db.query(WastePrediction).filter(WastePrediction.calculated_for == date.today())
-    if risk: query = query.filter(WastePrediction.risk_level == risk.upper())
-    return [{"id": w.id, "product_id": w.product_id, "product_name": db.get(Product, w.product_id).name, "risk_level": w.risk_level, "units_at_risk": w.units_at_risk, "estimated_value": float(w.estimated_value), "recommendation": w.recommendation} for w in query.order_by(WastePrediction.estimated_value.desc())]
+    if risk:
+        query = query.filter(WastePrediction.risk_level == risk.upper())
+    rows = query.order_by(WastePrediction.estimated_value.desc()).all()
+    product_ids = {w.product_id for w in rows}
+    products = {p.id: p for p in db.query(Product).filter(Product.id.in_(product_ids)).all()} if product_ids else {}
+    return [
+        {
+            "id": w.id,
+            "product_id": w.product_id,
+            "product_name": products[w.product_id].name if w.product_id in products else f"Product #{w.product_id}",
+            "risk_level": w.risk_level,
+            "units_at_risk": w.units_at_risk,
+            "estimated_value": float(w.estimated_value),
+            "recommendation": w.recommendation,
+        }
+        for w in rows
+    ]
 
 
 @api.get("/expiry", tags=["expiry"])
@@ -1662,8 +2042,29 @@ def list_expiry(days: int = Query(7, ge=0, le=365), db: Session = Depends(get_db
 
 @api.get("/reorders", tags=["reorders"])
 def list_reorders(status_filter: str = "draft", db: Session = Depends(get_db), _: User = Depends(require_permission("reorder.view"))):
-    rows = db.query(ReorderRecommendation).filter_by(status=status_filter).order_by(ReorderRecommendation.created_at.desc()).all()
-    return [{"id": r.id, "product_id": r.product_id, "product_name": db.get(Product, r.product_id).name, "current_stock": db.get(Product, r.product_id).current_stock, "reorder_point": db.get(Product, r.product_id).reorder_point, "safety_stock": db.get(Product, r.product_id).safety_stock, "lead_time_days": db.get(Product, r.product_id).lead_time_days, "forecast_demand": r.forecast_demand, "recommended_quantity": r.recommended_quantity, "explanation": r.explanation, "status": r.status} for r in rows]
+    normalized_status = status_filter.strip().lower()
+    if normalized_status not in VALID_REORDER_STATUSES:
+        raise HTTPException(422, f"Invalid status filter. Allowed values: {', '.join(sorted(VALID_REORDER_STATUSES))}")
+    rows = db.query(ReorderRecommendation).filter_by(status=normalized_status).order_by(ReorderRecommendation.created_at.desc()).all()
+    product_ids = {r.product_id for r in rows}
+    products = {p.id: p for p in db.query(Product).filter(Product.id.in_(product_ids)).all()} if product_ids else {}
+    result = []
+    for r in rows:
+        product = products.get(r.product_id)
+        result.append({
+            "id": r.id,
+            "product_id": r.product_id,
+            "product_name": product.name if product else f"Product #{r.product_id}",
+            "current_stock": product.current_stock if product else 0,
+            "reorder_point": product.reorder_point if product else 0,
+            "safety_stock": product.safety_stock if product else 0,
+            "lead_time_days": product.lead_time_days if product else 0,
+            "forecast_demand": r.forecast_demand,
+            "recommended_quantity": r.recommended_quantity,
+            "explanation": r.explanation,
+            "status": r.status,
+        })
+    return result
 
 
 @api.post("/reorders/{recommendation_id}/action", tags=["reorders"])
@@ -1679,24 +2080,58 @@ def what_if(body: WhatIfRequest, db: Session = Depends(get_db), _: User = Depend
     product = db.get(Product, body.product_id)
     if not product: raise HTTPException(404, "Product not found")
     lead_time = body.lead_time_days if body.lead_time_days is not None else product.lead_time_days
-    normal_demand = forecast_sum(db, product, max(1, lead_time))
+    normal_demand = _forecast_sum_readonly(db, product, max(1, lead_time))
+    demand = round(normal_demand * (1 + body.demand_change_pct / 100))
     current_stock_val = float(product.current_stock or 0)
     order = max(0, demand + (product.safety_stock or 0) - current_stock_val)
-    shelf = max(0, (product.expiry_date-date.today()).days) if product.expiry_date else 365
-    shelf_demand = round(forecast_sum(db, product, min(30, shelf)) * (1 + body.demand_change_pct/100))
+    shelf = max(0, (product.expiry_date - date.today()).days) if product.expiry_date else 365
+    shelf_demand = round(_forecast_sum_readonly(db, product, min(30, shelf)) * (1 + body.demand_change_pct / 100)) if shelf > 0 else 0
     waste_units = max(0.0, current_stock_val - shelf_demand)
-    return {"product": product.name, "scenario": body.model_dump(), "forecast_demand_during_lead_time": demand, "stockout_risk": "HIGH" if current_stock_val < demand else "LOW", "waste_risk": "HIGH" if current_stock_val and waste_units/current_stock_val > .5 else ("MEDIUM" if waste_units else "LOW"), "recommended_order": int(order), "projected_price": round(float(product.price or 0) * (1+body.price_change_pct/100), 2)}
+    return {
+        "product": product.name,
+        "scenario": body.model_dump(),
+        "promotion_applied": body.promotion,
+        "forecast_demand_during_lead_time": demand,
+        "stockout_risk": "HIGH" if current_stock_val < demand else "LOW",
+        "waste_risk": "HIGH" if current_stock_val and waste_units / current_stock_val > .5 else ("MEDIUM" if waste_units else "LOW"),
+        "recommended_order": int(order),
+        "projected_price": round(float(product.price or 0) * (1 + body.price_change_pct / 100), 2),
+    }
 
 
 @api.get("/purchase-orders", tags=["purchase orders"])
 def list_pos(db: Session = Depends(get_db), _: User = Depends(require_permission("orders.view"))):
-    rows = db.query(PurchaseOrder).order_by(PurchaseOrder.created_at.desc()).all()
-    return [{"id": po.id, "supplier_id": po.supplier_id, "supplier_name": db.get(Supplier, po.supplier_id).name, "status": po.status, "expected_delivery": po.expected_delivery, "created_at": po.created_at, "items": [{"id": i.id, "product_id": i.product_id, "product_name": db.get(Product, i.product_id).name, "quantity": i.quantity, "received_quantity": i.received_quantity or 0, "unit_price": float(i.unit_price)} for i in po.items]} for po in rows]
+    rows = db.query(PurchaseOrder).options(joinedload(PurchaseOrder.supplier), joinedload(PurchaseOrder.items)).order_by(PurchaseOrder.created_at.desc()).all()
+    product_ids = {item.product_id for po in rows for item in po.items}
+    products = {p.id: p for p in db.query(Product).filter(Product.id.in_(product_ids)).all()} if product_ids else {}
+    return [
+        {
+            "id": po.id,
+            "supplier_id": po.supplier_id,
+            "supplier_name": po.supplier.name if po.supplier else "Unknown Supplier",
+            "status": po.status,
+            "expected_delivery": po.expected_delivery,
+            "created_at": po.created_at,
+            "items": [
+                {
+                    "id": i.id,
+                    "product_id": i.product_id,
+                    "product_name": products[i.product_id].name if i.product_id in products else f"Product #{i.product_id}",
+                    "quantity": i.quantity,
+                    "received_quantity": i.received_quantity or 0,
+                    "unit_price": float(i.unit_price),
+                }
+                for i in po.items
+            ],
+        }
+        for po in rows
+    ]
 
 
 @api.post("/purchase-orders", status_code=201, tags=["purchase orders"])
 def create_po(body: PurchaseOrderInput, db: Session = Depends(get_db), user: User = Depends(require_permission("orders.create"))):
-    supplier = db.get(Supplier, body.supplier_id)
+    supplier_id = _parse_id(db, body.supplier_id, "supplier_id")
+    supplier = db.get(Supplier, supplier_id)
     if not supplier: raise HTTPException(422, "Supplier does not exist")
     po = PurchaseOrder(supplier_id=supplier.id, expected_delivery=body.expected_delivery or date.today()+timedelta(days=supplier.lead_time_days), created_by=user.id)
     db.add(po); db.flush()
@@ -1709,40 +2144,60 @@ def create_po(body: PurchaseOrderInput, db: Session = Depends(get_db), user: Use
 
 @api.post("/purchase-orders/from-reorders", status_code=201, tags=["purchase orders"])
 def convert_reorders_to_pos(body: ConvertReordersInput, db: Session = Depends(get_db), user: User = Depends(require_permission("orders.create"))):
-    recommendations = db.query(ReorderRecommendation).filter(ReorderRecommendation.id.in_(body.recommendation_ids)).all()
+    recommendations = (
+        db.query(ReorderRecommendation)
+        .filter(
+            ReorderRecommendation.id.in_(body.recommendation_ids),
+            ReorderRecommendation.status == "draft",
+        )
+        .with_for_update()
+        .all()
+    )
     if not recommendations:
-        raise HTTPException(404, "No recommendations found")
-    
-    by_supplier: dict[int, list[tuple[ReorderRecommendation, Product]]] = {}
+        raise HTTPException(404, "No draft recommendations found")
+
+    product_ids = {r.product_id for r in recommendations}
+    products = {p.id: p for p in db.query(Product).filter(Product.id.in_(product_ids)).all()} if product_ids else {}
+    by_supplier: dict[Any, list[tuple[ReorderRecommendation, Product]]] = {}
     for r in recommendations:
-        product = db.get(Product, r.product_id)
-        if not product:
+        product = products.get(r.product_id)
+        if not product or not product.supplier_id:
             continue
         by_supplier.setdefault(product.supplier_id, []).append((r, product))
-    
+
+    if not by_supplier:
+        raise HTTPException(422, "None of the selected draft recommendations are linked to a valid supplier")
+
+    suppliers = {s.id: s for s in db.query(Supplier).filter(Supplier.id.in_(by_supplier.keys())).all()}
+    missing_suppliers = [str(sid) for sid in by_supplier if sid not in suppliers]
+    if missing_suppliers:
+        raise HTTPException(422, "One or more selected recommendations reference a missing supplier")
+
     created_pos = []
     for supplier_id, rec_pairs in by_supplier.items():
-        supplier = db.get(Supplier, supplier_id)
-        delivery = date.today() + timedelta(days=supplier.lead_time_days if supplier else 3)
+        supplier = suppliers[supplier_id]
+        delivery = date.today() + timedelta(days=supplier.lead_time_days)
         po = PurchaseOrder(supplier_id=supplier_id, expected_delivery=delivery, created_by=user.id, status="draft")
         db.add(po)
         db.flush()
-        
+
         for r, product in rec_pairs:
             qty = max(1, r.recommended_quantity)
-            db.add(PurchaseOrderItem(purchase_order_id=po.id, product_id=product.id, quantity=qty, unit_price=float(product.price)))
-            r.status = "approved"  # marked as approved / converted
-        
+            unit_cost = float(product.purchase_price if product.purchase_price is not None else product.price)
+            db.add(PurchaseOrderItem(purchase_order_id=po.id, product_id=product.id, quantity=qty, unit_price=unit_cost))
+            r.status = "approved"
+
         audit(db, user, "convert_from_reorder", "purchase_order", po.id, {"items_count": len(rec_pairs)})
         created_pos.append(po.id)
-    
+
     db.commit()
     return {"created_pos": created_pos, "message": f"Successfully created {len(created_pos)} purchase order(s)"}
 
 
 @api.post("/purchase-orders/{po_id}/receive", tags=["purchase orders"])
 def receive_po(po_id: str, body: POReceiveInput, db: Session = Depends(get_db), user: User = Depends(require_permission("orders.update"))):
-    po = db.query(PurchaseOrder).filter(PurchaseOrder.id == po_id).with_for_update().first()
+    parsed_po_id = _parse_id(db, po_id, "po_id")
+    po = db.query(PurchaseOrder).filter(PurchaseOrder.id == parsed_po_id).with_for_update().first()
     if not po:
         raise HTTPException(404, "Purchase order not found")
     if po.status == "received":
@@ -1790,10 +2245,21 @@ def receive_po(po_id: str, body: POReceiveInput, db: Session = Depends(get_db), 
 
 @api.post("/purchase-orders/{po_id}/status", tags=["purchase orders"])
 def update_po_status(po_id: str, body: StatusUpdate, db: Session = Depends(get_db), user: User = Depends(require_permission("orders.update"))):
-    po = db.get(PurchaseOrder, po_id)
-    if not po: raise HTTPException(404, "Purchase order not found")
-    if body.status in {"approved", "ordered"} and user.role not in {"admin", "business_owner"}: raise HTTPException(403, "Business owner approval required")
-    po.status = body.status; audit(db, user, "status_change", "purchase_order", po.id, {"status": body.status}); db.commit(); return {"id": po.id, "status": po.status}
+    parsed_po_id = _parse_id(db, po_id, "po_id")
+    po = db.query(PurchaseOrder).filter(PurchaseOrder.id == parsed_po_id).with_for_update().first()
+    if not po:
+        raise HTTPException(404, "Purchase order not found")
+    if body.status in {"approved", "ordered"} and user.role not in {"admin", "business_owner"}:
+        raise HTTPException(403, "Business owner approval required")
+    if body.status == po.status:
+        return {"id": po.id, "status": po.status}
+    allowed_next = PO_STATUS_TRANSITIONS.get(po.status, set())
+    if body.status not in allowed_next:
+        raise HTTPException(409, f"Cannot transition purchase order from '{po.status}' to '{body.status}'")
+    po.status = body.status
+    audit(db, user, "status_change", "purchase_order", po.id, {"status": body.status})
+    db.commit()
+    return {"id": po.id, "status": po.status}
 
 
 @api.get("/knowledge", tags=["knowledge"])
@@ -1802,7 +2268,9 @@ def list_knowledge(db: Session = Depends(get_db), _: User = Depends(require_perm
 
 
 @api.post("/knowledge", status_code=201, tags=["knowledge"])
-def create_knowledge(title: str, body: str, db: Session = Depends(get_db), user: User = Depends(require_roles("admin", "business_owner"))):
+def create_knowledge(payload: KnowledgeInput, db: Session = Depends(get_db), user: User = Depends(require_roles("admin", "business_owner"))):
+    title = payload.title.strip()
+    body = payload.body
     document = KnowledgeDocument(title=title, body=body); db.add(document); db.flush()
     chunks = []
     paragraphs = [part.strip() for part in re.split(r"\n\s*\n", body) if part.strip()]
@@ -1846,30 +2314,32 @@ def trigger_model_training(db: Session = Depends(get_db), user: User = Depends(r
     from pathlib import Path
     root = Path(__file__).resolve().parents[3]
     train_script = root / "ml" / "train_forecasts.py"
+    if not train_script.is_file():
+        raise HTTPException(503, "Offline model training script is not available in this backend image.")
     spec = importlib.util.spec_from_file_location("train_forecasts", str(train_script))
     if not spec or not spec.loader:
         raise HTTPException(500, "Could not load ML training module")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    from ..config import get_settings
+    settings = get_settings()
     business_id = user.business_id
     if business_id is None:
-        business_id = db.query(Product.business_id).filter(Product.sku.like("SKU-%")).first()
-        business_id = business_id[0] if business_id else None
+        business_row = db.query(Product.business_id).filter(Product.sku.like("SKU-%")).first()
+        business_id = business_row[0] if business_row else None
     if business_id is None:
         raise HTTPException(422, "No imported supermarket sales dataset is available for training")
-    results = module.train(get_settings().database_url, business_id=business_id, sku_prefix="SKU-")
+    results = module.train(settings.database_url, business_id=business_id, sku_prefix="SKU-")
     audit(db, user, "train_models", "model_runs", "batch", {"models_count": len(results)})
+    db.commit()
     return {"message": "Models trained and evaluated successfully", "results": results}
 
 
 @api.get("/system/info", tags=["system"])
-def system_info(user: User = Depends(get_current_user)):
-    from ..config import get_settings
+def system_info(_: User = Depends(require_roles("admin", "business_owner"))):
     settings = get_settings()
     model_license_notice = None
     restricted_qwen = settings.chatbot_model_local_only and settings.chatbot_model_id == "Qwen/Qwen2.5-3B-Instruct"
-    production = settings.environment.strip().lower() in {"production", "prod"}
+    production = is_production_env(settings)
     license_blocked = restricted_qwen and production and not settings.qwen_commercial_license_confirmed
     if restricted_qwen and settings.qwen_commercial_license_confirmed:
         model_license_notice = "Operator license confirmation is enabled; maintain a valid commercial license for this checkpoint."
@@ -1877,7 +2347,6 @@ def system_info(user: User = Depends(get_current_user)):
         model_license_notice = "Qwen Research License: non-commercial use only; obtain a separate license before commercial use."
     local_model_ready = False
     if settings.chatbot_model_local_only:
-        import os
         from pathlib import Path
         project_cache = Path(__file__).resolve().parents[3] / ".hf_cache"
         hf_home = Path(os.environ.get("HF_HOME", str(project_cache)))
@@ -1897,8 +2366,9 @@ def system_info(user: User = Depends(get_current_user)):
         "llm_model": settings.chatbot_model_id if settings.chatbot_model_local_only else settings.llm_model,
         "llm_base_url": "Local model cache" if settings.chatbot_model_local_only else settings.llm_base_url,
         "llm_model_license_notice": model_license_notice,
-        "rate_limiting": "20 requests/minute (SlowAPI)",
-        "auth_security": "JWT RBAC with PBKDF2-SHA256 password hashing",
+        "rate_limiting": "Per-endpoint limits via SlowAPI (e.g., login 15/min, chat 20/min, forecasts 10/min, seed 2/min)",
+        "auth_security": "PyJWT RBAC with direct bcrypt password hashing",
+        "forecast_engine_status": get_forecast_engine_status(),
         "version": "1.0.0"
     }
 
@@ -1907,15 +2377,25 @@ def system_info(user: User = Depends(get_current_user)):
 @limiter.limit("20/minute")
 async def chat(request: Request, body: ChatRequest, db: Session = Depends(get_db), user: User = Depends(require_permission("ai.chat"))):
     conversation = db.get(ChatbotConversation, body.conversation_id) if body.conversation_id else None
-    if conversation and conversation.user_id != user.id: raise HTTPException(403, "Conversation belongs to another user")
-    active_business_id = user.business_id or db.info.get("business_id")
-    if not active_business_id:
-        first_biz = db.query(Business.id).filter(Business.is_active.is_(True)).first()
-        active_business_id = first_biz[0] if first_biz else 1
-    if "business_id" not in db.info or db.info.get("business_id") is None:
+    if conversation and conversation.user_id != user.id:
+        raise HTTPException(403, "Conversation belongs to another user")
+    if user.business_id is not None:
+        active_business_id = user.business_id
+    elif user.role == "admin" and body.business_id is not None:
+        parsed_bid = _parse_id(db, body.business_id, "business_id")
+        target_business = db.get(Business, parsed_bid)
+        if not target_business or not target_business.is_active:
+            raise HTTPException(404, "Selected business workspace not found or inactive.")
+        active_business_id = target_business.id
+        # Scope subsequent ORM and RLS queries strictly to the selected tenant.
+        db.info.pop("super_admin", None)
         db.info["business_id"] = active_business_id
+    else:
+        raise HTTPException(400, "An explicit business workspace is required to use the assistant.")
     if not conversation:
-        conversation = ChatbotConversation(business_id=active_business_id, user_id=user.id, title=body.message[:80]); db.add(conversation); db.flush()
+        conversation = ChatbotConversation(business_id=active_business_id, user_id=user.id, title=body.message[:80])
+        db.add(conversation)
+        db.flush()
     response, intent, tool_data, citations = await chatbot_answer(db, body.message)
     db.add(ChatbotMessage(business_id=active_business_id, conversation_id=conversation.id, role="user", content=body.message, intent=intent))
     db.add(ChatbotMessage(business_id=active_business_id, conversation_id=conversation.id, role="assistant", content=response, intent=intent, citations=[{"title": c["title"], "section": c["section"]} for c in citations]))

@@ -1,17 +1,18 @@
 from collections.abc import Callable
-from datetime import datetime
 from typing import Generator, Optional
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import OAuth2PasswordBearer
-from jose import JWTError, jwt
-from sqlalchemy import inspect
+from sqlalchemy import func, inspect
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm.exc import DetachedInstanceError
 from .config import get_settings
 from .database_manager import get_admin_session, get_local_session, get_master_session, is_single_database_mode
-from .models import AuthSession, Business, User, UserPermission
-from .security import ALGORITHM
+from .models import AuthSession, Business, User, UserPermission, utc_now
+from .security import InvalidTokenError, decode_token
 
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/auth/login", auto_error=False)
+_CATALOG_SCHEMA_VERIFIED_ENGINES: set[int] = set()
 
 
 def get_admin_db() -> Generator[Session, None, None]:
@@ -43,19 +44,24 @@ def get_current_user(
         )
 
     try:
-        payload = jwt.decode(auth_token, get_settings().secret_key, algorithms=[ALGORITHM])
+        payload = decode_token(auth_token, get_settings().secret_key)
         email = payload.get("sub")
         session_id = payload.get("sid")
         if not email or not session_id or payload.get("type") != "access":
             raise ValueError("invalid token")
-    except (JWTError, ValueError):
+    except (InvalidTokenError, ValueError):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or expired access token."
         )
 
     admin_db.info["auth_email"] = email
-    user = admin_db.query(User).options(joinedload(User.business)).filter(User.email == email, User.is_active.is_(True)).first()
+    user = (
+        admin_db.query(User)
+        .options(joinedload(User.business))
+        .filter(func.lower(User.email) == str(email).lower(), User.is_active.is_(True))
+        .first()
+    )
     if not user:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
@@ -72,7 +78,7 @@ def get_current_user(
         AuthSession.id == session_id,
         AuthSession.user_id == user.id,
         AuthSession.revoked_at.is_(None),
-        AuthSession.expires_at > datetime.utcnow(),
+        AuthSession.expires_at > utc_now(),
     ).first()
     if not active_session:
         raise HTTPException(
@@ -86,7 +92,7 @@ def get_current_user(
         if not business and user.business_id:
             try:
                 business = admin_db.get(Business, user.business_id)
-            except Exception:
+            except (DetachedInstanceError, SQLAlchemyError):
                 business = None
         if not business or not business.is_active:
             raise HTTPException(
@@ -109,8 +115,7 @@ def get_current_user(
 def require_roles(*roles: str) -> Callable:
     """Enforce allowed roles (Administrator, Business Owner, Associate)."""
     def check(user: User = Depends(get_current_user)) -> User:
-        owner_access = user.role == "business_owner" and "business_owner" in roles
-        if user.role not in roles and user.role != "admin" and not owner_access:
+        if user.role not in roles and user.role != "admin":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Access denied for role '{user.role}'."
@@ -188,7 +193,6 @@ def require_receipt_ai(
 
 def get_local_db(
     user: User = Depends(get_current_user),
-    admin_db: Session = Depends(get_admin_db)
 ) -> Generator[Session, None, None]:
     """
     Yields a connection pool session to the business's dedicated local database.
@@ -206,11 +210,11 @@ def get_local_db(
         dbname = getattr(user, "local_database_name_val", None) or f"local_business_{user.business_id}"
 
     db = get_local_session(dbname)
-    if user.role == "admin":
-        db.info["super_admin"] = True
-    elif user.business_id is not None:
-        db.info["business_id"] = user.business_id
     try:
+        if user.role == "admin":
+            db.info["super_admin"] = True
+        elif user.business_id is not None:
+            db.info["business_id"] = user.business_id
         yield db
     finally:
         db.close()
@@ -225,21 +229,29 @@ def get_catalog_business_db(
     if is_single_database_mode():
         from .db import SessionLocal
         db = SessionLocal()
-        required_columns = {"brand", "subcategory", "description", "purchase_price", "mrp", "gst_percentage", "barcode", "master_product_id"}
-        product_columns = {column["name"] for column in inspect(db.get_bind()).get_columns("products")}
-        if not required_columns.issubset(product_columns):
-            db.close()
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="Shared catalog storage is not migrated yet. Apply Alembic migration 0013_shared_receipts_purchases.",
-            )
-        db.info["business_id"] = user.business_id
-        db.info["auth_email"] = user.email
     else:
         dbname = getattr(user, "local_database_name_val", None) or f"local_business_{user.business_id}"
         db = get_local_session(dbname)
-        db.info["business_id"] = user.business_id
     try:
+        if is_single_database_mode():
+            bind = db.get_bind()
+            engine_key = id(bind)
+            if engine_key not in _CATALOG_SCHEMA_VERIFIED_ENGINES:
+                required_columns = {
+                    "brand", "subcategory", "description", "purchase_price",
+                    "mrp", "gst_percentage", "barcode", "master_product_id",
+                }
+                product_columns = {column["name"] for column in inspect(bind).get_columns("products")}
+                if not required_columns.issubset(product_columns):
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Shared catalog storage is not migrated yet. Apply Alembic migration 0013_shared_receipts_purchases.",
+                    )
+                _CATALOG_SCHEMA_VERIFIED_ENGINES.add(engine_key)
+            db.info["business_id"] = user.business_id
+            db.info["auth_email"] = user.email
+        else:
+            db.info["business_id"] = user.business_id
         yield db
     finally:
         db.close()
@@ -247,7 +259,6 @@ def get_catalog_business_db(
 
 def get_master_db(
     user: User = Depends(get_current_user),
-    admin_db: Session = Depends(get_admin_db)
 ) -> Generator[Session, None, None]:
     """
     Yields a connection pool session to the business's corresponding master database.
@@ -258,11 +269,11 @@ def get_master_db(
         b_type = getattr(user, "business_type_val", "grocery")
 
     db = get_master_session(b_type)
-    if user.role == "admin":
-        db.info["super_admin"] = True
-    elif user.business_id is not None:
-        db.info["business_id"] = user.business_id
     try:
+        if user.role == "admin":
+            db.info["super_admin"] = True
+        elif user.business_id is not None:
+            db.info["business_id"] = user.business_id
         yield db
     finally:
         db.close()

@@ -5,14 +5,13 @@ BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND))
 
 from app.config import get_settings
-import psycopg2
-from psycopg2.extensions import ISOLATION_LEVEL_AUTOCOMMIT
+import psycopg as psycopg2
 
 def check_and_create_db():
     base_url = get_settings().database_url.replace("postgresql+psycopg://", "postgresql://")
     print(f"Connecting to base connection...")
     conn = psycopg2.connect(base_url)
-    conn.set_isolation_level(ISOLATION_LEVEL_AUTOCOMMIT)
+    conn.autocommit = True
     cur = conn.cursor()
     
     cur.execute("SELECT 1 FROM pg_database WHERE datname='inventory_system'")

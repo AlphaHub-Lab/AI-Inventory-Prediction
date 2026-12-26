@@ -26,28 +26,7 @@ endpoints = [
     '/api/reorders/overview',
     '/api/reorders/catalog-search?q=bandage',
     # Receipts Ingestion
-    '/api/receipts',
-    # 38-Table Database System
-    '/api/inventory-system/status',
-    '/api/inventory-system/roles',
-    '/api/inventory-system/permissions',
-    '/api/inventory-system/users',
-    '/api/inventory-system/sessions',
-    '/api/inventory-system/business-types',
-    '/api/inventory-system/businesses',
-    '/api/inventory-system/master-catalog',
-    '/api/inventory-system/business-products',
-    '/api/inventory-system/suppliers',
-    '/api/inventory-system/customers',
-    '/api/inventory-system/inventory/batches',
-    '/api/inventory-system/inventory/transactions',
-    '/api/inventory-system/purchases',
-    '/api/inventory-system/sales',
-    '/api/inventory-system/ai/recommendations',
-    '/api/inventory-system/reorders',
-    '/api/inventory-system/receipt-imports',
-    '/api/inventory-system/audit-logs',
-    '/api/inventory-system/system-settings'
+    '/api/receipts'
 ]
 
 success = 0

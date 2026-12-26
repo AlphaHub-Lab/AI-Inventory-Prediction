@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { Activity, AlertTriangle, Building2, Database, IndianRupee, PackageCheck, RefreshCw, ShieldCheck, Users } from 'lucide-react'
+import { Activity, AlertTriangle, Building2, Database, IndianRupee, PackageCheck, RefreshCw, ShieldCheck, Users, X } from 'lucide-react'
 import { CartesianGrid, Cell, Legend, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { api } from '../lib/api'
 import LoadingState from '../components/LoadingState'
@@ -8,9 +8,9 @@ import type { PageKey } from '../components/Layout'
 
 type AdminDashboardData = {
   last_updated: string
-  businesses: { id: number; name: string; is_active: boolean }[]
+  businesses: { id: string | number; name: string; is_active: boolean }[]
   categories: string[]
-  business_performance: { id: number; name: string; owner_email: string; is_active: boolean; accounts: number; products: number; low_stock: number; transactions: number; revenue: number }[]
+  business_performance: { id: string | number; name: string; owner_email: string; is_active: boolean; accounts: number; products: number; low_stock: number; transactions: number; revenue: number }[]
   kpis: { businesses: number; accounts: number; products: number; low_stock: number; revenue: number; recommended_orders: number; expected_demand: number; predicted_waste_value: number; inventory_value: number }
   sales_trend: { date: string; revenue: number; units: number }[]
   category_sales: { name: string; value: number }[]
@@ -26,15 +26,14 @@ function sanitizeError(e: unknown, fallback: string): string {
     const msg = e.message
     if (
       msg.includes('psycopg') ||
-      msg.includes('SQL') ||
-      msg.includes('relation') ||
-      msg.includes('column') ||
       msg.includes('UndefinedColumn') ||
-      msg.includes('syntax error') ||
+      msg.includes('UndefinedTable') ||
+      msg.includes('syntax error at') ||
       msg.includes('OperationalError') ||
       msg.includes('ProgrammingError') ||
-      msg.includes('503') ||
-      msg.includes('500')
+      msg.includes('SQLAlchemy') ||
+      /\brelation "[^"]+" does not exist/i.test(msg) ||
+      /\bcolumn [^\s]+ does not exist/i.test(msg)
     ) {
       return 'Database service is initializing or temporarily busy. Please refresh in a moment.'
     }
@@ -51,9 +50,10 @@ export default function AdminDashboardPage({ onNavigate }: { onNavigate: (page: 
   const [data, setData] = useState<AdminDashboardData | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [confirmSeed, setConfirmSeed] = useState(false)
 
   useEffect(() => {
-    let alive = true
+    const controller = new AbortController()
     const end = new Date()
     const start = new Date()
     start.setDate(end.getDate() - days)
@@ -62,21 +62,31 @@ export default function AdminDashboardPage({ onNavigate }: { onNavigate: (page: 
     if (category !== 'all') params.set('category', category)
     setLoading(true)
     setError('')
-    api<AdminDashboardData>(`/api/admin/dashboard?${params}`)
-      .then(result => { if (alive) setData(result) })
-      .catch(reason => { if (alive) setError(sanitizeError(reason, 'Unable to load global business signals.')) })
-      .finally(() => { if (alive) setLoading(false) })
-    return () => { alive = false }
+    api<AdminDashboardData>(`/api/admin/dashboard?${params}`, { signal: controller.signal })
+      .then(result => { if (!controller.signal.aborted) setData(result) })
+      .catch(reason => { if (!controller.signal.aborted) setError(sanitizeError(reason, 'Unable to load global business signals.')) })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false) })
+    return () => controller.abort()
   }, [days, businessId, category, refreshKey])
 
+  useEffect(() => {
+    if (!confirmSeed) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !loading) setConfirmSeed(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [confirmSeed, loading])
+
   const seedDemoData = async () => {
+    setConfirmSeed(false)
     setLoading(true)
     setError('')
     try {
       await api('/api/admin/seed', { method: 'POST' })
       setRefreshKey(v => v + 1)
     } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'Unable to seed test data.')
+      setError(sanitizeError(reason, 'Unable to seed test data.'))
     } finally {
       setLoading(false)
     }
@@ -85,10 +95,10 @@ export default function AdminDashboardPage({ onNavigate }: { onNavigate: (page: 
   const selectedBusiness = data?.businesses.find(row => String(row.id) === businessId)
   const stats = data?.kpis
   const cards = stats ? [
-    { label: 'Active businesses', value: stats.businesses.toLocaleString(), sub: 'Platform-wide workspaces', icon: Building2, tone: 'green' },
-    { label: 'Active products', value: stats.products.toLocaleString(), sub: 'Across selected scope', icon: PackageCheck, tone: 'mint' },
-    { label: 'Low-stock items', value: stats.low_stock.toLocaleString(), sub: 'Below 20% of reorder threshold', icon: AlertTriangle, tone: 'orange' },
-    { label: `Revenue · ${days} days`, value: `₹${stats.revenue.toLocaleString('en-IN', { maximumFractionDigits: 1 })}`, sub: 'Recorded sales across workspaces', icon: IndianRupee, tone: 'blue' },
+    { label: 'Active businesses', value: (stats.businesses ?? 0).toLocaleString(), sub: 'Platform-wide workspaces', icon: Building2, tone: 'green' },
+    { label: 'Active products', value: (stats.products ?? 0).toLocaleString(), sub: 'Across selected scope', icon: PackageCheck, tone: 'mint' },
+    { label: 'Low-stock items', value: (stats.low_stock ?? 0).toLocaleString(), sub: 'Below 20% of reorder threshold', icon: AlertTriangle, tone: 'orange' },
+    { label: `Revenue · ${days} days`, value: `₹${(stats.revenue ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 1 })}`, sub: 'Recorded sales across workspaces', icon: IndianRupee, tone: 'blue' },
   ] : []
 
   return <ErrorBoundary><div className="global-dashboard">
@@ -99,15 +109,15 @@ export default function AdminDashboardPage({ onNavigate }: { onNavigate: (page: 
         <p>{selectedBusiness ? `${selectedBusiness.name} workspace` : 'Live signals across every business workspace'}{data ? ` · Updated ${new Date(data.last_updated).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}` : ''}</p>
       </div>
       <div className="header-actions">
-        <button className="secondary-button" onClick={() => void seedDemoData()} disabled={loading} title="Seed complete demo workspace, products, suppliers, and sales history"><Database size={15}/>Seed demo data</button>
-        <button className="secondary-button" onClick={() => setRefreshKey(value => value + 1)} disabled={loading} title="Refresh global business signals"><RefreshCw size={15} className={loading ? 'animate-spin' : ''}/>Refresh</button>
-        <button className="primary-button" onClick={() => onNavigate('admin')}><ShieldCheck size={15}/>Administrator controls</button>
+        <button type="button" className="secondary-button" onClick={() => setConfirmSeed(true)} disabled={loading} title="Seed complete demo workspace, products, suppliers, and sales history"><Database size={15}/>Seed demo data</button>
+        <button type="button" className="secondary-button" onClick={() => setRefreshKey(value => value + 1)} disabled={loading} title="Refresh global business signals"><RefreshCw size={15} className={loading ? 'animate-spin' : ''}/>Refresh</button>
+        <button type="button" className="primary-button" onClick={() => onNavigate('admin')}><ShieldCheck size={15}/>Administrator controls</button>
       </div>
     </header>
 
     <section className="global-filters" aria-label="Global dashboard filters">
-      <div className="filter-group"><span className="filter-label">Date range</span><div className="range-options" role="group" aria-label="Date range">{[7, 14, 30, 90].map(value => <button key={value} className={days === value ? 'selected' : ''} onClick={() => setDays(value)}>Last {value}d</button>)}</div></div>
-      <label className="global-filter-select"><span>Business</span><select value={businessId} onChange={event => setBusinessId(event.target.value)}><option value="all">All businesses</option>{data?.businesses.map(row => <option key={row.id} value={row.id}>{row.name}{row.is_active ? '' : ' · Suspended'}</option>)}</select></label>
+      <div className="filter-group"><span className="filter-label">Date range</span><div className="range-options" role="group" aria-label="Date range">{[7, 14, 30, 90].map(value => <button type="button" key={value} aria-pressed={days === value} className={days === value ? 'selected' : ''} onClick={() => setDays(value)}>Last {value}d</button>)}</div></div>
+      <label className="global-filter-select"><span>Business</span><select value={businessId} onChange={event => setBusinessId(event.target.value)}><option value="all">All businesses</option>{data?.businesses.map(row => <option key={String(row.id)} value={String(row.id)}>{row.name}{row.is_active ? '' : ' · Suspended'}</option>)}</select></label>
       <label className="global-filter-select"><span>Category</span><select value={category} onChange={event => setCategory(event.target.value)}><option value="all">All categories</option>{data?.categories.map(name => <option key={name} value={name}>{name}</option>)}</select></label>
     </section>
 
@@ -129,19 +139,59 @@ export default function AdminDashboardPage({ onNavigate }: { onNavigate: (page: 
         </article>
         <article className="panel global-category-panel">
           <div className="panel-heading"><div><h2>Category contribution</h2><p>Revenue distribution for the selected scope</p></div><span className="global-panel-icon"><Database size={16}/></span></div>
-          {data.category_sales.length ? <ResponsiveContainer width="100%" height={300}><PieChart><Pie data={data.category_sales} dataKey="value" nameKey="name" innerRadius={62} outerRadius={100} paddingAngle={2} label={({ name, percent }) => `${name} ${(percent * 100).toFixed(0)}%`} labelLine={false} fontSize={10}>{data.category_sales.map((entry, index) => <Cell key={entry.name} fill={chartColors[index % chartColors.length]}/>)}</Pie><Tooltip formatter={(value: number) => `₹${value.toLocaleString('en-IN')}`}/></PieChart></ResponsiveContainer> : <div className="global-chart-empty"><Database size={22}/><span>No category revenue in this date range.</span></div>}
+          {data.category_sales.length ? <ResponsiveContainer width="100%" height={300}><PieChart><Pie data={data.category_sales} dataKey="value" nameKey="name" innerRadius={62} outerRadius={100} paddingAngle={2} label={({ name, percent }) => `${name} ${((Number.isFinite(percent) ? (percent ?? 0) : 0) * 100).toFixed(0)}%`} labelLine={false} fontSize={10}>{data.category_sales.map((entry, index) => <Cell key={entry.name} fill={chartColors[index % chartColors.length]}/>)}</Pie><Tooltip formatter={(value: number) => `₹${value.toLocaleString('en-IN')}`}/></PieChart></ResponsiveContainer> : <div className="global-chart-empty"><Database size={22}/><span>No category revenue in this date range.</span></div>}
         </article>
       </section>
 
       <section className="panel business-performance-panel">
-        <div className="panel-heading"><div><h2>Business performance</h2><p>Compare every workspace for the selected period. Select a row to inspect its trend.</p></div><span className="business-row-count"><Users size={14}/>{data.business_performance.length} workspaces</span></div>
+        <div className="panel-heading"><div><h2>Business performance</h2><p>Compare every workspace for the selected period. Select a business name to inspect its trend.</p></div><span className="business-row-count"><Users size={14}/>{data.business_performance.length} workspaces</span></div>
         <div className="table-wrap"><table className="admin-table global-business-table"><thead><tr><th>Business / owner</th><th>Accounts</th><th>Products</th><th>Low stock</th><th>Transactions</th><th>Revenue</th><th>Status</th></tr></thead><tbody>
-          {data.business_performance.map(row => <tr key={row.id} className={businessId === String(row.id) ? 'selected-business-row' : ''} tabIndex={0} role="button" onClick={() => setBusinessId(businessId === String(row.id) ? 'all' : String(row.id))} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); setBusinessId(businessId === String(row.id) ? 'all' : String(row.id)) } }} title={`Show ${row.name} trend`}><td><strong>{row.name}</strong><small>{row.owner_email}</small></td><td>{row.accounts.toLocaleString()}</td><td>{row.products.toLocaleString()}</td><td className={row.low_stock ? 'low-stock-value' : ''}>{row.low_stock.toLocaleString()}</td><td>{row.transactions.toLocaleString()}</td><td><strong>₹{row.revenue.toLocaleString('en-IN', { maximumFractionDigits: 1 })}</strong></td><td><span className={`business-state ${row.is_active ? 'active' : 'disabled'}`}>{row.is_active ? 'Active' : 'Suspended'}</span></td></tr>)}
+          {data.business_performance.map(row => {
+            const isSelected = businessId === String(row.id)
+            return <tr key={String(row.id)} className={isSelected ? 'selected-business-row' : ''}>
+              <td>
+                <button
+                  type="button"
+                  onClick={() => setBusinessId(isSelected ? 'all' : String(row.id))}
+                  aria-pressed={isSelected}
+                  style={{ background: 'transparent', border: 'none', padding: 0, textAlign: 'left', cursor: 'pointer', color: 'inherit', font: 'inherit' }}
+                  title={`Show ${row.name} trend`}
+                >
+                  <strong style={{ display: 'block', textDecoration: isSelected ? 'underline' : 'none' }}>{row.name}</strong>
+                  <small>{row.owner_email}</small>
+                </button>
+              </td>
+              <td>{(row.accounts ?? 0).toLocaleString()}</td>
+              <td>{(row.products ?? 0).toLocaleString()}</td>
+              <td className={row.low_stock ? 'low-stock-value' : ''}>{(row.low_stock ?? 0).toLocaleString()}</td>
+              <td>{(row.transactions ?? 0).toLocaleString()}</td>
+              <td><strong>₹{(row.revenue ?? 0).toLocaleString('en-IN', { maximumFractionDigits: 1 })}</strong></td>
+              <td><span className={`business-state ${row.is_active ? 'active' : 'disabled'}`}>{row.is_active ? 'Active' : 'Suspended'}</span></td>
+            </tr>
+          })}
           {!data.business_performance.length && <tr><td colSpan={7} className="empty-row">No business workspaces have been created.</td></tr>}
         </tbody></table></div>
       </section>
 
-      <section className="insight-strip global-insight-strip"><span>Expected 7-day demand <strong>{stats?.expected_demand.toLocaleString()} units</strong></span><span>Predicted waste exposure <strong>₹{stats?.predicted_waste_value.toLocaleString('en-IN')}</strong></span><span>Inventory value <strong>₹{stats?.inventory_value.toLocaleString('en-IN')}</strong></span><span>Recommended orders <strong>{stats?.recommended_orders.toLocaleString()}</strong></span><span>Active accounts <strong>{stats?.accounts.toLocaleString()}</strong></span></section>
+      <section className="insight-strip global-insight-strip"><span>Expected 7-day demand <strong>{(stats?.expected_demand ?? 0).toLocaleString()} units</strong></span><span>Predicted waste exposure <strong>₹{(stats?.predicted_waste_value ?? 0).toLocaleString('en-IN')}</strong></span><span>Inventory value <strong>₹{(stats?.inventory_value ?? 0).toLocaleString('en-IN')}</strong></span><span>Recommended orders <strong>{(stats?.recommended_orders ?? 0).toLocaleString()}</strong></span><span>Active accounts <strong>{(stats?.accounts ?? 0).toLocaleString()}</strong></span></section>
     </>}
+
+    {confirmSeed && (
+      <div className="modal-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget && !loading) setConfirmSeed(false) }}>
+        <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="seed-confirm-heading" style={{ maxWidth: 460 }}>
+          <div className="modal-header">
+            <h2 id="seed-confirm-heading">Seed demo data?</h2>
+            <button type="button" className="icon-button" aria-label="Close confirmation" onClick={() => setConfirmSeed(false)}><X size={18}/></button>
+          </div>
+          <p style={{ fontSize: 14, color: '#475569', marginBottom: '1.25rem' }}>
+            This will insert a sample workspace, products, suppliers, and sales history into the database. Are you sure you want to continue?
+          </p>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <button type="button" className="secondary-button" onClick={() => setConfirmSeed(false)}>Cancel</button>
+            <button type="button" className="primary-button" disabled={loading} onClick={() => void seedDemoData()}>Confirm &amp; seed</button>
+          </div>
+        </div>
+      </div>
+    )}
   </div></ErrorBoundary>
 }

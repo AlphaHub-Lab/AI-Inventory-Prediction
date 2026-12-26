@@ -1,31 +1,26 @@
 import logging
 import os
-from sqlalchemy import create_engine, event, inspect as sqlalchemy_inspect, text
+from sqlalchemy import create_engine, event, func, inspect as sqlalchemy_inspect, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 from fastapi import Request
-from jose import JWTError, jwt
-from .config import get_settings
-from .security import ALGORITHM
+from .config import get_settings, normalize_database_url
+from .security import InvalidTokenError, decode_token
 
 logger = logging.getLogger("db")
 settings = get_settings()
 
-
-def _sqlalchemy_database_url(value: str) -> str:
-    """Use the installed psycopg 3 driver for standard PostgreSQL URLs and enforce SSL for Supabase and Neon."""
-    if value.startswith("postgres://"):
-        value = value.replace("postgres://", "postgresql+psycopg://", 1)
-    elif value.startswith("postgresql://"):
-        value = value.replace("postgresql://", "postgresql+psycopg://", 1)
-    elif value.startswith("postgresql+psycopg2://"):
-        value = value.replace("postgresql+psycopg2://", "postgresql+psycopg://", 1)
-    if ("supabase.co" in value or "pooler.supabase.com" in value or "neon.tech" in value) and "sslmode=" not in value:
-        separator = "&" if "?" in value else "?"
-        value = f"{value}{separator}sslmode=require"
-    return value
+# Backward-compatible alias used by older scripts/migrations.
+_sqlalchemy_database_url = normalize_database_url
 
 
-db_url = _sqlalchemy_database_url(settings.database_url)
+def _redact_email(email: str) -> str:
+    if not email or "@" not in email:
+        return "***"
+    local, _, domain = email.partition("@")
+    return f"{local[:1]}***@{domain}"
+
+
+db_url = normalize_database_url(settings.database_url)
 is_serverless = bool(
     os.getenv("VERCEL")
     or os.getenv("VERCEL_ENV")
@@ -57,19 +52,35 @@ class TenantAwareSession(Session):
     """Avoid returning a cross-tenant object from SQLAlchemy's identity map."""
 
     def get(self, entity, ident, **kwargs):
-        apply_database_tenant_context(self)
+        cached = None
+        mapper = sqlalchemy_inspect(entity, raiseerr=False)
+        if mapper is not None:
+            identity_key = self.identity_key(
+                mapper.class_,
+                ident=ident,
+                identity_token=kwargs.get("identity_token"),
+            )
+            cached = self.identity_map.get(identity_key)
+
         business_id = self.info.get("business_id")
-        if business_id is not None and not self.info.get("super_admin"):
-            mapper = sqlalchemy_inspect(entity, raiseerr=False)
-            if mapper is not None and "business_id" in mapper.attrs:
-                identity_key = self.identity_key(
-                    mapper.class_,
-                    ident=ident,
-                    identity_token=kwargs.get("identity_token"),
-                )
-                cached = self.identity_map.get(identity_key)
-                if cached is not None and getattr(cached, "business_id", None) != business_id:
-                    return None
+        if (
+            cached is not None
+            and mapper is not None
+            and "business_id" in mapper.attrs
+            and business_id is not None
+            and not self.info.get("super_admin")
+            and getattr(cached, "business_id", None) != business_id
+        ):
+            return None
+
+        needs_query = (
+            cached is None
+            or sqlalchemy_inspect(cached).expired
+            or bool(kwargs.get("populate_existing"))
+            or bool(kwargs.get("with_for_update"))
+        )
+        if needs_query:
+            apply_database_tenant_context(self)
         return super().get(entity, ident, **kwargs)
 
 
@@ -130,29 +141,55 @@ def get_db(request: Request):
             token = token or request.cookies.get("session_token") or request.cookies.get("access_token")
             if token:
                 try:
-                    payload = jwt.decode(token, settings.secret_key, algorithms=[ALGORITHM])
-                except JWTError as exc:
-                    logger.warning("JWT decode failed in get_db for path %s: %s", request.url.path, exc)
+                    payload = decode_token(token, get_settings().secret_key)
+                except InvalidTokenError:
+                    logger.debug("JWT decode failed in get_db for path %s", request.url.path)
                     payload = {}
-                except Exception as exc:
-                    logger.warning("Unexpected error decoding token in get_db: %s", exc)
+                except Exception:
+                    logger.debug("Unexpected error decoding token in get_db for path %s", request.url.path)
                     payload = {}
 
-                if payload.get("type") == "access" and payload.get("sub"):
+                sub = payload.get("sub")
+                sid = payload.get("sid")
+                if payload.get("type") == "access" and sub and sid:
                     # Import at request time to avoid a cycle (models imports Base from this module).
-                    from .models import User
+                    from .models import AuthSession, User, utc_now
 
-                    db.info["auth_email"] = payload["sub"]
-                    tenant_user = db.query(User).filter(User.email == payload["sub"]).first()
+                    db.info["auth_email"] = sub
+                    tenant_user = (
+                        db.query(User)
+                        .filter(func.lower(User.email) == str(sub).lower(), User.is_active.is_(True))
+                        .first()
+                    )
+                    active_session = None
                     if tenant_user:
+                        active_session = (
+                            db.query(AuthSession.id)
+                            .filter(
+                                AuthSession.id == sid,
+                                AuthSession.user_id == tenant_user.id,
+                                AuthSession.revoked_at.is_(None),
+                                AuthSession.expires_at > utc_now(),
+                            )
+                            .first()
+                        )
+                    if tenant_user and active_session:
+                        db.info["auth_email"] = tenant_user.email
                         if tenant_user.role == "admin":
                             db.info["super_admin"] = True
                         elif tenant_user.business_id is not None:
                             db.info["business_id"] = tenant_user.business_id
                     else:
-                        logger.warning("Tenant user %s from token not found in database", payload.get("sub"))
+                        db.info.pop("auth_email", None)
+                        db.info.pop("super_admin", None)
+                        db.info.pop("business_id", None)
+                        logger.debug(
+                            "Token user/session inactive or missing for %s (%s)",
+                            request.url.path,
+                            _redact_email(str(sub)),
+                        )
                 elif token and not payload:
-                    logger.warning("Token provided for %s but payload was invalid", request.url.path)
+                    logger.debug("Token provided for %s but payload was invalid", request.url.path)
         yield db
     finally:
         db.close()

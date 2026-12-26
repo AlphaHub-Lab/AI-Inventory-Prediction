@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react'
-import { Activity, Database, Download, RefreshCw, ShieldCheck, Trash2, UserPlus, Users } from 'lucide-react'
+import { Activity, Database, Download, RefreshCw, ShieldCheck, Trash2, UserPlus, Users, X } from 'lucide-react'
 import { api } from '../lib/api'
 import type { User } from '../types'
 import ErrorBoundary from '../components/ErrorBoundary'
@@ -46,21 +46,30 @@ export default function AdminPage({ currentUser }: { currentUser: User }) {
   const [emailCode, setEmailCode] = useState('')
   const [emailCodeSent, setEmailCodeSent] = useState(false)
   const [verifiedPersonalEmail, setVerifiedPersonalEmail] = useState('')
+  const [confirmSeed, setConfirmSeed] = useState(false)
+
+  useEffect(() => {
+    if (!confirmSeed) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !busy) setConfirmSeed(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [confirmSeed, busy])
 
 function sanitizeError(e: unknown, fallback: string): string {
   if (e instanceof Error) {
     const msg = e.message
     if (
       msg.includes('psycopg') ||
-      msg.includes('SQL') ||
-      msg.includes('relation') ||
-      msg.includes('column') ||
       msg.includes('UndefinedColumn') ||
-      msg.includes('syntax error') ||
+      msg.includes('UndefinedTable') ||
+      msg.includes('syntax error at') ||
       msg.includes('OperationalError') ||
       msg.includes('ProgrammingError') ||
-      msg.includes('503') ||
-      msg.includes('500')
+      msg.includes('SQLAlchemy') ||
+      /\brelation "[^"]+" does not exist/i.test(msg) ||
+      /\bcolumn [^\s]+ does not exist/i.test(msg)
     ) {
       return 'Database service is initializing or temporarily busy. Please refresh in a moment.'
     }
@@ -124,7 +133,8 @@ function sanitizeError(e: unknown, fallback: string): string {
     const formElement = event.currentTarget; const form = new FormData(formElement)
     try {
       const role = String(form.get('role'))
-      await api('/api/users', { method: 'POST', body: JSON.stringify({ full_name: String(form.get('full_name')).trim(), email: String(form.get('email')).trim(), password: String(form.get('password')), role, business_id: role === 'admin' ? null : String(form.get('business_id')) }) })
+      const rawBizId = String(form.get('business_id') ?? '').trim()
+      await api('/api/users', { method: 'POST', body: JSON.stringify({ full_name: String(form.get('full_name')).trim(), email: String(form.get('email')).trim(), password: String(form.get('password')), role, business_id: role === 'admin' ? null : (rawBizId || null) }) })
       formElement.reset(); setShowCreate(false); setNotice('Account created.'); await load()
     } catch (e) { setError(e instanceof Error ? e.message : 'Could not create account.') }
     finally { setBusy(false) }
@@ -154,6 +164,7 @@ function sanitizeError(e: unknown, fallback: string): string {
   }
 
   async function seedDemoData() {
+    setConfirmSeed(false)
     setBusy(true); setError(''); setNotice('')
     try {
       const res = await api<{ ok: boolean; message: string }>('/api/admin/seed', { method: 'POST' })
@@ -238,11 +249,19 @@ function sanitizeError(e: unknown, fallback: string): string {
   }
 
   function exportActivity() {
+    const csvCell = (value: unknown) => {
+      let str = String(value ?? '')
+      if (/^[=+\-@\t\r]/.test(str)) {
+        str = `'${str}`
+      }
+      return `"${str.replaceAll('"', '""')}"`
+    }
     const header = ['timestamp', 'actor', 'email', 'action', 'entity', 'entity_id', 'details']
-    const rows = events.map(row => [row.created_at, row.actor, row.actor_email, row.action, row.entity, row.entity_id, JSON.stringify(row.details)])
-    const csv = [header, ...rows].map(row => row.map(value => `"${String(value ?? '').replaceAll('"', '""')}"`).join(',')).join('\r\n')
+    const rows = events.map(row => [row.created_at, row.actor, row.actor_email, row.action, row.entity, row.entity_id, JSON.stringify(row.details ?? {})])
+    const csv = [header, ...rows].map(row => row.map(csvCell).join(',')).join('\r\n')
     const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' }))
-    const link = document.createElement('a'); link.href = url; link.download = 'stockwise-audit-activity.csv'; link.click(); URL.revokeObjectURL(url)
+    const link = document.createElement('a'); link.href = url; link.download = 'stockwise-audit-activity.csv'; link.click()
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
 
   const totalRecords = overview ? Object.entries(overview.counts).filter(([key]) => key !== 'accounts').reduce((sum, [, count]) => sum + count, 0) : 0
@@ -252,8 +271,8 @@ function sanitizeError(e: unknown, fallback: string): string {
       <div><p className="eyebrow">CENTRAL ACCESS · CROSS-BUSINESS OVERSIGHT</p><h1>Super Administrator</h1><p>Oversee every business workspace, account, resource, and operational alert.</p></div>
       <div className="header-actions">
         <span className="admin-identity"><ShieldCheck size={15}/>{currentUser.email}</span>
-        <button className="secondary-button" onClick={() => void seedDemoData()} disabled={busy} title="Seed complete demo workspace, products, suppliers, and sales history"><Database size={15}/>Seed demo data</button>
-        <button className="secondary-button" onClick={() => { setBusy(true); void load().finally(() => setBusy(false)) }} disabled={busy}><RefreshCw size={15} className={busy ? 'animate-spin' : ''}/>Refresh</button>
+        <button type="button" className="secondary-button" onClick={() => setConfirmSeed(true)} disabled={busy} title="Seed complete demo workspace, products, suppliers, and sales history"><Database size={15}/>Seed demo data</button>
+        <button type="button" className="secondary-button" onClick={() => { setBusy(true); void load().finally(() => setBusy(false)) }} disabled={busy}><RefreshCw size={15} className={busy ? 'animate-spin' : ''}/>Refresh</button>
       </div>
     </header>
     {pageLoading && <p role="status" className="subtle-text">Loading administrator data…</p>}
@@ -267,46 +286,81 @@ function sanitizeError(e: unknown, fallback: string): string {
     </section>}
     <section className="admin-workspace">
       <div className="admin-tabs" role="tablist" aria-label="Administrator sections">
-        {([['overview', 'Overview'], ['businesses', 'Businesses'], ['accounts', 'Accounts & access'], ['alerts', `Alerts${alerts.length ? ` · ${alerts.length}` : ''}`], ['activity', 'Audit log']] as [AdminTab, string][]).map(([key, label]) => <button key={key} role="tab" aria-selected={tab === key} className={tab === key ? 'admin-tab active' : 'admin-tab'} onClick={() => setTab(key)}>{label}</button>)}
+        {([['overview', 'Overview'], ['businesses', 'Businesses'], ['accounts', 'Accounts & access'], ['alerts', `Alerts${alerts.length ? ` · ${alerts.length}` : ''}`], ['activity', 'Audit log']] as [AdminTab, string][]).map(([key, label]) => <button type="button" key={key} id={`admin-tab-${key}`} role="tab" aria-selected={tab === key} aria-controls={`admin-panel-${key}`} className={tab === key ? 'admin-tab active' : 'admin-tab'} onClick={() => setTab(key)}>{label}</button>)}
       </div>
-      {tab === 'overview' && <div className="admin-section">
+      {tab === 'overview' && <div className="admin-section" role="tabpanel" id="admin-panel-overview" aria-labelledby="admin-tab-overview">
         <div className="admin-section-heading"><div><h2>Cross-business overview</h2><p>Central view of resources and activity across all business workspaces.</p></div><span className="admin-live"><i/>Live database</span></div>
         {overview && <div className="resource-grid">{resources.map(([key, label]) => <div className="resource-row" key={key}><span>{label}</span><strong>{(overview.counts[key] || 0).toLocaleString()}</strong></div>)}</div>}
         <div className="admin-footnote"><ShieldCheck size={15}/><span>Administrator data and account controls are restricted by server-side role checks.</span></div>
       </div>}
-      {tab === 'businesses' && <div className="admin-section">
-        <div className="admin-section-heading"><div><h2>Business workspaces</h2><p>Each business has a dedicated owner email and isolated operational data.</p></div><button className="primary-button" onClick={() => setShowBusinessForm(v => !v)}><UserPlus size={16}/>{showBusinessForm ? 'Close form' : 'Add business'}</button></div>
+      {tab === 'businesses' && <div className="admin-section" role="tabpanel" id="admin-panel-businesses" aria-labelledby="admin-tab-businesses">
+        <div className="admin-section-heading"><div><h2>Business workspaces</h2><p>Each business has a dedicated owner email and isolated operational data.</p></div><button type="button" className="primary-button" onClick={() => setShowBusinessForm(v => !v)}><UserPlus size={16}/>{showBusinessForm ? 'Close form' : 'Add business'}</button></div>
         {showBusinessForm && <form className="business-create-form" onSubmit={createBusiness}>
-          <label>Business name<input name="business_name" required minLength={2} maxLength={180} placeholder="Northstar Pharmacy"/></label><label>Business type<select name="business_type" required><option value="medical">Medical store</option><option value="grocery">Grocery store</option><option value="restaurant">Restaurant / food business</option><option value="stationery">Stationery store</option><option value="dairy">Dairy store</option></select></label><label>Business mobile<input name="business_phone" type="tel" maxLength={40}/></label><label className="admin-wide-field">Business address<input name="business_address" maxLength={500}/></label><label>Owner name<input name="owner_name" required minLength={2} maxLength={120}/></label><label>Owner mobile number<input name="owner_phone" type="tel" required minLength={5} maxLength={40}/></label><label>Account email<input name="owner_email" type="email" required placeholder="owner@business.com"/></label><label>Owner personal email<input type="email" required value={personalEmail} onChange={e => { setPersonalEmail(e.target.value); setVerifiedPersonalEmail('') }} placeholder="personal@email.com"/><button type="button" className="row-action" disabled={busy || !personalEmail.trim()} onClick={() => void sendOwnerCode()}>{emailCodeSent ? 'Resend code' : 'Send verification code'}</button></label>{emailCodeSent && <label>Six-digit email code<input inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={emailCode} onChange={e => setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))}/><button type="button" className="row-action" disabled={busy || emailCode.length !== 6 || verifiedPersonalEmail.toLowerCase() === personalEmail.trim().toLowerCase()} onClick={() => void verifyOwnerCode()}>{verifiedPersonalEmail.toLowerCase() === personalEmail.trim().toLowerCase() ? 'Email verified' : 'Verify code'}</button></label>}<label>Temporary password<input name="owner_password" type="password" required minLength={12} maxLength={128} autoComplete="new-password"/><small>At least 12 characters with uppercase, lowercase, and a number.</small></label><button className="primary-button" disabled={busy || verifiedPersonalEmail.toLowerCase() !== personalEmail.trim().toLowerCase()}>Create workspace</button>
+          <label>Business name<input name="business_name" required minLength={2} maxLength={180} placeholder="Northstar Pharmacy"/></label>
+          <label>Business type<select name="business_type" required><option value="medical">Medical store</option><option value="grocery">Grocery store</option><option value="restaurant">Restaurant / cafe</option><option value="food">Food business</option><option value="stationery">Stationery store</option><option value="dairy">Dairy store</option><option value="clothing">Clothing store</option><option value="others">Others</option></select></label>
+          <label>Business mobile<input name="business_phone" type="tel" maxLength={40}/></label>
+          <label className="admin-wide-field">Business address<input name="business_address" maxLength={500}/></label>
+          <label>Owner name<input name="owner_name" required minLength={2} maxLength={120}/></label>
+          <label>Owner mobile number<input name="owner_phone" type="tel" required minLength={5} maxLength={40}/></label>
+          <label>Account email<input name="owner_email" type="email" required placeholder="owner@business.com"/></label>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <label htmlFor="admin-owner-personal-email">Owner personal email</label>
+            <input id="admin-owner-personal-email" type="email" required value={personalEmail} onChange={e => { setPersonalEmail(e.target.value); setVerifiedPersonalEmail('') }} placeholder="personal@email.com"/>
+            <button type="button" className="row-action" disabled={busy || !personalEmail.trim()} onClick={() => void sendOwnerCode()}>{emailCodeSent ? 'Resend code' : 'Send verification code'}</button>
+          </div>
+          {emailCodeSent && <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <label htmlFor="admin-owner-email-code">Six-digit email code</label>
+            <input id="admin-owner-email-code" inputMode="numeric" autoComplete="one-time-code" maxLength={6} value={emailCode} onChange={e => setEmailCode(e.target.value.replace(/\D/g, '').slice(0, 6))}/>
+            <button type="button" className="row-action" disabled={busy || emailCode.length !== 6 || verifiedPersonalEmail.toLowerCase() === personalEmail.trim().toLowerCase()} onClick={() => void verifyOwnerCode()}>{verifiedPersonalEmail.toLowerCase() === personalEmail.trim().toLowerCase() ? 'Email verified' : 'Verify code'}</button>
+          </div>}
+          <label>Temporary password<input name="owner_password" type="password" required minLength={12} maxLength={128} autoComplete="new-password"/><small>At least 12 characters with uppercase, lowercase, and a number.</small></label>
+          <button type="submit" className="primary-button" disabled={busy || verifiedPersonalEmail.toLowerCase() !== personalEmail.trim().toLowerCase()}>Create workspace</button>
         </form>}
         <div className="table-wrap"><table className="admin-table business-table"><thead><tr><th>Business</th><th>Type / master catalog</th><th>Local database</th><th>Owner email</th><th>Accounts</th><th>Products</th><th>Sales</th><th>Status</th><th/></tr></thead><tbody>
-          {businesses.map(business => <tr key={business.id}><td><strong>{business.name}</strong><small>Created {readableDate(business.created_at)}</small></td><td><select aria-label={`Business type for ${business.name}`} value={business.business_type} disabled={busy} onChange={event => void setBusinessType(business, event.target.value)}><option value="medical">Medical</option><option value="grocery">Grocery</option><option value="restaurant">Restaurant</option><option value="stationery">Stationery</option><option value="dairy">Dairy</option></select><small>{business.master_database_name}</small></td><td>{business.local_database_name || 'Not configured'}</td><td>{business.owner_email}<small>{business.owner_phone || 'Owner phone not provided'}</small><small>{business.phone || business.address || 'Business contact details not provided'}</small></td><td>{business.accounts}</td><td>{business.products}</td><td>{business.sales}</td><td><span className={business.is_active ? 'business-state active' : 'business-state disabled'}>{business.is_active ? 'Active' : 'Suspended'}</span></td><td><div className="admin-account-actions"><button className="row-action" disabled={busy} onClick={() => toggleBusiness(business)}>{business.is_active ? 'Suspend' : 'Reactivate'}</button><button className="row-action delete-account-action" disabled={busy} onClick={() => void deleteBusiness(business)} aria-label={`Delete business ${business.name}`}><Trash2 size={13}/><span>Delete</span></button></div></td></tr>)}
+          {businesses.map(business => <tr key={business.id}><td><strong>{business.name}</strong><small>Created {readableDate(business.created_at)}</small></td><td><select aria-label={`Business type for ${business.name}`} value={business.business_type} disabled={busy} onChange={event => void setBusinessType(business, event.target.value)}><option value="medical">Medical</option><option value="grocery">Grocery</option><option value="restaurant">Restaurant</option><option value="food">Food</option><option value="stationery">Stationery</option><option value="dairy">Dairy</option><option value="clothing">Clothing</option><option value="others">Others</option></select><small>{business.master_database_name}</small></td><td>{business.local_database_name || 'Not configured'}</td><td>{business.owner_email}<small>{business.owner_phone || 'Owner phone not provided'}</small><small>{business.phone || business.address || 'Business contact details not provided'}</small></td><td>{business.accounts}</td><td>{business.products}</td><td>{business.sales}</td><td><span className={business.is_active ? 'business-state active' : 'business-state disabled'}>{business.is_active ? 'Active' : 'Suspended'}</span></td><td><div className="admin-account-actions"><button type="button" className="row-action" disabled={busy} onClick={() => toggleBusiness(business)}>{business.is_active ? 'Suspend' : 'Reactivate'}</button><button type="button" className="row-action delete-account-action" disabled={busy} onClick={() => void deleteBusiness(business)} aria-label={`Delete business ${business.name}`}><Trash2 size={13}/><span>Delete</span></button></div></td></tr>)}
           {!businesses.length && <tr><td colSpan={9} className="empty-row">{pageLoading ? 'Loading business workspaces…' : 'No business workspaces yet. Add a business to create its owner account.'}</td></tr>}
         </tbody></table></div>
       </div>}
-      {tab === 'accounts' && <div className="admin-section">
-        <div className="admin-section-heading"><div><h2>Accounts &amp; access</h2><p>Role assignments, account status, and activity by user.</p></div><button className="primary-button" onClick={() => setShowCreate(v => !v)}><UserPlus size={16}/>{showCreate ? 'Close form' : 'Add account'}</button></div>
+      {tab === 'accounts' && <div className="admin-section" role="tabpanel" id="admin-panel-accounts" aria-labelledby="admin-tab-accounts">
+        <div className="admin-section-heading"><div><h2>Accounts &amp; access</h2><p>Role assignments, account status, and activity by user.</p></div><button type="button" className="primary-button" onClick={() => setShowCreate(v => !v)}><UserPlus size={16}/>{showCreate ? 'Close form' : 'Add account'}</button></div>
         {showCreate && <form className="admin-create-form" onSubmit={createAccount}>
-          <label>Full name<input name="full_name" required minLength={2} maxLength={120}/></label><label>Email<input name="email" type="email" required/></label><label>Temporary password<input name="password" type="password" required minLength={12} maxLength={128} autoComplete="new-password"/></label><label>Role<select name="role"><option value="associate">Associate</option><option value="admin">Administrator</option></select></label><label>Business<select name="business_id"><option value="">Not assigned</option>{businesses.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select></label><button className="primary-button" disabled={busy}>Create account</button>
+          <label>Full name<input name="full_name" required minLength={2} maxLength={120}/></label><label>Email<input name="email" type="email" required/></label><label>Temporary password<input name="password" type="password" required minLength={12} maxLength={128} autoComplete="new-password"/></label><label>Role<select name="role"><option value="associate">Associate</option><option value="admin">Administrator</option></select></label><label>Business<select name="business_id"><option value="">Not assigned</option>{businesses.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select></label><button type="submit" className="primary-button" disabled={busy}>Create account</button>
         </form>}
         <div className="table-toolbar admin-toolbar"><label className="search"><Users size={15}/><input aria-label="Search accounts" placeholder="Search name, email, role" value={query} onChange={e => setQuery(e.target.value)}/></label><span>{visibleAccounts.length} accounts</span></div>
         <div className="table-wrap"><table className="admin-table"><thead><tr><th>Account</th><th>Business</th><th>Role</th><th>Activity</th><th>Stock moves</th><th>Assistant</th><th>Orders</th><th>Access</th><th>Actions</th></tr></thead><tbody>
-          {visibleAccounts.map(account => { const draft = drafts[account.id] || { role: account.role, is_active: account.is_active, business_id: account.business_id }; const isSelf = account.id === currentUser.id; return <tr key={account.id}><td><strong>{account.full_name}</strong><small>{account.email}</small><small>Joined {readableDate(account.created_at)}</small></td><td><select aria-label={`Business for ${account.email}`} value={draft.business_id ?? ''} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, business_id: e.target.value || null } }))}><option value="">Central</option>{businesses.map(b => <option value={b.id} key={b.id}>{b.name}</option>)}</select></td><td><select aria-label={`Role for ${account.email}`} value={draft.role} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, role: e.target.value as User['role'] } }))}><option value="associate">Associate</option><option value="business_owner">Business owner</option><option value="admin">Administrator</option></select></td><td>{account.audit_events}</td><td>{account.inventory_movements}</td><td>{account.chat_conversations}</td><td>{account.purchase_orders}</td><td><label className="access-toggle"><input type="checkbox" checked={draft.is_active} disabled={isSelf} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, is_active: e.target.checked } }))}/><span>{draft.is_active ? 'Active' : 'Disabled'}</span></label></td><td><div className="admin-account-actions"><button className="row-action" disabled={busy || isSelf || (draft.role === account.role && draft.is_active === account.is_active && draft.business_id === account.business_id)} onClick={() => saveAccount(account)} title={isSelf ? 'Your own access cannot be changed here' : 'Save access changes'}>Save</button><button className="row-action delete-account-action" disabled={busy || isSelf} onClick={() => void deleteAccount(account)} title={isSelf ? 'You cannot delete your own account' : `Permanently delete ${account.email}`} aria-label={`Delete account ${account.email}`}><Trash2 size={13}/><span>Delete</span></button></div></td></tr> })}
+          {visibleAccounts.map(account => { const draft = drafts[account.id] || { role: account.role, is_active: account.is_active, business_id: account.business_id }; const isSelf = account.id === currentUser.id; return <tr key={account.id}><td><strong>{account.full_name}</strong><small>{account.email}</small><small>Joined {readableDate(account.created_at)}</small></td><td><select aria-label={`Business for ${account.email}`} value={draft.business_id ?? ''} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, business_id: e.target.value || null } }))}><option value="">Central</option>{businesses.map(b => <option value={b.id} key={b.id}>{b.name}</option>)}</select></td><td><select aria-label={`Role for ${account.email}`} value={draft.role} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, role: e.target.value as User['role'] } }))}><option value="associate">Associate</option><option value="business_owner">Business owner</option><option value="admin">Administrator</option></select></td><td>{account.audit_events}</td><td>{account.inventory_movements}</td><td>{account.chat_conversations}</td><td>{account.purchase_orders}</td><td><label className="access-toggle"><input type="checkbox" aria-label={`Active status for ${account.email}`} checked={draft.is_active} disabled={isSelf} onChange={e => setDrafts(prev => ({ ...prev, [account.id]: { ...draft, is_active: e.target.checked } }))}/><span>{draft.is_active ? 'Active' : 'Disabled'}</span></label></td><td><div className="admin-account-actions"><button type="button" className="row-action" disabled={busy || isSelf || (draft.role === account.role && draft.is_active === account.is_active && draft.business_id === account.business_id)} onClick={() => saveAccount(account)} title={isSelf ? 'Your own access cannot be changed here' : 'Save access changes'}>Save</button><button type="button" className="row-action delete-account-action" disabled={busy || isSelf} onClick={() => void deleteAccount(account)} title={isSelf ? 'You cannot delete your own account' : `Permanently delete ${account.email}`} aria-label={`Delete account ${account.email}`}><Trash2 size={13}/><span>Delete</span></button></div></td></tr> })}
           {!visibleAccounts.length && <tr><td colSpan={9} className="empty-row">{pageLoading ? 'Loading accounts…' : 'No matching accounts.'}</td></tr>}
         </tbody></table></div>
       </div>}
-      {tab === 'alerts' && <div className="admin-section">
+      {tab === 'alerts' && <div className="admin-section" role="tabpanel" id="admin-panel-alerts" aria-labelledby="admin-tab-alerts">
         <div className="admin-section-heading"><div><h2>Central alerts</h2><p>Current stock, expiry, purchasing, and workspace status signals across all businesses.</p></div><span className={alerts.length ? 'alert-count has-alerts' : 'alert-count'}>{alerts.length ? `${alerts.length} active alerts` : 'All clear'}</span></div>
         <div className="admin-alert-list">{alerts.map(alert => <article className={`admin-alert ${alert.severity}`} key={alert.id}><span className="alert-severity"/><div><strong>{alert.kind}</strong><small>{alert.business_name} · {alert.count} {alert.count === 1 ? 'item' : 'items'}</small></div><span className="alert-pill">{alert.severity}</span></article>)}{!alerts.length && <div className="empty-state">{pageLoading ? 'Loading alerts…' : 'No business alerts right now.'}</div>}</div>
       </div>}
-      {tab === 'activity' && <div className="admin-section">
-        <div className="admin-section-heading"><div><h2>Audit log</h2><p>Recent account actions and data changes recorded by the application.</p></div><button className="secondary-button" onClick={exportActivity} disabled={!events.length}><Download size={15}/>Export CSV</button></div>
+      {tab === 'activity' && <div className="admin-section" role="tabpanel" id="admin-panel-activity" aria-labelledby="admin-tab-activity">
+        <div className="admin-section-heading"><div><h2>Audit log</h2><p>Recent account actions and data changes recorded by the application.</p></div><button type="button" className="secondary-button" onClick={exportActivity} disabled={!events.length}><Download size={15}/>Export CSV</button></div>
         <div className="table-wrap"><table className="admin-table activity-table"><thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Resource</th><th>Reference</th><th>Details</th></tr></thead><tbody>
-          {events.map(event => <tr key={event.id}><td>{readableDate(event.created_at)}</td><td><strong>{event.actor}</strong><small>{event.actor_email || 'System generated'}</small></td><td><span className="audit-action">{event.action.replaceAll('_', ' ')}</span></td><td>{event.entity.replaceAll('_', ' ')}</td><td>#{event.entity_id}</td><td className="audit-details" title={JSON.stringify(event.details)}>{Object.keys(event.details).length ? JSON.stringify(event.details) : '—'}</td></tr>)}
+          {events.map(event => { const details = event.details ?? {}; return <tr key={event.id}><td>{readableDate(event.created_at)}</td><td><strong>{event.actor}</strong><small>{event.actor_email || 'System generated'}</small></td><td><span className="audit-action">{event.action.replaceAll('_', ' ')}</span></td><td>{event.entity.replaceAll('_', ' ')}</td><td>#{event.entity_id}</td><td className="audit-details" title={JSON.stringify(details)}>{Object.keys(details).length ? JSON.stringify(details) : '—'}</td></tr> })}
           {!events.length && <tr><td colSpan={6} className="empty-row">{pageLoading ? 'Loading audit events…' : 'No audit events have been recorded.'}</td></tr>}
         </tbody></table></div>
         <p className="admin-footnote"><Activity size={15}/><span>Showing the latest {events.length} events (up to 100). Export downloads this visible set.</span></p>
       </div>}
     </section>
+    {confirmSeed && (
+      <div className="modal-backdrop" role="presentation" onMouseDown={e => { if (e.target === e.currentTarget && !busy) setConfirmSeed(false) }}>
+        <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="admin-seed-confirm-heading" style={{ maxWidth: 460 }}>
+          <div className="modal-header">
+            <h2 id="admin-seed-confirm-heading">Seed demo data?</h2>
+            <button type="button" className="icon-button" aria-label="Close confirmation" onClick={() => setConfirmSeed(false)}><X size={18}/></button>
+          </div>
+          <p style={{ fontSize: 14, color: '#475569', marginBottom: '1.25rem' }}>
+            This will insert a sample workspace, products, suppliers, and sales history into the database. Are you sure you want to continue?
+          </p>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8 }}>
+            <button type="button" className="secondary-button" onClick={() => setConfirmSeed(false)}>Cancel</button>
+            <button type="button" className="primary-button" disabled={busy} onClick={() => void seedDemoData()}>Confirm &amp; seed</button>
+          </div>
+        </div>
+      </div>
+    )}
   </div></ErrorBoundary>
 }

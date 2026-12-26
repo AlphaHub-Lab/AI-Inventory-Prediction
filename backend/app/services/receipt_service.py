@@ -9,11 +9,15 @@ Features:
 """
 
 import io
+import logging
+import math
 import os
 import re
 import csv
 import json
+import zipfile
 from datetime import date, datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from difflib import SequenceMatcher
 from typing import Any, Dict, List, Optional, Tuple
 from fastapi import HTTPException, UploadFile
@@ -21,6 +25,8 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 import pypdf
 from PIL import Image, ImageOps, UnidentifiedImageError
+
+logger = logging.getLogger(__name__)
 try:
     import pytesseract
     from pytesseract import TesseractNotFoundError, TesseractError
@@ -55,8 +61,74 @@ ALLOWED_MIME_TYPES = {
     "application/octet-stream",
 }
 MAX_FILE_SIZE = 15 * 1024 * 1024 # 15 MB
+UPLOAD_CHUNK_SIZE = 1024 * 1024 # 1 MB
 MAX_OCR_PIXELS = 40_000_000
 MAX_OCR_PDF_PAGES = 10
+MAX_TABULAR_ROWS = 5_000
+MAX_EXCEL_COLS = 100
+MAX_EXCEL_CELLS = 100_000
+MAX_XLSX_UNCOMPRESSED_BYTES = 50 * 1024 * 1024
+MAX_XLSX_ZIP_ENTRIES = 500
+MAX_TXT_CHARS = 500_000
+_TWO_DP = Decimal("0.01")
+
+
+async def read_upload_limited(file: UploadFile, max_bytes: int = MAX_FILE_SIZE) -> bytes:
+    """Read an UploadFile incrementally and abort immediately if it exceeds max_bytes."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await file.read(UPLOAD_CHUNK_SIZE)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise HTTPException(413, f"File size exceeds {max_bytes // (1024 * 1024)} MB limit.")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _parse_date_safe(value: Any) -> Optional[date]:
+    """Parse common invoice/expiry date formats safely without crashing."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    candidate = raw[:10].replace("/", "-").replace(".", "-")
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d-%m-%y", "%m-%Y"):
+        try:
+            return datetime.strptime(candidate, fmt).date()
+        except ValueError:
+            continue
+    return None
+
+
+def _to_finite_decimal(value: Any, label: str) -> Decimal:
+    try:
+        dec = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError) as exc:
+        raise HTTPException(422, f"Invalid numeric value for {label}.") from exc
+    if not dec.is_finite():
+        raise HTTPException(422, f"Value for {label} must be finite.")
+    return dec
+
+
+def _parse_float_safe(val: Any, default: float = 0.0) -> float:
+    if val is None or val == "":
+        return default
+    cleaned = re.sub(r"[^0-9.]", "", str(val))
+    if not cleaned:
+        return default
+    try:
+        num = float(cleaned)
+        return num if math.isfinite(num) else default
+    except ValueError:
+        return default
 
 
 def extract_text_from_image(file_bytes: bytes) -> str:
@@ -76,7 +148,8 @@ def extract_text_from_image(file_bytes: bytes) -> str:
     except TesseractNotFoundError as exc:
         raise HTTPException(503, "Tesseract OCR engine is not installed or is not on PATH.") from exc
     except TesseractError as exc:
-        raise HTTPException(422, f"OCR could not process this image: {exc}") from exc
+        logger.warning("Tesseract OCR failed: %s", exc)
+        raise HTTPException(422, "OCR could not process this image.") from exc
     except (UnidentifiedImageError, OSError, Image.DecompressionBombError) as exc:
         raise HTTPException(400, "The uploaded image could not be safely decoded.") from exc
     if not text.strip():
@@ -88,6 +161,7 @@ def extract_text_from_pdf_with_ocr(file_bytes: bytes) -> str:
     """Extract selectable PDF text and OCR image-only pages locally."""
     if pdfium is None:
         raise HTTPException(503, "Scanned-PDF rendering support is missing. Install backend requirements.")
+    document = None
     try:
         reader = pypdf.PdfReader(io.BytesIO(file_bytes))
         document = pdfium.PdfDocument(file_bytes)
@@ -101,12 +175,18 @@ def extract_text_from_pdf_with_ocr(file_bytes: bytes) -> str:
                 text = extract_text_from_image(_image_to_png(image))
             if text.strip():
                 page_texts.append(text)
-        document.close()
         return "\n".join(page_texts)
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(422, f"PDF text extraction or OCR failed: {exc}") from exc
+        logger.warning("PDF text extraction/OCR failed: %s", exc)
+        raise HTTPException(422, "PDF text extraction or OCR failed.") from exc
+    finally:
+        if document is not None:
+            try:
+                document.close()
+            except Exception:
+                pass
 
 
 def _image_to_png(image: Image.Image) -> bytes:
@@ -120,13 +200,14 @@ MAGIC_BYTES = {
     "png": b"\x89PNG\r\n\x1a\n",
     "webp": b"RIFF",
     "xlsx": b"PK\x03\x04",
+    "xls": b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1",
 }
 
 
 def validate_receipt_file(file: UploadFile, file_bytes: bytes) -> str:
     """Validate file extension, MIME type, size, and magic bytes."""
     if len(file_bytes) > MAX_FILE_SIZE:
-        raise HTTPException(400, "File size exceeds 15 MB limit.")
+        raise HTTPException(413, "File size exceeds 15 MB limit.")
 
     ext = os.path.splitext(file.filename or "")[1].lower()
     if ext not in ALLOWED_EXTENSIONS:
@@ -149,6 +230,8 @@ def validate_receipt_file(file: UploadFile, file_bytes: bytes) -> str:
         raise HTTPException(400, "Corrupt or invalid WEBP image header.")
     elif ext == ".xlsx" and not file_bytes.startswith(MAGIC_BYTES["xlsx"]):
         raise HTTPException(400, "Corrupt or invalid Excel (XLSX) file header.")
+    elif ext == ".xls" and not file_bytes.startswith(MAGIC_BYTES["xls"]):
+        raise HTTPException(400, "Corrupt or invalid Excel (XLS/OLE2) file header.")
 
     return ext
 
@@ -199,10 +282,14 @@ def clean_str_code(val: Any) -> Optional[str]:
         s = s[2:-1]
     if 'e+' in s.lower() or 'e-' in s.lower():
         try:
-            val_float = float(s)
-            s = f"{int(val_float)}"
-        except Exception:
+            dec = Decimal(s)
+            if dec.is_finite() and dec == dec.to_integral_value():
+                s = f"{int(dec)}"
+        except (InvalidOperation, ValueError):
             pass
+    return s
+
+
 def extract_text_from_pdf(file_bytes: bytes) -> str:
     """Extract raw text from PDF file."""
     try:
@@ -217,31 +304,51 @@ def extract_text_from_pdf(file_bytes: bytes) -> str:
         return ""
 
 
+def _decode_text_safe(file_bytes: bytes, label: str) -> str:
+    try:
+        return file_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        for enc in ("cp1252", "latin-1"):
+            try:
+                return file_bytes.decode(enc)
+            except UnicodeDecodeError:
+                continue
+    raise HTTPException(400, f"Could not decode {label} file as valid text.")
+
+
 def parse_csv_wholesaler(file_bytes: bytes) -> Dict[str, Any]:
     """Universal CSV parser for wholesaler reorder lists and invoices."""
-    text_content = ""
-    for enc in ["utf-8-sig", "utf-8", "latin-1", "cp1252"]:
-        try:
-            text_content = file_bytes.decode(enc)
-            break
-        except UnicodeDecodeError:
-            continue
-    if not text_content:
-        text_content = file_bytes.decode("utf-8", errors="ignore")
+    text_content = _decode_text_safe(file_bytes, "CSV")
+    if "\x00" in text_content:
+        raise HTTPException(400, "CSV file appears to contain binary data.")
 
-    lines = [l for l in text_content.splitlines() if l.strip()]
-    if not lines:
+    sample_lines = []
+    for line in io.StringIO(text_content):
+        if line.strip():
+            sample_lines.append(line)
+            if len(sample_lines) >= 5:
+                break
+    if not sample_lines:
         return {"supplier_name": None, "invoice_number": None, "invoice_date": None, "items": [], "subtotal": 0, "gst_amount": 0, "grand_total": 0}
 
-    first_few = "\n".join(lines[:5])
+    first_few = "\n".join(sample_lines)
     delimiter = ","
     if "\t" in first_few and first_few.count("\t") > first_few.count(","):
         delimiter = "\t"
     elif ";" in first_few and first_few.count(";") > first_few.count(","):
         delimiter = ";"
 
-    reader = csv.reader(lines, delimiter=delimiter)
-    all_rows = [r for r in reader if any(field.strip() for field in r)]
+    reader = csv.reader(io.StringIO(text_content), delimiter=delimiter)
+    all_rows = []
+    try:
+        for r in reader:
+            if any(field.strip() for field in r):
+                if len(all_rows) >= MAX_TABULAR_ROWS:
+                    raise HTTPException(413, f"CSV exceeds the maximum limit of {MAX_TABULAR_ROWS} non-empty rows.")
+                all_rows.append(r)
+    except csv.Error as exc:
+        logger.warning("CSV parsing failed: %s", exc)
+        raise HTTPException(400, "CSV file is malformed and could not be parsed.") from exc
     if not all_rows:
         return {"supplier_name": None, "invoice_number": None, "invoice_date": None, "items": [], "subtotal": 0, "gst_amount": 0, "grand_total": 0}
 
@@ -276,32 +383,18 @@ def parse_csv_wholesaler(file_bytes: bytes) -> Dict[str, Any]:
         if not pname or len(pname) < 2 or pname.lower() in ["total", "subtotal", "grand total", "notes"]:
             continue
 
-        def parse_float(val: Any, default: float = 0.0) -> float:
-            if not val:
-                return default
-            cleaned = re.sub(r'[^0-9\.]', '', str(val))
-            try:
-                return float(cleaned) if cleaned else default
-            except ValueError:
-                return default
-
-        qty = parse_float(r[qty_col], 0.0) if qty_col is not None and len(r) > qty_col else 0.0
-        price = parse_float(r[price_col], 0.0) if price_col is not None and len(r) > price_col else 0.0
-        mrp = parse_float(r[mrp_col]) if mrp_col is not None and len(r) > mrp_col and r[mrp_col].strip() else None
-        gst = parse_float(r[gst_col]) if gst_col is not None and len(r) > gst_col and r[gst_col].strip() else None
-        barcode = r[barcode_col].strip() if barcode_col is not None and len(r) > barcode_col and r[barcode_col].strip() else None
-        serial_no = r[serial_col].strip() if serial_col is not None and len(r) > serial_col and r[serial_col].strip() else None
+        qty = _parse_float_safe(r[qty_col], 0.0) if qty_col is not None and len(r) > qty_col else 0.0
+        price = _parse_float_safe(r[price_col], 0.0) if price_col is not None and len(r) > price_col else 0.0
+        mrp = _parse_float_safe(r[mrp_col]) if mrp_col is not None and len(r) > mrp_col and r[mrp_col].strip() else None
+        gst = _parse_float_safe(r[gst_col]) if gst_col is not None and len(r) > gst_col and r[gst_col].strip() else None
+        barcode = clean_str_code(r[barcode_col]) if barcode_col is not None and len(r) > barcode_col else None
+        serial_no = clean_str_code(r[serial_col]) if serial_col is not None and len(r) > serial_col else None
         exp_date = r[exp_col].strip() if exp_col is not None and len(r) > exp_col and r[exp_col].strip() else None
 
         if exp_date:
-            date_m = re.search(r'\b(\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}[-/]\d{1,2}[-/]\d{2,4})\b', exp_date)
-            if date_m:
-                raw_d = date_m.group(1).replace("/", "-")
-                parts = raw_d.split("-")
-                if len(parts[0]) == 4:
-                    exp_date = f"{parts[0]}-{int(parts[1]):02d}-{int(parts[2]):02d}"
-                elif len(parts[2]) == 4:
-                    exp_date = f"{parts[2]}-{int(parts[1]):02d}-{int(parts[0]):02d}"
+            parsed_exp = _parse_date_safe(exp_date)
+            if parsed_exp:
+                exp_date = parsed_exp.isoformat()
 
         items.append({
             "raw_product_name": pname,
@@ -330,16 +423,57 @@ def parse_csv_wholesaler(file_bytes: bytes) -> Dict[str, Any]:
     }
 
 
+def _check_xlsx_zip_bounds(file_bytes: bytes) -> None:
+    try:
+        with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+            infos = zf.infolist()
+            if len(infos) > MAX_XLSX_ZIP_ENTRIES:
+                raise HTTPException(413, "Excel archive contains too many entries.")
+            total_uncompressed = sum(info.file_size for info in infos)
+            if total_uncompressed > MAX_XLSX_UNCOMPRESSED_BYTES:
+                raise HTTPException(413, "Excel file uncompressed size exceeds safety limit.")
+    except HTTPException:
+        raise
+    except zipfile.BadZipFile as exc:
+        raise HTTPException(400, "Corrupt or invalid Excel archive.") from exc
+
+
 def parse_excel_wholesaler(file_bytes: bytes) -> Dict[str, Any]:
     """Universal Excel (.xlsx/.xls) parser for wholesaler delivery sheets."""
     if not openpyxl:
         raise HTTPException(500, "openpyxl is required to parse Excel files.")
-    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
-    sheet = wb.active
+    if file_bytes.startswith(MAGIC_BYTES["xls"]):
+        raise HTTPException(400, "Legacy binary .xls files are not supported by the parser. Please re-save as .xlsx or .csv.")
+    _check_xlsx_zip_bounds(file_bytes)
+    wb = None
     rows = []
-    for row in sheet.iter_rows(values_only=True):
-        if any(v is not None and str(v).strip() for v in row):
-            rows.append([str(v).strip() if v is not None else "" for v in row])
+    try:
+        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+        sheet = wb.active
+        if sheet is None:
+            return {"supplier_name": None, "invoice_number": None, "invoice_date": None, "items": [], "subtotal": 0, "gst_amount": 0, "grand_total": 0}
+        cell_count = 0
+        for row in sheet.iter_rows(values_only=True):
+            if len(row) > MAX_EXCEL_COLS:
+                raise HTTPException(413, f"Excel sheet exceeds the maximum limit of {MAX_EXCEL_COLS} columns.")
+            cell_count += len(row)
+            if cell_count > MAX_EXCEL_CELLS:
+                raise HTTPException(413, f"Excel sheet exceeds the maximum limit of {MAX_EXCEL_CELLS} cells.")
+            if any(v is not None and str(v).strip() for v in row):
+                if len(rows) >= MAX_TABULAR_ROWS:
+                    raise HTTPException(413, f"Excel sheet exceeds the maximum limit of {MAX_TABULAR_ROWS} non-empty rows.")
+                rows.append([str(v).strip() if v is not None else "" for v in row])
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("Excel parsing failed: %s", exc)
+        raise HTTPException(400, "Excel file could not be safely parsed.") from exc
+    finally:
+        if wb is not None:
+            try:
+                wb.close()
+            except Exception:
+                pass
 
     if not rows:
         return {"supplier_name": None, "invoice_number": None, "invoice_date": None, "items": [], "subtotal": 0, "gst_amount": 0, "grand_total": 0}
@@ -374,22 +508,17 @@ def parse_excel_wholesaler(file_bytes: bytes) -> Dict[str, Any]:
         if not pname or len(pname) < 2 or pname.lower() in ["total", "subtotal", "grand total"]:
             continue
 
-        def parse_float(val: Any, default: float = 0.0) -> float:
-            if not val:
-                return default
-            cleaned = re.sub(r'[^0-9\.]', '', str(val))
-            try:
-                return float(cleaned) if cleaned else default
-            except ValueError:
-                return default
-
-        qty = parse_float(r[qty_col], 0.0) if qty_col is not None and len(r) > qty_col else 0.0
-        price = parse_float(r[price_col], 0.0) if price_col is not None and len(r) > price_col else 0.0
-        mrp = parse_float(r[mrp_col]) if mrp_col is not None and len(r) > mrp_col and r[mrp_col].strip() else None
-        gst = parse_float(r[gst_col]) if gst_col is not None and len(r) > gst_col and r[gst_col].strip() else None
-        barcode = r[barcode_col].strip() if barcode_col is not None and len(r) > barcode_col and r[barcode_col].strip() else None
-        serial_no = r[serial_col].strip() if serial_col is not None and len(r) > serial_col and r[serial_col].strip() else None
+        qty = _parse_float_safe(r[qty_col], 0.0) if qty_col is not None and len(r) > qty_col else 0.0
+        price = _parse_float_safe(r[price_col], 0.0) if price_col is not None and len(r) > price_col else 0.0
+        mrp = _parse_float_safe(r[mrp_col]) if mrp_col is not None and len(r) > mrp_col and r[mrp_col].strip() else None
+        gst = _parse_float_safe(r[gst_col]) if gst_col is not None and len(r) > gst_col and r[gst_col].strip() else None
+        barcode = clean_str_code(r[barcode_col]) if barcode_col is not None and len(r) > barcode_col else None
+        serial_no = clean_str_code(r[serial_col]) if serial_col is not None and len(r) > serial_col else None
         exp_date = r[exp_col].strip() if exp_col is not None and len(r) > exp_col and r[exp_col].strip() else None
+        if exp_date:
+            parsed_exp = _parse_date_safe(exp_date)
+            if parsed_exp:
+                exp_date = parsed_exp.isoformat()
 
         items.append({
             "raw_product_name": pname,
@@ -420,9 +549,21 @@ def parse_excel_wholesaler(file_bytes: bytes) -> Dict[str, Any]:
 
 def parse_json_wholesaler(file_bytes: bytes) -> Dict[str, Any]:
     """Universal JSON parser for API or wholesaler exported payloads."""
-    text_content = file_bytes.decode("utf-8", errors="ignore")
-    parsed = json.loads(text_content)
-    raw_items = parsed if isinstance(parsed, list) else parsed.get("items", parsed.get("products", []))
+    text_content = _decode_text_safe(file_bytes, "JSON")
+    try:
+        parsed = json.loads(text_content)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(400, "Invalid JSON payload.") from exc
+    if isinstance(parsed, list):
+        raw_items = parsed
+    elif isinstance(parsed, dict):
+        raw_items = parsed.get("items", parsed.get("products", []))
+    else:
+        raise HTTPException(400, "JSON must be an array of items or an object containing 'items'.")
+    if not isinstance(raw_items, list):
+        raise HTTPException(400, "JSON 'items' field must be an array.")
+    if len(raw_items) > MAX_TABULAR_ROWS:
+        raise HTTPException(413, f"JSON exceeds the maximum limit of {MAX_TABULAR_ROWS} items.")
     items = []
     for it in raw_items:
         if not isinstance(it, dict):
@@ -430,22 +571,24 @@ def parse_json_wholesaler(file_bytes: bytes) -> Dict[str, Any]:
         pname = it.get("product_name") or it.get("name") or it.get("raw_product_name")
         if not pname or not str(pname).strip():
             continue
-        qty = float(it.get("quantity") if it.get("quantity") is not None else it.get("qty") or 0.0)
-        cost = float(it.get("purchase_price") or it.get("price") or it.get("cost") or 0.0)
-        barcode = it.get("barcode") or it.get("upc") or it.get("ean")
-        serial = it.get("serial_number") or it.get("serial_no") or it.get("sn") or it.get("batch_number")
+        qty = _parse_float_safe(it.get("quantity") if it.get("quantity") is not None else it.get("qty"), 0.0)
+        cost = _parse_float_safe(it.get("purchase_price") or it.get("price") or it.get("cost"), 0.0)
+        barcode = clean_str_code(it.get("barcode") or it.get("upc") or it.get("ean"))
+        serial = clean_str_code(it.get("serial_number") or it.get("serial_no") or it.get("sn") or it.get("batch_number"))
         exp = it.get("expiry_date") or it.get("expiry")
+        mrp = _parse_float_safe(it.get("mrp")) if it.get("mrp") not in (None, "") else None
+        gst_pct = _parse_float_safe(it.get("gst_percentage")) if it.get("gst_percentage") not in (None, "") else None
         items.append({
-            "raw_product_name": pname,
+            "raw_product_name": str(pname).strip(),
             "quantity": qty,
-            "unit": it.get("unit", "unit"),
-            "barcode": str(barcode) if barcode else None,
-            "serial_number": str(serial) if serial else None,
-            "batch_number": str(serial) if serial else None,
+            "unit": str(it.get("unit") or "unit").strip() or "unit",
+            "barcode": barcode,
+            "serial_number": serial,
+            "batch_number": serial,
             "purchase_price": cost,
-            "mrp": float(it["mrp"]) if it.get("mrp") not in (None, "") else None,
-            "gst_percentage": float(it["gst_percentage"]) if it.get("gst_percentage") not in (None, "") else None,
-            "expiry_date": exp,
+            "mrp": mrp,
+            "gst_percentage": gst_pct,
+            "expiry_date": str(exp).strip() if exp else None,
         })
     sub = sum(i["quantity"] * i["purchase_price"] for i in items)
     gst_tot = sum(i["quantity"] * i["purchase_price"] * (float(i["gst_percentage"] or 0) / 100.0) for i in items)
@@ -489,7 +632,9 @@ def parse_receipt_text_or_vision(
         elif ext == ".json":
             return parse_json_wholesaler(file_bytes)
         elif ext == ".txt":
-            raw_text = file_bytes.decode("utf-8", errors="ignore")
+            raw_text = _decode_text_safe(file_bytes, "TXT")
+            if len(raw_text) > MAX_TXT_CHARS:
+                raise HTTPException(413, f"Text file exceeds the maximum limit of {MAX_TXT_CHARS} characters.")
 
     data = {
         "supplier_name": None,
@@ -504,7 +649,7 @@ def parse_receipt_text_or_vision(
         "payment_method": "Cash / Bank Transfer",
     }
 
-    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    lines = [line.strip() for line in raw_text.splitlines()[:MAX_TABULAR_ROWS] if line.strip()]
 
     # Extract GSTIN
     gstin_match = re.search(r'\b[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z]{1}[1-9A-Z]{1}Z[0-9A-Z]{1}\b', raw_text)
@@ -548,7 +693,9 @@ def parse_receipt_text_or_vision(
             try:
                 qty = float(m.group(2))
                 price = float(m.group(3))
-                mrp = float(m.group(4)) if m.group(4) else round(price * 1.25, 2)
+                mrp = float(m.group(4)) if m.group(4) else None
+                if not math.isfinite(qty) or not math.isfinite(price) or (mrp is not None and not math.isfinite(mrp)):
+                    continue
             except (ValueError, TypeError):
                 continue
 
@@ -571,7 +718,9 @@ def parse_receipt_text_or_vision(
             exp_date = exp_m.group(1) if exp_m else None
 
             gst_m = re.search(r'(\d+(?:\.\d+)?)\s*%', line)
-            gst_pct = float(gst_m.group(1)) if gst_m else 5.0
+            gst_pct = float(gst_m.group(1)) if gst_m else None
+            if gst_pct is not None and (not math.isfinite(gst_pct) or gst_pct < 0 or gst_pct > 100):
+                gst_pct = None
 
             extracted_items.append({
                 "raw_product_name": item_name,
@@ -589,7 +738,7 @@ def parse_receipt_text_or_vision(
     data["items"] = extracted_items
 
     sub = sum(i["quantity"] * i["purchase_price"] for i in extracted_items)
-    gst = sum(i["quantity"] * i["purchase_price"] * (i["gst_percentage"] / 100.0) for i in extracted_items)
+    gst = sum(i["quantity"] * i["purchase_price"] * (float(i["gst_percentage"] or 0) / 100.0) for i in extracted_items)
     data["subtotal"] = round(sub, 2)
     data["gst_amount"] = round(gst, 2)
     data["grand_total"] = round(sub + gst, 2)
@@ -936,9 +1085,9 @@ def save_receipt_import(
             "error_msg": item.get("error_message"),
             "mrp": item.get("mrp"),
             "cost": item.get("purchase_price", 0.0),
-            "gst": item.get("gst_percentage", 5.0),
-            "batch": item.get("batch_number"),
-            "exp": item.get("expiry_date") if item.get("expiry_date") else None,
+            "gst": item.get("gst_percentage"),
+            "batch": str(item.get("batch_number"))[:80] if item.get("batch_number") else None,
+            "exp": _parse_date_safe(item.get("expiry_date")),
             "conf": item.get("confidence_score", 0.0),
             "conf_lvl": item.get("confidence_level", "UNKNOWN"),
         })
@@ -995,15 +1144,53 @@ def execute_atomic_receipt_confirmation(
             date.fromisoformat(invoice_date)
         except (TypeError, ValueError) as exc:
             raise HTTPException(422, "Invoice date must be a valid YYYY-MM-DD date.") from exc
-        if any(float(item.get("quantity") or 0) <= 0 or float(item.get("purchase_price") or 0) <= 0 for item in items):
-            raise HTTPException(422, "Every receipt line needs a verified quantity and unit cost greater than zero.")
-        if any(not item.get("matched_product_id") and float(item.get("selling_price") or 0) <= 0 for item in items):
-            raise HTTPException(422, "Enter a verified selling price for every new local catalog item.")
+
+        validated_items: list[dict[str, Any]] = []
+        subtotal_dec = Decimal("0")
+        gst_total_dec = Decimal("0")
+        for item in items:
+            qty_dec = _to_finite_decimal(item.get("quantity"), "quantity")
+            cost_dec = _to_finite_decimal(item.get("purchase_price"), "purchase_price")
+            if qty_dec <= 0 or cost_dec <= 0:
+                raise HTTPException(422, "Every receipt line needs a verified quantity and unit cost greater than zero.")
+            selling_dec: Optional[Decimal] = None
+            if not item.get("matched_product_id"):
+                if item.get("selling_price") in (None, ""):
+                    raise HTTPException(422, "Enter a verified selling price for every new local catalog item.")
+                selling_dec = _to_finite_decimal(item.get("selling_price"), "selling price")
+                if selling_dec <= 0:
+                    raise HTTPException(422, "Enter a verified selling price for every new local catalog item.")
+            mrp_dec: Optional[Decimal] = None
+            if item.get("mrp") is not None and item.get("mrp") != "":
+                mrp_dec = _to_finite_decimal(item.get("mrp"), "mrp")
+                if mrp_dec < 0:
+                    raise HTTPException(422, "MRP must be zero or greater.")
+            gst_dec: Optional[Decimal] = None
+            if item.get("gst_percentage") is not None and item.get("gst_percentage") != "":
+                gst_dec = _to_finite_decimal(item.get("gst_percentage"), "gst_percentage")
+                if gst_dec < 0 or gst_dec > 100:
+                    raise HTTPException(422, "GST percentage must be between 0 and 100.")
+            line_sub = qty_dec * cost_dec
+            subtotal_dec += line_sub
+            gst_total_dec += line_sub * ((gst_dec if gst_dec is not None else Decimal("0")) / Decimal("100"))
+            validated_items.append({
+                "raw": item,
+                "qty": qty_dec,
+                "cost": cost_dec,
+                "selling": selling_dec,
+                "mrp": mrp_dec,
+                "gst": gst_dec,
+                "line_total": line_sub.quantize(_TWO_DP, rounding=ROUND_HALF_UP),
+            })
+
+        subtotal_q = subtotal_dec.quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+        gst_total_q = gst_total_dec.quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+        grand_total_q = (subtotal_dec + gst_total_dec).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
 
         # 1. Create or update supplier
         sup_res = local_db.execute(
             text("SELECT id FROM suppliers WHERE name = :name"),
-            {"name": supplier_name}
+            {"name": supplier_name[:150]}
         ).fetchone()
         if sup_res:
             supplier_id = sup_res[0]
@@ -1012,13 +1199,17 @@ def execute_atomic_receipt_confirmation(
             INSERT INTO suppliers (name, gstin, lead_time_days, minimum_order_quantity, reliability_score, created_at)
                 VALUES (:name, :gstin, 3, 1, 0.90, NOW())
                 RETURNING id
-            """), {"name": supplier_name, "gstin": confirmation_payload.get("supplier_gstin")})
+            """), {"name": supplier_name[:150], "gstin": (confirmation_payload.get("supplier_gstin") or None)})
             supplier_id = ins.fetchone()[0]
 
-        # Calculate totals
-        subtotal = sum(float(i.get("quantity", 1)) * float(i.get("purchase_price", 0)) for i in items)
-        gst_total = sum(float(i.get("quantity", 1)) * float(i.get("purchase_price", 0)) * (float(i.get("gst_percentage") or 0) / 100.0) for i in items)
-        grand_total = subtotal + gst_total
+        # Guard against duplicate supplier invoice replay inside transaction
+        dup_inv = local_db.execute(text("""
+            SELECT id FROM purchases
+            WHERE supplier_id = :sup_id AND invoice_number = :inv_num
+            LIMIT 1
+        """), {"sup_id": supplier_id, "inv_num": invoice_number[:100]}).fetchone()
+        if dup_inv:
+            raise HTTPException(409, "This supplier invoice has already been imported.")
 
         # 3. Insert purchase record
         pur_res = local_db.execute(text("""
@@ -1031,27 +1222,34 @@ def execute_atomic_receipt_confirmation(
             ) RETURNING id
         """), {
             "sup_id": supplier_id,
-            "inv_num": invoice_number,
+            "inv_num": invoice_number[:100],
             "p_date": invoice_date,
-            "sub": round(subtotal, 2),
-            "gst": round(gst_total, 2),
-            "tot": round(grand_total, 2),
+            "sub": float(subtotal_q),
+            "gst": float(gst_total_q),
+            "tot": float(grand_total_q),
         })
         purchase_id = pur_res.fetchone()[0]
 
         imported_products = []
 
         # 2 & 4 & 5 & 6. Process each line item
-        for item in items:
-            raw_name = item.get("raw_product_name", "Unknown Product").strip()
-            qty = float(item.get("quantity", 1))
-            cost = float(item.get("purchase_price", 0))
-            mrp = float(item["mrp"]) if item.get("mrp") is not None else None
-            gst_pct = float(item["gst_percentage"]) if item.get("gst_percentage") is not None else None
-            item_serial = (item.get("serial_number") or "").strip() or None
-            item_barcode = (item.get("barcode") or "").strip() or None
-            batch_no = item.get("batch_number") or item_serial
-            exp_date = item.get("expiry_date")
+        for entry in validated_items:
+            item = entry["raw"]
+            raw_name = (item.get("raw_product_name") or "Unknown Product").strip()[:255]
+            qty_dec = entry["qty"]
+            cost_dec = entry["cost"]
+            mrp_dec = entry["mrp"]
+            gst_dec = entry["gst"]
+            selling_dec = entry["selling"]
+            line_total_q = entry["line_total"]
+            qty = float(qty_dec)
+            cost = float(cost_dec)
+            mrp = float(mrp_dec) if mrp_dec is not None else None
+            gst_pct = float(gst_dec) if gst_dec is not None else None
+            item_serial = (item.get("serial_number") or "").strip()[:100] or None
+            item_barcode = (item.get("barcode") or "").strip()[:100] or None
+            batch_no = (str(item.get("batch_number") or item_serial or "").strip()[:80]) or None
+            exp_date = _parse_date_safe(item.get("expiry_date"))
             matched_id = item.get("matched_product_id")
             master_id = item.get("master_product_id")
 
@@ -1059,32 +1257,34 @@ def execute_atomic_receipt_confirmation(
             prev_stock = 0.0
 
             if matched_id:
-                # Update existing product
+                # Lock and update existing product
                 p_row = local_db.execute(
-                    text("SELECT id, current_stock FROM products WHERE id = :id"),
+                    text("SELECT id, current_stock FROM products WHERE id = :id FOR UPDATE"),
                     {"id": matched_id}
                 ).fetchone()
-                if p_row:
-                    product_id = p_row[0]
-                    prev_stock = float(p_row[1])
-                    new_stock = prev_stock + qty
-                    local_db.execute(text("""
-                        UPDATE products
-                        SET current_stock = :new_stock,
-                            purchase_price = :cost,
-                            mrp = COALESCE(:mrp, mrp),
-                            gst_percentage = COALESCE(:gst, gst_percentage),
-                            barcode = COALESCE(:barcode, barcode),
-                            updated_at = NOW()
-                        WHERE id = :id
-                    """), {
-                        "new_stock": new_stock,
-                        "cost": cost,
-                        "mrp": mrp,
-                        "gst": gst_pct,
-                        "barcode": item_barcode,
-                        "id": product_id
-                    })
+                if not p_row:
+                    raise HTTPException(422, f"Matched product {matched_id} was not found in local catalog.")
+                product_id = p_row[0]
+                prev_stock_dec = Decimal(str(p_row[1] or 0))
+                prev_stock = float(prev_stock_dec)
+                new_stock = float(prev_stock_dec + qty_dec)
+                local_db.execute(text("""
+                    UPDATE products
+                    SET current_stock = :new_stock,
+                        purchase_price = :cost,
+                        mrp = COALESCE(:mrp, mrp),
+                        gst_percentage = COALESCE(:gst, gst_percentage),
+                        barcode = COALESCE(:barcode, barcode),
+                        updated_at = NOW()
+                    WHERE id = :id
+                """), {
+                    "new_stock": new_stock,
+                    "cost": cost,
+                    "mrp": mrp,
+                    "gst": gst_pct,
+                    "barcode": item_barcode,
+                    "id": product_id
+                })
 
             if not product_id:
                 # Create local product reference
@@ -1105,9 +1305,9 @@ def execute_atomic_receipt_confirmation(
                     "master_id": master_id,
                     "sku": sku_candidate,
                     "barcode": item_barcode,
-                    "name": raw_name,
+                    "name": raw_name[:180],
                     "stock": qty,
-                    "selling": float(item["selling_price"]),
+                    "selling": float(selling_dec),
                     "cost": cost,
                     "mrp": mrp,
                     "gst": gst_pct,
@@ -1132,7 +1332,7 @@ def execute_atomic_receipt_confirmation(
                 "sn": item_serial,
                 "qty": qty,
                 "cost": cost,
-                "exp": exp_date if exp_date else None,
+                "exp": exp_date,
             })
 
             # Record Inventory Transaction
@@ -1150,10 +1350,10 @@ def execute_atomic_receipt_confirmation(
                 "pid": product_id,
                 "qty": qty,
                 "prev": prev_stock,
-                "new": prev_stock + qty,
-                "ref": invoice_number,
+                "new": new_stock,
+                "ref": invoice_number[:100],
                 "user": user_email,
-                "note": f"Wholesaler Reorder Import INV-{invoice_number} | S/N: {item_serial or '-'} | Barcode: {item_barcode or '-'}"
+                "note": f"Wholesaler Reorder Import INV-{invoice_number} | S/N: {item_serial or '-'} | Barcode: {item_barcode or '-'}"[:500]
             })
 
             # Record Purchase Item
@@ -1170,15 +1370,15 @@ def execute_atomic_receipt_confirmation(
             """), {
                 "pur_id": purchase_id,
                 "pid": product_id,
-                "name": raw_name,
+                "name": raw_name[:180],
                 "qty": qty,
-                "unit": item.get("unit", "unit"),
+                "unit": str(item.get("unit") or "unit")[:30],
                 "price": cost,
                 "mrp": mrp,
                 "gst": gst_pct,
-                "tot": round(qty * cost, 2),
+                "tot": float(line_total_q),
                 "batch": batch_no,
-                "exp": exp_date if exp_date else None,
+                "exp": exp_date,
             })
 
             imported_products.append({"id": product_id, "name": raw_name, "quantity": qty})
@@ -1195,9 +1395,9 @@ def execute_atomic_receipt_confirmation(
             WHERE id = :id
         """), {
             "user": user_email,
-            "sub": round(subtotal, 2),
-            "gst": round(gst_total, 2),
-            "tot": round(grand_total, 2),
+            "sub": float(subtotal_q),
+            "gst": float(gst_total_q),
+            "tot": float(grand_total_q),
             "id": import_id
         })
 
@@ -1217,10 +1417,10 @@ def execute_atomic_receipt_confirmation(
             "user": u_id,
             "res_id": str(import_id),
             "meta": json.dumps({
-                "invoice_number": invoice_number,
-                "supplier": supplier_name,
-                "items_count": len(items),
-                "total_amount": round(grand_total, 2),
+                "invoice_number": invoice_number[:100],
+                "supplier": supplier_name[:150],
+                "items_count": len(validated_items),
+                "total_amount": float(grand_total_q),
             })
         })
 
@@ -1229,16 +1429,17 @@ def execute_atomic_receipt_confirmation(
 
         return {
             "status": "success",
-            "message": f"Successfully imported receipt {invoice_number} with {len(items)} items.",
+            "message": f"Successfully imported receipt {invoice_number} with {len(validated_items)} items.",
             "import_id": import_id,
             "purchase_id": purchase_id,
-            "total_amount": round(grand_total, 2),
+            "total_amount": float(grand_total_q),
             "items_imported": len(imported_products),
         }
 
     except HTTPException:
         local_db.rollback()
         raise
-    except Exception as e:
+    except Exception:
         local_db.rollback()
-        raise HTTPException(500, f"Receipt import transaction failed and was rolled back: {str(e)}")
+        logger.exception("Receipt import transaction failed for import_id=%s", import_id)
+        raise HTTPException(500, "Receipt import transaction failed and was rolled back.")

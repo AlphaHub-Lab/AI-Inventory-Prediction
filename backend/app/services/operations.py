@@ -2,8 +2,9 @@ from datetime import date, timedelta
 from math import ceil, sqrt
 from statistics import NormalDist, stdev
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import case, func
 from .forecasting import average_daily_sales, forecast_sum
+from .store_config import is_low_stock
 from ..models import (ExpiryAlert, Product, PurchaseOrder,
                       PurchaseOrderItem, ReorderRecommendation, Sale, Supplier,
                       WastePrediction)
@@ -54,14 +55,31 @@ def evaluate_waste(db: Session, product: Product) -> WastePrediction | None:
     return prediction
 
 
-def build_reorder(db: Session, product: Product) -> ReorderRecommendation:
+def _incoming_po_quantity(db: Session, product_id: int) -> int:
+    remaining = case(
+        (
+            PurchaseOrderItem.quantity - func.coalesce(PurchaseOrderItem.received_quantity, 0) > 0,
+            PurchaseOrderItem.quantity - func.coalesce(PurchaseOrderItem.received_quantity, 0),
+        ),
+        else_=0,
+    )
+    return int(
+        db.query(func.coalesce(func.sum(remaining), 0))
+        .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.purchase_order_id)
+        .filter(
+            PurchaseOrderItem.product_id == product_id,
+            PurchaseOrder.status.in_(["approved", "ordered", "partially_received"]),
+        )
+        .scalar()
+        or 0
+    )
+
+
+def build_reorder(db: Session, product: Product, *, commit: bool = True) -> ReorderRecommendation:
     lead_time = max(1, int(product.lead_time_days or 0))
-    lead_demand = forecast_sum(db, product, lead_time)
+    lead_demand = forecast_sum(db, product, lead_time, persist=True, commit=commit)
     on_hand = max(0, int(product.current_stock or 0))
-    incoming = int(db.query(func.coalesce(func.sum(PurchaseOrderItem.quantity), 0))
-                   .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.purchase_order_id)
-                   .filter(PurchaseOrderItem.product_id == product.id,
-                           PurchaseOrder.status.in_(["approved", "ordered"])).scalar() or 0)
+    incoming = _incoming_po_quantity(db, product.id)
     inventory_position = on_hand + incoming
 
     # Estimate demand variation only when every calendar day is represented.
@@ -112,7 +130,7 @@ def build_reorder(db: Session, product: Product) -> ReorderRecommendation:
     warning_text = (" Warnings: " + "; ".join(warnings) + ".") if warnings else ""
     explanation = (
         f"Recommended {int(quantity)} {product.unit}(s): lead-time forecast demand is {lead_demand} over {lead_time} day(s); "
-        f"safety stock is {safety_stock} ({safety_method}); on-hand is {on_hand}, incoming approved/ordered quantity is {incoming}, "
+        f"safety stock is {safety_stock} ({safety_method}); on-hand is {on_hand}, incoming approved/ordered/partially-received quantity is {incoming}, "
         f"and inventory position is {inventory_position}. Lead-time variability and forecast residual uncertainty are unavailable.{warning_text}"
     )
     row = db.query(ReorderRecommendation).filter_by(product_id=product.id, status="draft").first()
@@ -129,10 +147,9 @@ def refresh_operational_insights(db: Session) -> None:
         evaluate_expiry(db, product)
         evaluate_waste(db, product)
         if not product.is_weight_based and (product.reorder_point or 0) > 0:
-            incoming = int(db.query(func.coalesce(func.sum(PurchaseOrderItem.quantity), 0))
-                           .join(PurchaseOrder, PurchaseOrder.id == PurchaseOrderItem.purchase_order_id)
-                           .filter(PurchaseOrderItem.product_id == product.id,
-                                   PurchaseOrder.status.in_(["approved", "ordered"])).scalar() or 0)
-            if int(product.current_stock or 0) + incoming <= int(product.reorder_point):
-                build_reorder(db, product)
+            incoming = _incoming_po_quantity(db, product.id)
+            if is_low_stock(int(product.current_stock or 0) + incoming, product.reorder_point, bool(product.is_weight_based)) or (
+                int(product.current_stock or 0) + incoming <= int(product.reorder_point)
+            ):
+                build_reorder(db, product, commit=False)
     db.commit()

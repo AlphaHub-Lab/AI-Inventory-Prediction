@@ -4,21 +4,26 @@ Restricted operational exception: Available to Administrator, Business Owner,
 and Associate (only when receipt permissions are explicitly granted).
 """
 
+import logging
+import threading
 from typing import List, Optional
+import weakref
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import inspect, select
 from sqlalchemy.orm import Session
 
+from ..database_manager import get_master_session
 from ..db import get_db
-from ..dependencies import get_current_user, get_master_db, require_receipt_ai
-from ..models import ReceiptImport, User
+from ..dependencies import require_receipt_ai
+from ..models import ReceiptImport, Supplier, User
 from ..rate_limit import limiter
 from ..services.receipt_service import (
     compute_file_hash,
     extract_text_from_image,
     extract_text_from_pdf_with_ocr,
     parse_receipt_text_or_vision,
+    read_upload_limited,
     validate_receipt_file
 )
 from ..services.shared_receipts import (
@@ -28,14 +33,35 @@ from ..services.shared_receipts import (
     serialize_receipt,
 )
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/receipts", tags=["Receipt AI"])
+
+_SCHEMA_CHECK_LOCK = threading.Lock()
+_VERIFIED_ENGINES: "weakref.WeakSet[object]" = weakref.WeakSet()
+_VERIFIED_ENGINE_IDS: set[int] = set()
+
+
+def _open_master_db_safe(business_type: str) -> Session | None:
+    try:
+        return get_master_session(business_type)
+    except Exception as exc:
+        logger.warning("Master catalog DB unavailable for business_type=%s (%s); continuing with local catalog only.", business_type, type(exc).__name__)
+        return None
 
 
 def _set_receipt_tenant(db: Session, user: User) -> None:
     if user.role == "admin" or user.business_id is None:
         raise HTTPException(403, "Select an active business workspace before using receipts.")
     db.info["business_id"] = user.business_id
-    inspector = inspect(db.get_bind())
+    engine = db.get_bind()
+    with _SCHEMA_CHECK_LOCK:
+        try:
+            already_verified = engine in _VERIFIED_ENGINES
+        except TypeError:
+            already_verified = id(engine) in _VERIFIED_ENGINE_IDS
+    if already_verified:
+        return
+    inspector = inspect(engine)
     required_tables = {
         "tenant_receipt_imports", "tenant_receipt_import_items",
         "supplier_purchases", "supplier_purchase_items",
@@ -45,6 +71,11 @@ def _set_receipt_tenant(db: Session, user: User) -> None:
         {column["name"] for column in inspector.get_columns("products")}
     ):
         raise HTTPException(503, "Shared receipt storage is not migrated yet. Apply Alembic migration 0013_shared_receipts_purchases.")
+    with _SCHEMA_CHECK_LOCK:
+        try:
+            _VERIFIED_ENGINES.add(engine)
+        except TypeError:
+            _VERIFIED_ENGINE_IDS.add(id(engine))
 
 
 class ReceiptItemUpdate(BaseModel):
@@ -82,7 +113,6 @@ async def upload_and_process_receipt(
     file: UploadFile = File(...),
     user: User = Depends(require_receipt_ai),
     shared_db: Session = Depends(get_db),
-    master_db: Session = Depends(get_master_db),
 ):
     """
     Upload an image, PDF, CSV, Excel, or text invoice.
@@ -90,7 +120,8 @@ async def upload_and_process_receipt(
     matches products against the current business catalog,
     and stages the receipt in review_required status for human verification.
     """
-    file_bytes = await file.read()
+    _set_receipt_tenant(shared_db, user)
+    file_bytes = await read_upload_limited(file)
     ext = validate_receipt_file(file, file_bytes)
 
     # Extract text locally for image uploads; no hosted OCR service is called.
@@ -106,9 +137,12 @@ async def upload_and_process_receipt(
     parsed_data = parse_receipt_text_or_vision(raw_text, file.filename or "receipt", business_type, file_bytes=file_bytes)
     parsed_data["file_hash"] = compute_file_hash(file_bytes)
 
-    _set_receipt_tenant(shared_db, user)
-    # Tenant products are scoped in the shared session; master catalog is read-only.
-    matched_items = match_shared_products(parsed_data["items"], shared_db, master_db)
+    master_db = _open_master_db_safe(business_type)
+    try:
+        matched_items = match_shared_products(parsed_data["items"], shared_db, master_db)
+    finally:
+        if master_db is not None:
+            master_db.close()
 
     # Save to shared tenant tables in review_required state
     import_id = save_shared_receipt(
@@ -151,7 +185,22 @@ def list_receipt_imports(
     """List all receipt imports with statuses and totals for the current business."""
     _set_receipt_tenant(shared_db, user)
     receipts = shared_db.scalars(select(ReceiptImport).order_by(ReceiptImport.created_at.desc()).limit(50)).all()
-    return [{key: value for key, value in serialize_receipt(row).items() if key != "items"} for row in receipts]
+    supplier_ids = {row.supplier_id for row in receipts if row.supplier_id is not None}
+    gstin_map: dict[str, str | None] = {}
+    if supplier_ids:
+        supplier_rows = shared_db.execute(select(Supplier.id, Supplier.gstin).where(Supplier.id.in_(supplier_ids))).all()
+        gstin_map = {str(sid): gstin for sid, gstin in supplier_rows}
+    return [
+        {
+            key: value
+            for key, value in serialize_receipt(
+                row,
+                supplier_gstin=gstin_map.get(str(row.supplier_id)) if row.supplier_id is not None else None,
+            ).items()
+            if key != "items"
+        }
+        for row in receipts
+    ]
 
 
 @router.get("/{import_id}")
@@ -165,7 +214,12 @@ def get_receipt_import_detail(
     receipt = shared_db.scalar(select(ReceiptImport).where(ReceiptImport.id == import_id))
     if not receipt:
         raise HTTPException(404, "Receipt import not found")
-    return serialize_receipt(receipt)
+    supplier_gstin = (
+        shared_db.scalar(select(Supplier.gstin).where(Supplier.id == receipt.supplier_id).limit(1))
+        if receipt.supplier_id is not None
+        else None
+    )
+    return serialize_receipt(receipt, supplier_gstin=supplier_gstin)
 
 
 @router.post("/{import_id}/confirm")
@@ -176,7 +230,6 @@ def confirm_and_import(
     payload: ReceiptConfirmPayload,
     user: User = Depends(require_receipt_ai),
     shared_db: Session = Depends(get_db),
-    master_db: Session = Depends(get_master_db),
 ):
     """
     Human verification confirmation step!
@@ -191,11 +244,19 @@ def confirm_and_import(
     Rolls back cleanly on any failure.
     """
     _set_receipt_tenant(shared_db, user)
-    result = confirm_shared_receipt(
-        db=shared_db,
-        import_id=import_id,
-        user_email=user.email,
-        payload=payload.model_dump(),
-        master_db=master_db,
-    )
+    business_type = getattr(user, "business_type_val", "grocery") or "grocery"
+    needs_master = any(not item.matched_product_id and item.master_product_id for item in payload.items)
+    master_db = _open_master_db_safe(business_type) if needs_master else None
+    try:
+        result = confirm_shared_receipt(
+            db=shared_db,
+            import_id=import_id,
+            user_email=user.email,
+            payload=payload.model_dump(),
+            master_db=master_db,
+            actor_user_id=user.id,
+        )
+    finally:
+        if master_db is not None:
+            master_db.close()
     return result

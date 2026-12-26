@@ -1,9 +1,11 @@
 """Master catalog search and tenant-scoped product import."""
 
+import json
+import logging
 import uuid
 from datetime import date
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import or_, select, text
@@ -15,16 +17,33 @@ from ..models import AuditLog, Category, InventoryBatch, InventoryTransaction, P
 from ..rate_limit import limiter
 
 router = APIRouter(prefix="/api/catalog", tags=["Master Catalog"])
+logger = logging.getLogger(__name__)
+
+
+def _escape_like(value: str) -> str:
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _parse_optional_supplier_id(db: Session, supplier_id: Optional[Any]) -> Optional[str]:
+    if supplier_id is None or str(supplier_id).strip() == "":
+        return None
+    raw = str(supplier_id).strip()
+    if db.get_bind().dialect.name == "postgresql":
+        try:
+            return str(uuid.UUID(raw))
+        except ValueError as exc:
+            raise HTTPException(422, "Invalid supplier_id format.") from exc
+    return raw
 
 
 class ImportProductInput(BaseModel):
     master_product_id: str
     selling_price: float = Field(ge=0)
     purchase_price: float = Field(ge=0)
-    mrp: Optional[float] = None
+    mrp: Optional[float] = Field(default=None, ge=0)
     initial_stock: float = Field(default=0.0, ge=0)
     reorder_level: float = Field(default=10.0, ge=0)
-    supplier_id: Optional[Any] = None
+    supplier_id: Optional[str] = None
     batch_number: Optional[str] = None
     expiry_date: Optional[str] = None
 
@@ -43,28 +62,29 @@ def search_catalog_products(
     - local_results: products already stocked in the business
     - master_results: products available in the business type's global catalog to import
     """
-    query_term = f"%{q.strip()}%"
+    query_term = f"%{_escape_like(q.strip())}%"
 
     # 1. Search products already held by this business.
     local_sql = """
         SELECT id, master_product_id, sku, barcode, product_name, brand, category,
                current_stock, reorder_level, selling_price, purchase_price, mrp, status
         FROM products
-        WHERE (product_name ILIKE :q OR sku ILIKE :q OR barcode ILIKE :q OR brand ILIKE :q)
+        WHERE (product_name ILIKE :q ESCAPE '\\' OR sku ILIKE :q ESCAPE '\\' OR barcode ILIKE :q ESCAPE '\\' OR brand ILIKE :q ESCAPE '\\')
     """
     params: Dict[str, Any] = {"q": query_term}
     if category:
-        local_sql += " AND category ILIKE :cat"
-        params["cat"] = f"%{category.strip()}%"
+        cat_term = f"%{_escape_like(category.strip())}%"
+        local_sql += " AND category ILIKE :cat ESCAPE '\\'"
+        params["cat"] = cat_term
     local_sql += " LIMIT 25"
 
     if is_single_database_mode():
         stmt = select(Product, Category.name).join(Category, Product.category_id == Category.id).where(
-            or_(Product.name.ilike(query_term), Product.sku.ilike(query_term),
-                Product.barcode.ilike(query_term), Product.brand.ilike(query_term))
+            or_(Product.name.ilike(query_term, escape="\\"), Product.sku.ilike(query_term, escape="\\"),
+                Product.barcode.ilike(query_term, escape="\\"), Product.brand.ilike(query_term, escape="\\"))
         )
         if category:
-            stmt = stmt.where(Category.name.ilike(f"%{category.strip()}%"))
+            stmt = stmt.where(Category.name.ilike(f"%{_escape_like(category.strip())}%", escape="\\"))
         local_rows = local_db.execute(stmt.limit(25)).all()
         local_results = [{
             "id": product.id, "master_product_id": product.master_product_id, "sku": product.sku,
@@ -85,24 +105,29 @@ def search_catalog_products(
         } for r in local_rows]
 
     # Keep track of master IDs already imported locally
-    imported_master_ids = {str(r[1]) for r in local_rows if r[1]}
+    imported_master_ids = {str(row["master_product_id"]) for row in local_results if row["master_product_id"]}
 
     # 2. Search the per-type read-only master database.
     master_sql = """
         SELECT id, sku, barcode, product_name, brand, category, subcategory, description
         FROM catalog.products
-        WHERE (product_name ILIKE :q OR sku ILIKE :q OR barcode ILIKE :q OR brand ILIKE :q)
+        WHERE (product_name ILIKE :q ESCAPE '\\' OR sku ILIKE :q ESCAPE '\\' OR barcode ILIKE :q ESCAPE '\\' OR brand ILIKE :q ESCAPE '\\')
     """
     m_params: Dict[str, Any] = {"q": query_term}
     if category:
-        master_sql += " AND category ILIKE :cat"
-        m_params["cat"] = f"%{category.strip()}%"
+        master_sql += " AND category ILIKE :cat ESCAPE '\\'"
+        m_params["cat"] = f"%{_escape_like(category.strip())}%"
     master_sql += " LIMIT 35"
 
     master_catalog_available = True
     try:
         master_rows = master_db.execute(text(master_sql), m_params).fetchall()
-    except Exception:
+    except Exception as exc:
+        logger.warning("Master catalog search failed for query %r: %s", q, exc, exc_info=True)
+        try:
+            master_db.rollback()
+        except Exception:
+            pass
         master_rows = []
         master_catalog_available = False
     master_results = []
@@ -191,9 +216,10 @@ def import_master_product(
             category = Category(business_id=business_id, name=category_name)
             local_db.add(category)
             local_db.flush()
+        supplier_id = _parse_optional_supplier_id(local_db, body.supplier_id)
         supplier = None
-        if body.supplier_id is not None:
-            supplier = local_db.scalar(select(Supplier).where(Supplier.id == body.supplier_id).limit(1))
+        if supplier_id is not None:
+            supplier = local_db.scalar(select(Supplier).where(Supplier.id == supplier_id).limit(1))
             if supplier is None:
                 raise HTTPException(422, "Selected supplier is not available in this business workspace.")
         else:
@@ -269,6 +295,14 @@ def import_master_product(
         if dry:
             exp_req, st_temp, shelf_l = bool(dry[0]), dry[1], dry[2]
 
+    supplier_id = _parse_optional_supplier_id(local_db, body.supplier_id)
+    expiry_date_val = None
+    if body.expiry_date:
+        try:
+            expiry_date_val = date.fromisoformat(body.expiry_date)
+        except ValueError as exc:
+            raise HTTPException(422, "Catalog import contains an invalid expiry date.") from exc
+
     # Insert into local products
     ins = local_db.execute(text("""
         INSERT INTO products (
@@ -297,7 +331,7 @@ def import_master_product(
         "sell": body.selling_price,
         "cost": body.purchase_price,
         "mrp": mrp_val,
-        "sup_id": body.supplier_id,
+        "sup_id": supplier_id,
         "gen": gen_name,
         "form": form,
         "strg": strg,
@@ -323,7 +357,7 @@ def import_master_product(
             "lot": lot,
             "qty": body.initial_stock,
             "cost": body.purchase_price,
-            "exp": body.expiry_date if body.expiry_date else None,
+            "exp": expiry_date_val,
         })
 
         local_db.execute(text("""
@@ -348,7 +382,7 @@ def import_master_product(
     """), {
         "user": user.id,
         "pid": str(new_id),
-        "meta": '{"master_id": "' + str(m_id) + '", "product_name": "' + m_name + '"}'
+        "meta": json.dumps({"master_id": str(m_id), "product_name": m_name})
     })
 
     local_db.commit()

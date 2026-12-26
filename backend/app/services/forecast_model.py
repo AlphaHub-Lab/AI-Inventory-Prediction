@@ -1,21 +1,35 @@
 from __future__ import annotations
 
 from functools import lru_cache
+import importlib.util
+import logging
 import os
 from pathlib import Path
 from datetime import date
 import math
 from typing import Any
 
+logger = logging.getLogger(__name__)
+_MISSING_LIB_WARNINGS: set[str] = set()
+
+
+def _warn_once(key: str, message: str) -> None:
+    if key not in _MISSING_LIB_WARNINGS:
+        _MISSING_LIB_WARNINGS.add(key)
+        logger.warning(message)
+
+
 try:
     import joblib
 except ImportError:  # pragma: no cover
     joblib = None
+    _warn_once("joblib", "Optional ML dependency 'joblib' is not installed; falling back to baseline forecasting.")
 
 try:
     import numpy as np
 except ImportError:  # pragma: no cover
     np = None
+    _warn_once("numpy", "Optional ML dependency 'numpy' is not installed; falling back to baseline forecasting.")
 
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -37,9 +51,63 @@ FEATURES = (
 )
 
 
+def get_forecast_artifact_status() -> dict[str, Any]:
+    missing_deps = [
+        name
+        for name, available in (
+            ("joblib", joblib is not None),
+            ("numpy", np is not None),
+            ("xgboost", importlib.util.find_spec("xgboost") is not None),
+        )
+        if not available
+    ]
+    artifact_present = ARTIFACT_PATH.is_file()
+    return {
+        "ml_dependencies_available": not missing_deps,
+        "missing_dependencies": missing_deps,
+        "artifact_present": artifact_present,
+        "artifact_path": str(ARTIFACT_PATH),
+    }
+
+
+def get_forecast_engine_status() -> dict[str, Any]:
+    from ..config import get_settings
+
+    requested = get_settings().forecast_engine.strip().lower()
+    artifact = get_forecast_artifact_status()
+    deps_ok = bool(artifact["ml_dependencies_available"])
+    artifact_ok = bool(artifact["artifact_present"])
+    if deps_ok and artifact_ok:
+        return {
+            "requested_engine": requested,
+            "active_engine": "xgboost",
+            "fallback_active": False,
+            "fallback_reason": None,
+            "ml_dependencies_available": True,
+            "artifact_present": True,
+        }
+    reasons: list[str] = []
+    if artifact["missing_dependencies"]:
+        reasons.append(f"Missing ML dependencies: {', '.join(artifact['missing_dependencies'])}")
+    if not artifact_ok:
+        reasons.append(f"Forecast artifact not found at {artifact['artifact_path']}")
+    return {
+        "requested_engine": requested,
+        "active_engine": "seasonal_baseline",
+        "fallback_active": True,
+        "fallback_reason": "; ".join(reasons) if reasons else "XGBoost forecast model unavailable",
+        "ml_dependencies_available": deps_ok,
+        "artifact_present": artifact_ok,
+    }
+
+
 @lru_cache(maxsize=1)
 def load_model_bundle() -> dict | None:
-    if joblib is None or not ARTIFACT_PATH.exists():
+    if joblib is None:
+        _warn_once("bundle_joblib", "Skipping XGBoost forecast artifact load because 'joblib' is unavailable.")
+        return None
+    if not ARTIFACT_PATH.exists():
+        _warn_once("bundle_missing", f"Forecast model artifact not found at {ARTIFACT_PATH}; falling back to baseline forecasting.")
         return None
     return joblib.load(ARTIFACT_PATH)
 

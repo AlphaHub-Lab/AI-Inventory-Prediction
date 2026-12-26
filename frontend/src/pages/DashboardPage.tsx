@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { CartesianGrid, Cell, Legend, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { AlertTriangle, Calendar, Filter, IndianRupee, PackageCheck, Plus, RefreshCw, ShoppingBag } from 'lucide-react'
 import { api } from '../lib/api'
@@ -10,48 +10,75 @@ type Category = { id: number; name: string }
 
 const categoryChartColors = ['#16816b', '#e49a3a', '#4f8291', '#8a6b55', '#65a276', '#c66550', '#7287bd', '#b586bd']
 
+function localDate(value: Date) {
+  return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}`
+}
+
 export default function DashboardPage({ onNavigate }: { onNavigate?: (page: PageKey) => void }) {
   const [data, setData] = useState<Dashboard | null>(null)
   const [categories, setCategories] = useState<Category[]>([])
+  const [categoryError, setCategoryError] = useState('')
   const [selectedCategory, setSelectedCategory] = useState<string>('all')
   const [daysFilter, setDaysFilter] = useState<number>(30)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState('')
+  const requestSeqRef = useRef(0)
 
-  async function loadData(days: number, catId: string) {
+  const loadData = useCallback(async (days: number, catId: string, signal?: AbortSignal) => {
+    const seq = ++requestSeqRef.current
     setLoading(true)
     setError('')
     try {
       const today = new Date()
       const start = new Date()
       start.setDate(today.getDate() - days)
-      const startStr = start.toISOString().slice(0, 10)
-      const endStr = today.toISOString().slice(0, 10)
+      const startStr = localDate(start)
+      const endStr = localDate(today)
 
       let url = `/api/dashboard?start=${startStr}&end=${endStr}`
       if (catId !== 'all') {
-        url += `&category_id=${catId}`
+        url += `&category_id=${encodeURIComponent(catId)}`
       }
-      const res = await api<Dashboard>(url)
-      setData(res)
+      const res = await api<Dashboard>(url, { signal })
+      if (seq === requestSeqRef.current && !signal?.aborted) {
+        setData(res)
+      }
     } catch (e) {
+      if (signal?.aborted || seq !== requestSeqRef.current) return
       setError(e instanceof Error ? e.message : 'Could not load dashboard signals')
     } finally {
-      setLoading(false)
+      if (seq === requestSeqRef.current && !signal?.aborted) {
+        setLoading(false)
+      }
     }
-  }
-
-  useEffect(() => {
-    api<Category[]>('/api/categories').then(setCategories).catch(() => {})
   }, [])
 
   useEffect(() => {
-    loadData(daysFilter, selectedCategory)
-  }, [daysFilter, selectedCategory])
+    const controller = new AbortController()
+    api<Category[]>('/api/categories', { signal: controller.signal })
+      .then(rows => {
+        if (!controller.signal.aborted) {
+          setCategories(rows)
+          setCategoryError('')
+        }
+      })
+      .catch(e => {
+        if (controller.signal.aborted) return
+        setCategoryError(e instanceof Error ? e.message : 'Could not load categories.')
+      })
+    return () => controller.abort()
+  }, [])
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void loadData(daysFilter, selectedCategory, controller.signal)
+    return () => controller.abort()
+  }, [daysFilter, selectedCategory, loadData])
 
   async function handleRefreshInsights() {
     setRefreshing(true)
+    setError('')
     try {
       await api('/api/insights/refresh', { method: 'POST' })
       await loadData(daysFilter, selectedCategory)
@@ -74,18 +101,18 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
   if (error && !data) return (
     <div className="error-state" role="alert">
       <span>{error}</span>
-      <button className="secondary-button" onClick={() => void loadData(daysFilter, selectedCategory)}>Retry</button>
+      <button type="button" className="secondary-button" onClick={() => void loadData(daysFilter, selectedCategory)}>Retry</button>
     </div>
   )
   if (!data) return null
 
-  const k = data.kpis
+  const k = data.kpis || {}
 
   const allCards = [
-    { key: 'total_products', label: 'Active Products', value: k.total_products.toLocaleString(), sub: 'Live in catalog', icon: PackageCheck, color: '#16745b', target: 'products' as PageKey },
-    { key: 'low_stock_products', label: 'Low-Stock Items', value: k.low_stock_products.toLocaleString(), sub: 'Below 20% of reorder threshold', icon: AlertTriangle, color: '#bf731e', target: 'products' as PageKey },
-    { key: 'revenue', label: 'Revenue, Last 30 Days', value: `₹${k.revenue.toLocaleString('en-IN', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}`, sub: 'From recorded sales', icon: IndianRupee, color: '#16745b', target: 'sales' as PageKey },
-    { key: 'recommended_orders', label: 'Recommended Orders', value: k.recommended_orders.toLocaleString(), sub: 'Awaiting approval', icon: ShoppingBag, color: '#53766c', target: 'reorders' as PageKey },
+    { key: 'total_products', label: 'Active Products', value: (k.total_products ?? 0).toLocaleString(), sub: 'Live in catalog', icon: PackageCheck, color: '#16745b', target: 'products' as PageKey },
+    { key: 'low_stock_products', label: 'Low-Stock Items', value: (k.low_stock_products ?? 0).toLocaleString(), sub: 'Below 20% of reorder threshold', icon: AlertTriangle, color: '#bf731e', target: 'products' as PageKey },
+    { key: 'revenue', label: `Revenue, Last ${daysFilter} Days`, value: `₹${(k.revenue ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 1, maximumFractionDigits: 1 })}`, sub: 'From recorded sales', icon: IndianRupee, color: '#16745b', target: 'sales' as PageKey },
+    { key: 'recommended_orders', label: 'Recommended Orders', value: (k.recommended_orders ?? 0).toLocaleString(), sub: 'Awaiting approval', icon: ShoppingBag, color: '#53766c', target: 'reorders' as PageKey },
   ]
 
   return (
@@ -130,6 +157,7 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
                 <button
                   key={d}
                   type="button"
+                  aria-pressed={daysFilter === d}
                   onClick={() => setDaysFilter(d)}
                   style={{
                     padding: '4px 12px',
@@ -152,6 +180,7 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
             <Filter size={16} color="#0f766e" />
             <span style={{ fontSize: 13, fontWeight: 600, color: '#334155' }}>Category:</span>
             <select
+              aria-label="Filter by category"
               value={selectedCategory}
               onChange={e => setSelectedCategory(e.target.value)}
               style={{
@@ -170,22 +199,36 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
             </select>
           </div>
         </div>
+        {categoryError && (
+          <p role="alert" style={{ margin: '0.5rem 0 0', fontSize: 12, color: '#b42318' }}>
+            Categories could not be loaded: {categoryError}
+          </p>
+        )}
       </section>
+
+      {error && (
+        <div className="error-state" role="alert" style={{ marginBottom: '1.25rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
+          <span>{error}</span>
+          <button type="button" className="secondary-button" onClick={() => void loadData(daysFilter, selectedCategory)}>Retry</button>
+        </div>
+      )}
 
       <section className="kpi-grid dashboard-kpis">
         {allCards.map(({ key, label, value, sub, icon: Icon, color, target }) => (
-          <article
+          <button
+            type="button"
             className="kpi-card"
             key={key}
-            style={{ cursor: target && onNavigate ? 'pointer' : 'default', borderTop: `3px solid ${color}` }}
+            style={{ cursor: target && onNavigate ? 'pointer' : 'default', borderTop: `3px solid ${color}`, textAlign: 'left', font: 'inherit', color: 'inherit', width: '100%' }}
             onClick={() => target && onNavigate?.(target)}
+            disabled={!onNavigate}
             title={target ? `Click to view ${label}` : undefined}
           >
             <div className="kpi-icon" style={{ color }}><Icon size={18} /></div>
             <p>{label}</p>
             <h2 style={{ fontSize: '1.45rem', margin: '0.25rem 0' }}>{value}</h2>
             <small>{sub}</small>
-          </article>
+          </button>
         ))}
       </section>
 
@@ -232,7 +275,7 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
                   <Cell key={entry.name} fill={categoryChartColors[index % categoryChartColors.length]} />
                 ))}
               </Pie>
-              <Tooltip formatter={(val: number) => `₹${val.toLocaleString()}`} />
+              <Tooltip formatter={(val: number) => `₹${val.toLocaleString('en-IN')}`} />
             </PieChart>
           </ResponsiveContainer>
         </article>
@@ -240,9 +283,9 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
 
       {/* Grounded Insight Footer Strip */}
       <section className="insight-strip dashboard-ribbon" style={{ marginTop: '1rem' }}>
-        <span>Expected 7-day demand: <strong>{k.expected_demand.toLocaleString()} units</strong></span>
-        <span>Predicted waste exposure: <strong>₹{k.predicted_waste_value.toLocaleString('en-IN')}</strong></span>
-        <span>Inventory value: <strong>₹{k.inventory_value.toLocaleString('en-IN')}</strong></span>
+        <span>Expected 7-day demand: <strong>{(k.expected_demand ?? 0).toLocaleString()} units</strong></span>
+        <span>Predicted waste exposure: <strong>₹{(k.predicted_waste_value ?? 0).toLocaleString('en-IN')}</strong></span>
+        <span>Inventory value: <strong>₹{(k.inventory_value ?? 0).toLocaleString('en-IN')}</strong></span>
       </section>
     </>
   )

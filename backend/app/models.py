@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import logging
 from typing import Any, List, Optional
 import uuid
@@ -7,9 +7,15 @@ from sqlalchemy import Boolean, CheckConstraint, Date, DateTime, Float, ForeignK
 from sqlalchemy.types import TypeDecorator
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
 from sqlalchemy.orm import Mapped, Session, mapped_column, relationship, with_loader_criteria
+from sqlalchemy.orm.exc import DetachedInstanceError
 from .db import Base, apply_database_tenant_context
 
 logger = logging.getLogger("models")
+
+
+def utc_now() -> datetime:
+    """Return naive UTC datetime compatible with SQLite and existing TIMESTAMP columns."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
 class UniversalId(TypeDecorator):
@@ -34,8 +40,8 @@ class UniversalId(TypeDecorator):
 
 
 class TimestampMixin:
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, server_default=text("CURRENT_TIMESTAMP"))
-    updated_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, server_default=text("CURRENT_TIMESTAMP"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, server_default=text("CURRENT_TIMESTAMP"))
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, onupdate=utc_now, server_default=text("CURRENT_TIMESTAMP"))
 
 
 class Business(Base):
@@ -52,7 +58,7 @@ class Business(Base):
     phone: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
     address: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, server_default=text("CURRENT_TIMESTAMP"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, server_default=text("CURRENT_TIMESTAMP"))
 
 
 class DatabaseRegistry(Base):
@@ -63,7 +69,7 @@ class DatabaseRegistry(Base):
     business_type: Mapped[Optional[str]] = mapped_column(String(30), nullable=True)
     business_id: Mapped[Optional[Any]] = mapped_column(UniversalId(), ForeignKey("businesses.id", ondelete="CASCADE"), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(16), default="active")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow, server_default=text("CURRENT_TIMESTAMP"))
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now, server_default=text("CURRENT_TIMESTAMP"))
 
 
 class BusinessScoped:
@@ -84,15 +90,15 @@ class UserPermission(Base):
     user_id: Mapped[Any] = mapped_column(UniversalId(), ForeignKey("users.id", ondelete="CASCADE"), index=True)
     permission: Mapped[str] = mapped_column(String(80), index=True)
     granted_by: Mapped[Optional[Any]] = mapped_column(UniversalId(), ForeignKey("users.id"), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
     __table_args__ = (UniqueConstraint("user_id", "permission", name="uq_user_permission"),)
 
 
 class AuthSession(Base):
     __tablename__ = "auth_sessions"
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    user_id = mapped_column(UniversalId(), ForeignKey("users.id", ondelete="CASCADE"), index=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    user_id: Mapped[Any] = mapped_column(UniversalId(), ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
     expires_at: Mapped[datetime] = mapped_column(DateTime, index=True)
     revoked_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
 
@@ -110,7 +116,7 @@ class OwnerEmailVerification(Base):
 class User(BusinessScoped, Base, TimestampMixin):
     __tablename__ = "users"
     __table_args__ = (CheckConstraint("role IN ('admin', 'business_owner', 'associate')", name="ck_users_supported_role"),)
-    id = mapped_column(UniversalId(), primary_key=True, default=lambda: str(uuid.uuid4()))
+    id: Mapped[Any] = mapped_column(UniversalId(), primary_key=True, default=lambda: str(uuid.uuid4()))
     email: Mapped[str] = mapped_column(String(255), unique=True, index=True)
     full_name: Mapped[str] = mapped_column(String(120))
     password_hash: Mapped[str] = mapped_column(String(255))
@@ -124,7 +130,7 @@ class User(BusinessScoped, Base, TimestampMixin):
             return self.business_name_val
         try:
             return self.business.name if self.business else None
-        except Exception:
+        except DetachedInstanceError:
             return None
 
     @property
@@ -133,7 +139,7 @@ class User(BusinessScoped, Base, TimestampMixin):
             return self.business_type_val
         try:
             return self.business.business_type if self.business else None
-        except Exception:
+        except DetachedInstanceError:
             return None
 
 
@@ -212,7 +218,7 @@ class Product(BusinessScoped, Base, TimestampMixin):
 class InventoryBatch(BusinessScoped, Base, TimestampMixin):
     __tablename__ = "inventory_batches"
     id: Mapped[Any] = mapped_column(UniversalId(), primary_key=True, default=lambda: str(uuid.uuid4()))
-    product_id: Mapped[int] = mapped_column(ForeignKey("products.id"))
+    product_id: Mapped[int] = mapped_column(ForeignKey("products.id", ondelete="CASCADE"))
     lot_number: Mapped[str] = mapped_column(String(80), index=True)
     quantity: Mapped[int] = mapped_column(Integer)
     received_date: Mapped[date] = mapped_column(Date)
@@ -268,7 +274,7 @@ class CheckoutTransaction(BusinessScoped, Base):
     total: Mapped[float] = mapped_column(Numeric(12, 2))
     payment_method: Mapped[str] = mapped_column(String(20))
     payment_status: Mapped[str] = mapped_column(String(20), default="PAID")
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
     business: Mapped[Optional[Business]] = relationship()
     items: Mapped[List["CheckoutItem"]] = relationship(back_populates="transaction", cascade="all, delete-orphan")
 
@@ -439,7 +445,7 @@ class ReceiptImportItem(BusinessScoped, Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     receipt_import_id: Mapped[int] = mapped_column(ForeignKey("tenant_receipt_imports.id", ondelete="CASCADE"), index=True)
     raw_product_name: Mapped[str] = mapped_column(String(255))
-    matched_product_id: Mapped[Optional[int]] = mapped_column(ForeignKey("products.id"), nullable=True)
+    matched_product_id: Mapped[Optional[int]] = mapped_column(ForeignKey("products.id", ondelete="SET NULL"), nullable=True)
     match_source: Mapped[str] = mapped_column(String(50), default="new_unmatched")
     master_product_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     quantity: Mapped[float] = mapped_column(Numeric(12, 3), default=1)
@@ -492,7 +498,7 @@ class ChatbotMessage(BusinessScoped, Base):
     content: Mapped[str] = mapped_column(Text)
     intent: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)
     citations: Mapped[list] = mapped_column(JSON, default=list)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
 
 class ModelRun(BusinessScoped, Base, TimestampMixin):
@@ -517,7 +523,7 @@ class AuditLog(BusinessScoped, Base):
     entity: Mapped[str] = mapped_column(String(100))
     entity_id: Mapped[str] = mapped_column(String(100))
     payload: Mapped[dict] = mapped_column(JSON, default=dict)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utc_now)
 
 
 @event.listens_for(Session, "do_orm_execute")
@@ -550,6 +556,8 @@ def assign_business_to_new_records(session: Session, _flush_context, _instances)
                 raise ValueError("Choose a business workspace before creating tenant data")
         return
     if business_id is None:
+        # Unscoped sessions (e.g., auth lookup or CLI utilities) must not silently
+        # create orphaned tenant records. Log a warning so callers are caught.
         for row in session.new:
             if isinstance(row, BusinessScoped) and row.business_id is None and not (isinstance(row, User) and row.role == "admin") and not isinstance(row, AuditLog):
                 logger.warning("Record of type %s created with business_id=None while session has no business context", type(row).__name__)

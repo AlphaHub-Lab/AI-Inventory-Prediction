@@ -1,22 +1,33 @@
 services:
   - type: web
     name: stockwise-api
-    runtime: python
+    runtime: docker
+    # Free tier sleeps after 15 minutes idle (~60s cold start).
+    # Recommended for production: upgrade to `plan: starter` (always-on) and enable `preDeployCommand`.
     plan: free
     rootDir: backend
-    buildCommand: pip install -r requirements.txt
-    startCommand: uvicorn main:app --host 0.0.0.0 --port $PORT
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: sh -c "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --proxy-headers --forwarded-allow-ips='*'"
+    # Paid plans only (Starter+): uncomment after providing a privileged migration URL or running migrations separately.
+    # preDeployCommand: alembic upgrade head
+    # Optional XGBoost forecasting runtime inside the API container (Starter+ RAM recommended):
+    # dockerBuildArgs:
+    #   INSTALL_ML_DEPS: "true"
     healthCheckPath: /health
     envVars:
-      - key: PYTHON_VERSION
-        value: 3.12.11
       - key: ENVIRONMENT
         value: production
       - key: DATABASE_TOPOLOGY
         value: shared
+      - key: RUNTIME_DB_ROLE
+        value: stockwise_app
+      - key: FORECAST_ENGINE
+        value: auto
       - key: SECRET_KEY
         generateValue: true
       - key: DATABASE_URL
         sync: false
+      # Must be set to explicit https:// frontend origin(s), comma-separated.
       - key: CORS_ORIGINS
         sync: false

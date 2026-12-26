@@ -1,1 +1,4 @@
-export function StatusBadge({ value }: { value: string }) { return <span className={`badge ${value.toLowerCase().replaceAll('_', '-')}`}>{value.replaceAll('_', ' ')}</span> }
+export function StatusBadge({ value }: { value?: string | null }) {
+  const label = String(value ?? 'unknown')
+  return <span className={`badge ${label.toLowerCase().replaceAll('_', '-')}`}>{label.replaceAll('_', ' ')}</span>
+}

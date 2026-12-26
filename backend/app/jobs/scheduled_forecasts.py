@@ -1,6 +1,6 @@
 """Generate and persist forecasts for every active business on a daily schedule."""
 import argparse
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 import os
 import time as time_module
@@ -12,6 +12,11 @@ from app.services.forecasting import forecast_product
 from app.services.forecast_monitoring import summarize_forecast_accuracy
 
 logger = logging.getLogger("scheduled_forecasts")
+
+
+def _env_str(name: str, default: str) -> str:
+    value = os.getenv(name, "").strip()
+    return value if value else default
 
 
 def run_forecasts(horizon_days: int = 14) -> dict[str, int]:
@@ -50,8 +55,8 @@ def run_forecasts(horizon_days: int = 14) -> dict[str, int]:
                 try:
                     monitoring = summarize_forecast_accuracy(
                         local_db,
-                        min_samples=int(os.getenv("FORECAST_MONITOR_MIN_SAMPLES", "20")),
-                        max_wape_pct=float(os.getenv("FORECAST_MONITOR_MAX_WAPE_PCT", "80")),
+                        min_samples=int(_env_str("FORECAST_MONITOR_MIN_SAMPLES", "20")),
+                        max_wape_pct=float(_env_str("FORECAST_MONITOR_MAX_WAPE_PCT", "80")),
                     )
                     alert_count = sum(model["status"] == "alert" for model in monitoring["models"])
                     totals["monitoring_alerts"] += alert_count
@@ -80,25 +85,34 @@ def run_forecasts(horizon_days: int = 14) -> dict[str, int]:
 
 
 def seconds_until_next_run(now: datetime, run_hour: int) -> float:
-    target = datetime.combine(now.date(), time(hour=run_hour), tzinfo=now.tzinfo)
-    if target <= now:
-        target += timedelta(days=1)
-    return max(0.0, (target - now).total_seconds())
+    zone = now.tzinfo or timezone.utc
+    now_local = now.astimezone(zone)
+    now_utc = now_local.astimezone(timezone.utc)
+    target_date = now_local.date()
+    target_local = datetime(target_date.year, target_date.month, target_date.day, run_hour, 0, tzinfo=zone)
+    target_utc = target_local.astimezone(timezone.utc)
+    if target_utc <= now_utc:
+        next_date = target_date + timedelta(days=1)
+        target_local = datetime(next_date.year, next_date.month, next_date.day, run_hour, 0, tzinfo=zone)
+        target_utc = target_local.astimezone(timezone.utc)
+    return max(0.0, (target_utc - now_utc).total_seconds())
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--once", action="store_true", help="Run immediately and exit")
     args = parser.parse_args()
-    horizon_days = int(os.getenv("FORECAST_HORIZON_DAYS", "14"))
+    horizon_days = int(_env_str("FORECAST_HORIZON_DAYS", "14"))
     if not 1 <= horizon_days <= 90:
         raise ValueError("FORECAST_HORIZON_DAYS must be between 1 and 90")
     if args.once:
-        run_forecasts(horizon_days)
+        totals = run_forecasts(horizon_days)
+        if totals["errors"] > 0:
+            raise SystemExit(1)
         return
 
-    zone = ZoneInfo(os.getenv("FORECAST_SCHEDULE_TIMEZONE", "Asia/Kolkata"))
-    run_hour = int(os.getenv("FORECAST_SCHEDULE_HOUR", "2"))
+    zone = ZoneInfo(_env_str("FORECAST_SCHEDULE_TIMEZONE", "Asia/Kolkata"))
+    run_hour = int(_env_str("FORECAST_SCHEDULE_HOUR", "2"))
     if not 0 <= run_hour <= 23:
         raise ValueError("FORECAST_SCHEDULE_HOUR must be between 0 and 23")
     logger.info("Daily forecast schedule: %02d:00 %s", run_hour, zone.key)
@@ -110,9 +124,12 @@ def main() -> None:
         deadline = time_module.monotonic() + delay
         while time_module.monotonic() < deadline:
             time_module.sleep(min(60, deadline - time_module.monotonic()))
-        run_forecasts(horizon_days)
+        try:
+            run_forecasts(horizon_days)
+        except Exception:
+            logger.exception("Unhandled error during scheduled forecast run; will retry next cycle.")
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"))
+    logging.basicConfig(level=_env_str("LOG_LEVEL", "INFO"))
     main()

@@ -1,6 +1,27 @@
 from datetime import date, datetime
-from typing import Any, Optional, Union
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+import re
+from typing import Any, Optional
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
+
+_SAFE_ENTITY_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def _validate_entity_id(value: Any, *, allow_none: bool = True) -> Any:
+    if value is None:
+        if allow_none:
+            return None
+        raise ValueError("Identifier is required")
+    if isinstance(value, bool):
+        raise ValueError("Boolean is not a valid identifier")
+    if isinstance(value, int):
+        if value <= 0:
+            raise ValueError("Identifier must be a positive integer")
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if _SAFE_ENTITY_ID_RE.fullmatch(stripped):
+            return stripped
+    raise ValueError("Identifier must be a positive integer or valid UUID/slug string")
 
 
 class ORMModel(BaseModel):
@@ -19,6 +40,15 @@ class TokenResponse(BaseModel):
     user: "UserRead"
 
 
+class RefreshRequest(BaseModel):
+    refresh_token: Optional[str] = None
+
+
+class KnowledgeInput(BaseModel):
+    title: str = Field(min_length=1, max_length=180)
+    body: str = Field(min_length=1)
+
+
 class UserRead(ORMModel):
     id: Any
     email: EmailStr
@@ -28,6 +58,17 @@ class UserRead(ORMModel):
     business_id: Any = None
     business_name: str | None = None
     business_type: str | None = None
+    permissions: list[str] = Field(default_factory=list)
+
+    @field_validator("id", mode="before")
+    @classmethod
+    def validate_user_id(cls, value: Any) -> Any:
+        return _validate_entity_id(value, allow_none=False)
+
+    @field_validator("business_id", mode="before")
+    @classmethod
+    def validate_business_id(cls, value: Any) -> Any:
+        return _validate_entity_id(value, allow_none=True)
 
 
 class UserCreate(BaseModel):
@@ -36,6 +77,11 @@ class UserCreate(BaseModel):
     password: str = Field(min_length=12, max_length=128)
     role: str = Field(default="associate", pattern="^(admin|business_owner|associate)$")
     business_id: Any = None
+
+    @field_validator("business_id", mode="before")
+    @classmethod
+    def validate_business_id(cls, value: Any) -> Any:
+        return _validate_entity_id(value, allow_none=True)
 
     @field_validator("password")
     @classmethod
@@ -49,6 +95,11 @@ class AdminUserUpdate(BaseModel):
     role: str = Field(pattern="^(admin|business_owner|associate)$")
     is_active: bool
     business_id: Any = None
+
+    @field_validator("business_id", mode="before")
+    @classmethod
+    def validate_business_id(cls, value: Any) -> Any:
+        return _validate_entity_id(value, allow_none=True)
 
 
 class BusinessCreate(BaseModel):
@@ -119,6 +170,12 @@ class CategoryInput(BaseModel):
             raise ValueError("Maximum weight must be greater than or equal to minimum weight")
         return value
 
+    @model_validator(mode="after")
+    def default_weight_within_bounds(self):
+        if not (self.minimum_weight_g <= self.default_weight_g <= self.maximum_weight_g):
+            raise ValueError("Default weight must be between minimum weight and maximum weight")
+        return self
+
 
 class CategoryRead(CategoryInput, ORMModel):
     id: int
@@ -131,6 +188,7 @@ class ProductInput(BaseModel):
     category_id: int
     unit: str = "unit"
     price: float = Field(gt=0)
+    purchase_price: Optional[float] = Field(default=None, ge=0)
     supplier_id: str
     manufacturing_date: date | None = None
     expiry_date: date | None = None
@@ -141,7 +199,7 @@ class ProductInput(BaseModel):
     safety_stock: int = Field(ge=0)
     target_service_level: float = Field(default=0.95, ge=0.5, le=0.999)
     lead_time_days: int = Field(default=3, ge=0)
-    status: str = "active"
+    status: str = Field(default="active", pattern="^(active|inactive|archived)$")
     is_weight_based: bool = False
     weight_unit: str | None = Field(default=None, pattern="^(kg|g)$")
     default_weight_g: int | None = Field(default=None, gt=0, le=1000000)
@@ -157,6 +215,17 @@ class ProductInput(BaseModel):
         if value is not None and minimum is not None and value < minimum:
             raise ValueError("Maximum weight must be greater than or equal to minimum weight")
         return value
+
+    @model_validator(mode="after")
+    def default_weight_within_bounds(self):
+        if (
+            self.minimum_weight_g is not None
+            and self.default_weight_g is not None
+            and self.maximum_weight_g is not None
+            and not (self.minimum_weight_g <= self.default_weight_g <= self.maximum_weight_g)
+        ):
+            raise ValueError("Default weight must be between minimum weight and maximum weight")
+        return self
 
 
 class ProductRead(ProductInput, ORMModel):
@@ -299,6 +368,12 @@ class POReceiveInput(BaseModel):
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=1000)
     conversation_id: int | None = None
+    business_id: Any = None
+
+    @field_validator("business_id")
+    @classmethod
+    def validate_chat_business_id(cls, value: Any) -> Any:
+        return _validate_entity_id(value)
 
 
 class WhatIfRequest(BaseModel):

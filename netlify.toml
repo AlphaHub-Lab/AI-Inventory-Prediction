@@ -2,3 +2,30 @@
   base = "frontend"
   command = "npm run build"
   publish = "dist"
+
+# Same-site API proxy: set VITE_API_URL="" in Netlify so cookies stay first-party (SameSite=Lax).
+[[redirects]]
+  from = "/api/*"
+  to = "https://stockwise-api-4xni.onrender.com/api/:splat"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/health"
+  to = "https://stockwise-api-4xni.onrender.com/health"
+  status = 200
+  force = true
+
+[[redirects]]
+  from = "/*"
+  to = "/index.html"
+  status = 200
+
+[[headers]]
+  for = "/*"
+  [headers.values]
+    X-Frame-Options = "DENY"
+    X-Content-Type-Options = "nosniff"
+    Referrer-Policy = "strict-origin-when-cross-origin"
+    Strict-Transport-Security = "max-age=31536000; includeSubDomains"
+    Permissions-Policy = "camera=(), microphone=(), geolocation=()"

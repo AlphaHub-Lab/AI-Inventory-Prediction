@@ -1,17 +1,16 @@
 from contextlib import asynccontextmanager
 import logging
 import os
-import secrets
 from pathlib import Path
+from urllib.parse import urlparse
 from alembic import command
 from alembic.config import Config
-from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from sqlalchemy import text
-from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
-from .config import get_settings
+from .config import get_settings, is_production_env
 from .routers.api import api
 from .routers.receipts_router import router as receipts_router
 from .routers.reorders_router import router as reorders_router
@@ -19,40 +18,54 @@ from .routers.shared_reorders_router import router as shared_reorders_router
 from .routers.catalog_router import router as catalog_router
 from .routers.associate_management_router import router as associate_router
 from .routers.admin_management_router import router as admin_system_router
-from .routers.inventory_system_router import router as inventory_system_router
 from .rate_limit import limiter
 from .db import engine
 from .database_manager import is_single_database_mode
 
 logger = logging.getLogger("main")
 settings = get_settings()
+MUTATING_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+AUTH_COOKIE_NAMES = ("session_token", "access_token", "refresh_token")
+
+
+def _extract_request_origin(request: Request) -> str | None:
+    origin = request.headers.get("origin", "").strip()
+    if origin:
+        return origin.rstrip("/")
+    referer = request.headers.get("referer", "").strip()
+    if referer:
+        parsed = urlparse(referer)
+        if parsed.scheme and parsed.netloc:
+            return f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+    return None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Shared deployments use a restricted runtime role. Schema changes must be
-    # applied explicitly with Alembic, never attempted by application startup.
-    if is_single_database_mode() and engine.dialect.name == "postgresql":
-        logger.info("Skipping startup DDL for shared database; apply Alembic migrations with the migration URL.")
-    else:
+    # PostgreSQL deployments apply schema changes explicitly via Alembic so the
+    # restricted runtime role never executes startup DDL.
+    if engine.dialect.name == "sqlite":
         try:
             from .schema_migration import ensure_schema_compatibility
             ensure_schema_compatibility(engine)
         except Exception as e:
-            logger.error("Notice on schema compatibility check: %s", e, exc_info=True)
+            logger.error("Notice on SQLite schema compatibility check: %s", e, exc_info=True)
+    else:
+        logger.info("Skipping startup DDL for %s; apply Alembic migrations explicitly.", engine.dialect.name)
 
     # In serverless environments like Vercel, avoid long-running migrations and seeding during cold start
+    current_settings = get_settings()
     is_serverless = bool(
         os.getenv("VERCEL")
         or os.getenv("VERCEL_ENV")
         or os.getenv("AWS_LAMBDA_FUNCTION_NAME")
         or os.getenv("SINGLE_DATABASE_MODE", "").lower() in ("1", "true", "yes")
-        or "pooler.supabase.com" in settings.database_url.lower()
-        or "supabase.co" in settings.database_url.lower()
-        or "neon.tech" in settings.database_url.lower()
+        or "pooler.supabase.com" in current_settings.database_url.lower()
+        or "supabase.co" in current_settings.database_url.lower()
+        or "neon.tech" in current_settings.database_url.lower()
     )
-    is_production = settings.environment.lower() in ("production", "prod") or os.getenv("VERCEL_ENV") == "production"
-    if not is_serverless and not (os.getenv("SKIP_ALEMBIC_STARTUP") == "1" or settings.skip_alembic_startup or "inventory_system" in settings.database_url):
+    is_production = is_production_env(current_settings)
+    if not is_serverless and not (os.getenv("SKIP_ALEMBIC_STARTUP") == "1" or current_settings.skip_alembic_startup or "inventory_system" in current_settings.database_url):
         try:
             config = Config(str(Path(__file__).resolve().parents[1] / "alembic.ini"))
             command.upgrade(config, "head")
@@ -80,15 +93,60 @@ app = FastAPI(
     lifespan=lifespan
 )
 app.state.limiter = limiter
-app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=settings.cors_origin_list,
-    allow_origin_regex=r"https://.*\.vercel\.app",
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+
+
+@app.exception_handler(RateLimitExceeded)
+async def rate_limit_exceeded_handler(_: Request, exc: RateLimitExceeded):
+    return JSONResponse(
+        status_code=429,
+        content={"error": {"message": f"Rate limit exceeded: {exc.detail}", "status": 429}},
+    )
+
+
+_is_prod = is_production_env(settings)
+_cors_kwargs: dict = {
+    "allow_origins": settings.cors_origin_list,
+    "allow_credentials": True,
+    "allow_methods": ["*"],
+    "allow_headers": ["*"],
+}
+if not _is_prod:
+    _cors_kwargs["allow_origin_regex"] = r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$"
+app.add_middleware(CORSMiddleware, **_cors_kwargs)
+
+
+@app.middleware("http")
+async def csrf_and_security_headers_middleware(request: Request, call_next):
+    current_settings = get_settings()
+    is_prod = is_production_env(current_settings)
+
+    if request.method in MUTATING_METHODS:
+        authorization = request.headers.get("authorization", "")
+        has_bearer = authorization.lower().startswith("bearer ") and bool(authorization[7:].strip())
+        has_auth_cookie = any(bool(request.cookies.get(name)) for name in AUTH_COOKIE_NAMES)
+        if has_auth_cookie and not has_bearer:
+            request_origin = _extract_request_origin(request)
+            allowed_origins = {origin.rstrip("/") for origin in current_settings.cors_origin_list}
+            if request_origin:
+                if request_origin not in allowed_origins:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"error": {"message": "CSRF origin validation failed", "status": 403}},
+                    )
+            elif is_prod:
+                return JSONResponse(
+                    status_code=403,
+                    content={"error": {"message": "Origin or Referer header required for cookie-authenticated requests", "status": 403}},
+                )
+
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if is_prod:
+        response.headers.setdefault("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+    return response
 
 
 @app.exception_handler(HTTPException)
@@ -104,7 +162,7 @@ async def unhandled_exception_handler(_: Request, exc: Exception):
     err_str = str(exc)
     err_lower = err_str.lower()
     exc_type = type(exc).__name__.lower()
-    is_prod = settings.environment.lower() in ("production", "prod")
+    is_prod = is_production_env()
 
     logger.exception("Unhandled server exception: %s", exc)
 
@@ -159,23 +217,11 @@ def health():
             connection.execute(text("SELECT 1"))
         return {"status": "ok", "service": settings.app_name, "database": "connected"}
     except Exception as exc:
-        return JSONResponse(
-            status_code=503,
-            content={"status": "degraded", "error": "Database unavailable", "detail": str(exc)}
-        )
-
-
-@app.post("/desktop/shutdown", tags=["system"], include_in_schema=False)
-def desktop_shutdown(request: Request, x_desktop_shutdown_token: str = Header(default="")):
-    expected = os.getenv("DESKTOP_SHUTDOWN_TOKEN", "")
-    client_host = request.client.host if request.client else ""
-    if not expected or client_host not in {"127.0.0.1", "::1"} or not secrets.compare_digest(x_desktop_shutdown_token, expected):
-        raise HTTPException(status_code=403, detail="Forbidden")
-    server = getattr(request.app.state, "desktop_server", None)
-    if server is None:
-        raise HTTPException(status_code=503, detail="Desktop shutdown is unavailable")
-    server.should_exit = True
-    return {"status": "shutting_down"}
+        logger.warning("Health check database error: %s", exc)
+        body: dict = {"status": "degraded", "error": "Database unavailable"}
+        if not is_production_env():
+            body["detail"] = str(exc)
+        return JSONResponse(status_code=503, content=body)
 
 
 # Include sub-routers first so more specific paths match
@@ -184,5 +230,4 @@ app.include_router(shared_reorders_router if is_single_database_mode() else reor
 app.include_router(catalog_router)
 app.include_router(associate_router)
 app.include_router(admin_system_router)
-app.include_router(inventory_system_router)
 app.include_router(api)

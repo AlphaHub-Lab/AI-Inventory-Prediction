@@ -1,13 +1,27 @@
+import os as _os
+from urllib.parse import urlparse as _urlparse, urlunparse as _urlunparse
+def _require_db_url(_dbname=None):
+    _raw = _os.environ.get("MIGRATION_DATABASE_URL") or _os.environ.get("DATABASE_URL") or ""
+    if not _raw:
+        raise RuntimeError("Set MIGRATION_DATABASE_URL or DATABASE_URL in your environment before running this script.")
+    _raw = _raw.replace("postgresql+psycopg://", "postgresql://").replace("postgresql+psycopg2://", "postgresql://").replace("postgres://", "postgresql://")
+    if _dbname is None:
+        return _raw
+    _p = _urlparse(_raw)
+    return _urlunparse(_p._replace(path="/" + _dbname))
+def _require_base_db_url():
+    _u = _require_db_url("")
+    return _u if _u.endswith("/") else _u + "/"
 import sys
 from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(BACKEND))
 
-import psycopg2
+import psycopg as psycopg2
 from app.security import hash_password
 
-DB_URL = "postgresql://postgres:InventoryDatabase123@db.ahgkvgbrwtbrmkoendfd.supabase.co:5432/inventory_system"
+DB_URL = (_require_db_url("inventory_system"))
 
 SCHEMA_SQL = """
 -- Extensions

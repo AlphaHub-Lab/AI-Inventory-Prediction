@@ -148,7 +148,7 @@ def test_shared_topology_disables_local_operational_routes(monkeypatch):
 
     monkeypatch.setattr(database_manager.settings, "database_topology", "shared")
     user = SimpleNamespace(role="business_owner", business_id="business-a")
-    local_db_dependency = get_local_db(user=user, admin_db=None)
+    local_db_dependency = get_local_db(user=user)
 
     with pytest.raises(HTTPException) as exc_info:
         next(local_db_dependency)

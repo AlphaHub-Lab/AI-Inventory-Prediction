@@ -6,16 +6,33 @@ invent a number.
 """
 from datetime import date, timedelta
 import asyncio
+import logging
 import os
 import threading
 import re
 from pathlib import Path
 import httpx
-from sqlalchemy import func
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 from .forecasting import forecast_sum
-from .operations import build_reorder
-from ..models import KnowledgeChunk, KnowledgeDocument, Product, Sale, Supplier, WastePrediction
+from .store_config import is_low_stock
+from ..models import KnowledgeChunk, KnowledgeDocument, Product, ReorderRecommendation, Sale, Supplier, WastePrediction
+
+logger = logging.getLogger(__name__)
+
+_QUERY_STOPWORDS = {
+    "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "have", "has", "had",
+    "what", "when", "where", "which", "who", "whom", "why", "how", "will", "would", "should", "could",
+    "can", "may", "might", "about", "into", "over", "under", "next", "last", "many", "much", "more",
+    "less", "some", "any", "all", "our", "your", "their", "stock", "inventory", "product", "products",
+    "order", "reorder", "demand", "forecast", "sales", "sell", "supplier", "vendor", "lead", "time",
+    "expire", "expiry", "expiring", "waste", "risk", "days", "day", "week", "month", "year", "tell",
+    "show", "give", "please", "does", "did", "not", "below", "above", "low", "high", "price", "value",
+}
+
+
+def _escape_like(term: str) -> str:
+    return term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 INTENT_KEYWORDS = {
     "low_stock": ("low stock", "below reorder", "run out", "restock", "critical stock", "stockout"),
@@ -59,28 +76,53 @@ def detect_intent(message: str) -> str:
 
 def find_product(db: Session, message: str) -> Product | None:
     lower = message.lower()
-    candidates = db.query(Product).all()
+    raw_terms = [t for t in re.findall(r"[a-z0-9]+", lower) if len(t) > 2]
+    terms = [t for t in raw_terms if t not in _QUERY_STOPWORDS][:12] or raw_terms[:12]
+    if not terms:
+        return None
+    filters = []
+    for term in terms:
+        pattern = f"%{_escape_like(term)}%"
+        filters.append(Product.name.ilike(pattern, escape="\\"))
+        filters.append(Product.sku.ilike(pattern, escape="\\"))
+    candidates = db.query(Product).filter(or_(*filters)).limit(50).all()
+    if not candidates:
+        return None
     matched = [p for p in candidates if p.name.lower() in lower or p.sku.lower() in lower]
     if not matched:
-        terms = set(re.findall(r"[a-z0-9]+", lower))
-        matched = [p for p in candidates if any(token in terms for token in re.findall(r"[a-z0-9]+", p.name.lower()) if len(token) > 2)]
+        term_set = set(terms)
+        matched = [
+            p for p in candidates
+            if any(token in term_set for token in re.findall(r"[a-z0-9]+", p.name.lower()) if len(token) > 2)
+        ]
     return max(matched, key=lambda p: len(p.name), default=None)
 
 
 def retrieve(db: Session, message: str, limit: int = 2) -> list[dict]:
-    query_terms = set(re.findall(r"[a-z]{3,}", message.lower()))
-    chunks = db.query(KnowledgeChunk).all()
+    query_terms = {t for t in re.findall(r"[a-z]{3,}", message.lower()) if t not in _QUERY_STOPWORDS}
+    if not query_terms:
+        query_terms = set(re.findall(r"[a-z]{3,}", message.lower()))
+    if not query_terms:
+        return []
+    filter_terms = sorted(query_terms, key=len, reverse=True)[:15]
+    filters = [KnowledgeChunk.content.ilike(f"%{_escape_like(term)}%", escape="\\") for term in filter_terms]
+    rows = (
+        db.query(KnowledgeChunk, KnowledgeDocument)
+        .join(KnowledgeDocument, KnowledgeDocument.id == KnowledgeChunk.document_id)
+        .filter(or_(*filters))
+        .limit(50)
+        .all()
+    )
     scored = []
-    for chunk in chunks:
+    for chunk, doc in rows:
         terms = set(re.findall(r"[a-z]{3,}", chunk.content.lower()))
         score = len(query_terms & terms)
         if score:
-            doc = db.get(KnowledgeDocument, chunk.document_id)
-            # A document may have been removed while a chunk remained after a
-            # partial import. Such chunks are not valid citations or context.
-            if doc is not None:
-                scored.append((score, chunk, doc))
-    return [{"title": doc.title, "section": chunk.metadata_json.get("section", "Policy"), "content": chunk.content} for _, chunk, doc in sorted(scored, key=lambda r: r[0], reverse=True)[:limit]]
+            scored.append((score, chunk, doc))
+    return [
+        {"title": doc.title, "section": (chunk.metadata_json or {}).get("section", "Policy"), "content": chunk.content}
+        for _, chunk, doc in sorted(scored, key=lambda r: r[0], reverse=True)[:limit]
+    ]
 
 
 def tool_inventory(db: Session, message: str) -> tuple[str, dict]:
@@ -92,9 +134,20 @@ def tool_inventory(db: Session, message: str) -> tuple[str, dict]:
 
 
 def tool_low_stock(db: Session) -> tuple[str, dict]:
-    products = db.query(Product).filter(Product.is_weight_based.is_(False), Product.reorder_point > 0, Product.current_stock * 5 < Product.reorder_point, Product.status == "active").order_by(Product.current_stock).all()
+    candidates = (
+        db.query(Product)
+        .filter(
+            Product.is_weight_based.is_(False),
+            Product.reorder_point > 0,
+            Product.status == "active",
+            Product.current_stock <= Product.reorder_point,
+        )
+        .order_by(Product.current_stock)
+        .all()
+    )
+    products = [p for p in candidates if is_low_stock(p.current_stock, p.reorder_point, bool(p.is_weight_based))]
     if not products:
-        products = db.query(Product).filter(Product.is_weight_based.is_(False), Product.reorder_point > 0, Product.current_stock <= Product.reorder_point, Product.status == "active").order_by(Product.current_stock).all()
+        products = candidates
     if not products:
         return "No active products are currently below their reorder threshold.", {"products": []}
     labels = [f"{p.name} ({p.current_stock}/{p.reorder_point})" for p in products[:8]]
@@ -107,8 +160,8 @@ def tool_forecast(db: Session, message: str) -> tuple[str, dict]:
     days = int(days_match.group(1)) if days_match else 7
     if not product:
         return "Please specify a product (for example, “milk demand over the next 7 days”) so I can query its forecast.", {"needs_product": True}
-    quantity = forecast_sum(db, product, days)
-    return f"Forecast demand for {product.name} over the next {days} days is {quantity} {product.unit}(s), using the stored seasonal baseline from recent sales.", {"product_id": product.id, "days": days, "predicted_quantity": quantity}
+    quantity = forecast_sum(db, product, days, persist=False, commit=False)
+    return f"Forecast demand for {product.name} over the next {days} days is {quantity} {product.unit}(s), using the seasonal baseline from recent sales.", {"product_id": product.id, "days": days, "predicted_quantity": quantity}
 
 
 def tool_expiry(db: Session, message: str) -> tuple[str, dict]:
@@ -132,18 +185,44 @@ def tool_waste(db: Session) -> tuple[str, dict]:
     return "Highest waste-risk products: " + "; ".join(labels) + ".", {"products": [p.id for w, p in selected]}
 
 
+def _readonly_reorder_estimate(db: Session, product: Product) -> tuple[int, str, int | None]:
+    existing = (
+        db.query(ReorderRecommendation)
+        .filter_by(product_id=product.id, status="draft")
+        .first()
+    )
+    if existing:
+        return int(existing.recommended_quantity), existing.explanation, existing.id
+    lead_time = max(1, int(product.lead_time_days or 0))
+    lead_demand = forecast_sum(db, product, lead_time, persist=False, commit=False)
+    on_hand = max(0, int(product.current_stock or 0))
+    safety_stock = max(0, int(product.safety_stock or 0))
+    recommended = max(0, lead_demand + safety_stock - on_hand)
+    explanation = (
+        f"Estimated order for {product.name}: {recommended} {product.unit}(s) "
+        f"(lead-time forecast {lead_demand} over {lead_time} day(s) + safety stock {safety_stock} - on-hand {on_hand})."
+    )
+    return recommended, explanation, None
+
+
 def tool_reorder(db: Session, message: str) -> tuple[str, dict]:
     product = find_product(db, message)
     if product:
-        recommendation = build_reorder(db, product)
-        db.commit()
-        return recommendation.explanation, {"recommendation_id": recommendation.id, "quantity": recommendation.recommended_quantity}
-    rows = db.query(Product).filter(Product.is_weight_based.is_(False), Product.reorder_point > 0, Product.current_stock * 5 < Product.reorder_point).all()
-    recommendations = [build_reorder(db, p) for p in rows]
-    db.commit()
-    if not recommendations:
+        quantity, explanation, rec_id = _readonly_reorder_estimate(db, product)
+        return explanation, {"recommendation_id": rec_id, "product_id": product.id, "quantity": quantity}
+    candidates = (
+        db.query(Product)
+        .filter(Product.is_weight_based.is_(False), Product.reorder_point > 0, Product.status == "active")
+        .all()
+    )
+    rows = [p for p in candidates if is_low_stock(p.current_stock, p.reorder_point, bool(p.is_weight_based))]
+    if not rows:
         return "No products are below 20% of their reorder threshold.", {"recommendations": []}
-    return "Recommended orders: " + "; ".join(f"{db.get(Product, r.product_id).name}: {r.recommended_quantity}" for r in recommendations[:8]) + ".", {"recommendations": [r.id for r in recommendations]}
+    results = [(p, *_readonly_reorder_estimate(db, p)) for p in rows[:8]]
+    return (
+        "Recommended orders: " + "; ".join(f"{p.name}: {qty}" for p, qty, _, _ in results) + ".",
+        {"recommendations": [rec_id for _, _, _, rec_id in results if rec_id is not None]},
+    )
 
 
 def tool_revenue(db: Session) -> tuple[str, dict]:
@@ -157,7 +236,13 @@ def tool_revenue(db: Session) -> tuple[str, dict]:
 
 def tool_supplier(db: Session, message: str) -> tuple[str, dict]:
     lower = message.lower()
-    supplier = next((s for s in db.query(Supplier).all() if s.name.lower() in lower), None)
+    raw_terms = [t for t in re.findall(r"[a-z0-9]+", lower) if len(t) > 2]
+    terms = [t for t in raw_terms if t not in _QUERY_STOPWORDS][:12] or raw_terms[:12]
+    supplier = None
+    if terms:
+        filters = [Supplier.name.ilike(f"%{_escape_like(term)}%", escape="\\") for term in terms]
+        candidates = db.query(Supplier).filter(or_(*filters)).limit(20).all()
+        supplier = next((s for s in candidates if s.name.lower() in lower), None)
     if supplier:
         return f"{supplier.name}: lead time {supplier.lead_time_days} days, minimum order {supplier.minimum_order_quantity}, reliability score {supplier.reliability_score:.0%}.", {"supplier_id": supplier.id}
     if "shortest" in lower or "lead time" in lower:
@@ -181,7 +266,7 @@ def tool_what_if(db: Session, message: str) -> tuple[str, dict]:
     percent = re.search(r"(\d+)\s*%", message)
     change = int(percent.group(1)) if percent else 10
     direction = -1 if any(term in message.lower() for term in ("decrease", "drop", "reduce")) else 1
-    lead_demand = forecast_sum(db, product, max(1, product.lead_time_days))
+    lead_demand = forecast_sum(db, product, max(1, product.lead_time_days), persist=False, commit=False)
     adjusted = round(lead_demand * (1 + direction * change / 100))
     order = max(0, adjusted + product.safety_stock - product.current_stock)
     risk = "HIGH" if product.current_stock < adjusted else "LOW"
@@ -191,8 +276,15 @@ def tool_what_if(db: Session, message: str) -> tuple[str, dict]:
 _LOCAL_MODEL = None
 _LOCAL_TOKENIZER = None
 _LOCAL_MODEL_LOCK = threading.Lock()
-_LOCAL_GENERATION_LOCK = threading.Lock()
+_LOCAL_GENERATION_LOCK = threading.Semaphore(1)
+_LOCAL_GENERATION_TIMEOUT_S = float(os.getenv("CHATBOT_LOCAL_LOCK_TIMEOUT", "15"))
 _NUMERIC_FACT = re.compile(r"(?<![\w])₹?\s*-?\d+(?:[,.]\d+)*(?:%|₹)?")
+
+
+def _is_grounded_numeric(generated: str, source_text: str) -> bool:
+    allowed_facts = set(_NUMERIC_FACT.findall(source_text))
+    generated_facts = set(_NUMERIC_FACT.findall(generated))
+    return generated_facts.issubset(allowed_facts)
 
 
 def _load_local_chatbot_model(model_id: str):
@@ -227,8 +319,14 @@ def _run_local_chatbot(prompt: str, model_id: str) -> str:
         {"role": "user", "content": prompt},
     ]
     inputs = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True, return_dict=True, return_tensors="pt").to(model.device)
-    with _LOCAL_GENERATION_LOCK, torch.inference_mode():
-        output = model.generate(**inputs, max_new_tokens=220, do_sample=False, pad_token_id=tokenizer.eos_token_id)
+    acquired = _LOCAL_GENERATION_LOCK.acquire(timeout=_LOCAL_GENERATION_TIMEOUT_S)
+    if not acquired:
+        raise TimeoutError("Local chatbot generation timed out waiting for lock.")
+    try:
+        with torch.inference_mode():
+            output = model.generate(**inputs, max_new_tokens=220, do_sample=False, pad_token_id=tokenizer.eos_token_id)
+    finally:
+        _LOCAL_GENERATION_LOCK.release()
     answer_tokens = output[0, inputs["input_ids"].shape[-1]:]
     return tokenizer.decode(answer_tokens, skip_special_tokens=True).strip()
 
@@ -237,13 +335,14 @@ async def generate_llm_response(original_response: str, message: str, citations:
     from ..config import get_settings
     settings = get_settings()
     citations = citations or []
+    rag_context = "\n\n".join(f"[{row['title']} — {row['section']}]\n{row['content']}" for row in citations)
+    grounding_source = original_response + (" " + rag_context if rag_context else "")
     if settings.chatbot_model_local_only:
         restricted_qwen = settings.chatbot_model_id == "Qwen/Qwen2.5-3B-Instruct"
         production = settings.environment.strip().lower() in {"production", "prod"}
         if restricted_qwen and production and not settings.qwen_commercial_license_confirmed:
-            print("Restricted Qwen model disabled in production until the commercial license is confirmed; using validated system response.")
+            logger.warning("Restricted Qwen model disabled in production until the commercial license is confirmed; using validated system response.")
             return original_response
-        rag_context = "\n\n".join(f"[{row['title']} — {row['section']}]\n{row['content']}" for row in citations)
         prompt = (
             f"User question: {message}\n\nValidated operational result (authoritative for all numbers):\n{original_response}\n\n"
             f"Retrieved knowledge (use only if relevant; cite its title in the response):\n{rag_context or '[No knowledge chunks retrieved]'}\n\n"
@@ -251,26 +350,27 @@ async def generate_llm_response(original_response: str, message: str, citations:
             "Do not infer missing facts from the retrieved text."
         )
         try:
-            generated = await asyncio.to_thread(_run_local_chatbot, prompt, settings.chatbot_model_id)
-            allowed_facts = set(_NUMERIC_FACT.findall(original_response + " " + rag_context))
-            generated_facts = set(_NUMERIC_FACT.findall(generated))
-            if generated_facts.issubset(allowed_facts):
+            generated = await asyncio.wait_for(
+                asyncio.to_thread(_run_local_chatbot, prompt, settings.chatbot_model_id),
+                timeout=_LOCAL_GENERATION_TIMEOUT_S + 20.0,
+            )
+            if _is_grounded_numeric(generated, grounding_source):
                 return generated or original_response
-            print("Local chatbot response introduced unsupported numeric facts; using validated system response.")
+            logger.warning("Local chatbot response introduced unsupported numeric facts; using validated system response.")
             return original_response
         except Exception as exc:
-            print(f"Local chatbot model unavailable ({type(exc).__name__}); using grounded deterministic response.")
+            logger.warning("Local chatbot model unavailable (%s); using grounded deterministic response.", type(exc).__name__)
             return original_response
     if not settings.llm_api_key or not settings.llm_model:
         return original_response
-    
+
     prompt = (
         f"You are a helpful AI inventory assistant. The user asked: '{message}'. "
         f"The internal system returned this validated factual result: '{original_response}'. "
         f"Rephrase this fact into a helpful, natural conversational response. "
         f"DO NOT invent any numbers or change facts. Keep all numerical quantities, dates, and currency values exact."
     )
-    
+
     base_url = (getattr(settings, "llm_base_url", None) or "https://api.nugen.in/api/v3").rstrip("/")
     if "nugen" in base_url.lower():
         endpoint = f"{base_url}/inference/chat/completions"
@@ -295,7 +395,7 @@ async def generate_llm_response(original_response: str, message: str, citations:
             "max_tokens": 500,
             "temperature": 0.3
         }
-    
+
     try:
         async with httpx.AsyncClient(timeout=6.0) as client:
             resp = await client.post(
@@ -310,12 +410,16 @@ async def generate_llm_response(original_response: str, message: str, citations:
                 data = resp.json()
                 choices = data.get("choices", [])
                 if choices and "message" in choices[0] and choices[0]["message"].get("content"):
-                    return choices[0]["message"]["content"].strip()
+                    generated = choices[0]["message"]["content"].strip()
+                    if _is_grounded_numeric(generated, grounding_source):
+                        return generated or original_response
+                    logger.warning("External LLM response introduced unsupported numeric facts; using validated system output.")
+                    return original_response
             else:
-                print(f"LLM API call returned status {resp.status_code}. Using validated system output.")
+                logger.warning("LLM API call returned status %s. Using validated system output.", resp.status_code)
     except Exception as e:
-        print(f"LLM API call skipped ({type(e).__name__}). Using validated system output.")
-    
+        logger.warning("LLM API call skipped (%s). Using validated system output.", type(e).__name__)
+
     return original_response
 
 

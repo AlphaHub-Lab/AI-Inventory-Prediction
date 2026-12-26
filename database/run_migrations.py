@@ -8,7 +8,7 @@ Usage:
     python run_migrations.py --seed-only    # Run only seed data
     python run_migrations.py --dry-run      # Show files that would be executed
 
-Requires: psycopg2-binary (pip install psycopg2-binary)
+Requires: psycopg (pip install psycopg[binary])
 Reads DATABASE_URL from .env file in the project root.
 """
 
@@ -18,6 +18,38 @@ import glob
 import argparse
 from pathlib import Path
 
+def _strip_inline_comment(raw: str) -> str:
+    """Strip inline # comments outside single or double quotes and unquote the value."""
+    value = raw.strip()
+    in_quote = None
+    for idx, ch in enumerate(value):
+        if ch in ("'", '"') and (idx == 0 or value[idx - 1] != "\\"):
+            if in_quote is None:
+                in_quote = ch
+            elif in_quote == ch:
+                in_quote = None
+        elif ch == "#" and in_quote is None and (idx == 0 or value[idx - 1].isspace()):
+            value = value[:idx].rstrip()
+            break
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        value = value[1:-1]
+    return value
+
+
+def _normalize_psycopg_url(url: str) -> str:
+    url = url.strip()
+    if url.startswith("postgresql+psycopg://"):
+        url = "postgresql://" + url[len("postgresql+psycopg://"):]
+    elif url.startswith("postgresql+psycopg2://"):
+        url = "postgresql://" + url[len("postgresql+psycopg2://"):]
+    elif url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    if ("supabase.co" in url or "pooler.supabase.com" in url or "neon.tech" in url) and "sslmode=" not in url:
+        separator = "&" if "?" in url else "?"
+        url = f"{url}{separator}sslmode=require"
+    return url
+
+
 def load_env():
     """Load .env file from project root."""
     env_path = Path(__file__).parent.parent / '.env'
@@ -26,12 +58,12 @@ def load_env():
         print("Copy .env.example to .env and set DATABASE_URL")
         sys.exit(1)
 
-    with open(env_path) as f:
+    with open(env_path, encoding='utf-8') as f:
         for line in f:
             line = line.strip()
             if line and not line.startswith('#') and '=' in line:
                 key, _, value = line.partition('=')
-                os.environ.setdefault(key.strip(), value.strip())
+                os.environ.setdefault(key.strip(), _strip_inline_comment(value))
 
 def get_sql_files(directory, pattern='*.sql'):
     """Get sorted list of SQL files from a directory."""
@@ -91,16 +123,16 @@ def main():
         return
 
     try:
-        import psycopg2
+        import psycopg
     except ImportError:
-        print("ERROR: psycopg2-binary is required.")
-        print("Install it with: pip install psycopg2-binary")
+        print("ERROR: psycopg is required.")
+        print("Install it with: pip install 'psycopg[binary]'")
         sys.exit(1)
 
     # Connect
     print(f"\nConnecting to database...")
     try:
-        conn = psycopg2.connect(database_url)
+        conn = psycopg.connect(_normalize_psycopg_url(database_url))
         conn.autocommit = False
         cursor = conn.cursor()
         print("Connected successfully.\n")

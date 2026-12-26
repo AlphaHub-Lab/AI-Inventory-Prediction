@@ -138,8 +138,9 @@ def test_forecast_monitoring_compares_completed_dates_and_is_tenant_scoped(data_
     report = summarize_forecast_accuracy(data_session, days=7, min_samples=1, max_wape_pct=80)
 
     assert len(report["models"]) == 1
-    assert report["models"][0]["sample_count"] == 2
-    assert report["models"][0]["mae"] == 0.5
+    assert report["models"][0]["sample_count"] == 1
+    assert report["models"][0]["missing_sales_days"] == 1
+    assert report["models"][0]["mae"] == 1.0
     assert report["models"][0]["wape_pct"] == 50.0
     assert report["models"][0]["status"] == "healthy"
 
@@ -254,12 +255,12 @@ def test_reorder_includes_incoming_stock_supplier_moq_and_conflict_warning(data_
         product_id=product.id, quantity=6, unit_price=10,
     ))
     data_session.commit()
-    monkeypatch.setattr(operations, "forecast_sum", lambda *_: 10)
+    monkeypatch.setattr(operations, "forecast_sum", lambda *_, **__: 10)
 
     result = build_reorder(data_session, product)
 
     assert result.recommended_quantity == 8
-    assert "incoming approved/ordered quantity is 6" in result.explanation
+    assert "incoming approved/ordered/partially-received quantity is 6" in result.explanation
     assert "configured safety-stock fallback (7)" in result.explanation
     assert "minimum order quantity 8 exceeds remaining capacity to maximum stock (3)" in result.explanation
 
@@ -279,7 +280,7 @@ def test_reorder_uses_service_level_safety_stock_only_with_complete_calendar(dat
             discount=0, revenue=quantity * 10, data_source="test",
         ))
     data_session.commit()
-    monkeypatch.setattr(operations, "forecast_sum", lambda *_: 10)
+    monkeypatch.setattr(operations, "forecast_sum", lambda *_, **__: 10)
 
     result = build_reorder(data_session, product)
 

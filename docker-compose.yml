@@ -21,6 +21,10 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql+psycopg://inventory_app:${APP_DATABASE_PASSWORD:-inventory_app_dev_only}@db:5432/inventory
+      MIGRATION_DATABASE_URL: ""
+      ADMIN_DB_NAME: ""
+      SUPABASE_URL: ""
+      RUNTIME_DB_ROLE: inventory_app
       DATABASE_TOPOLOGY: dedicated
       SKIP_ALEMBIC_STARTUP: "0"
       STOCKWISE_MODEL_DIR: /workspace/model-artifacts
@@ -37,6 +41,10 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: ${SCHEDULER_DATABASE_URL:-postgresql+psycopg://inventory_app:${APP_DATABASE_PASSWORD:-inventory_app_dev_only}@db:5432/inventory}
+      MIGRATION_DATABASE_URL: ""
+      ADMIN_DB_NAME: ""
+      SUPABASE_URL: ""
+      RUNTIME_DB_ROLE: inventory_app
       DATABASE_TOPOLOGY: ${DATABASE_TOPOLOGY:-dedicated}
       SKIP_ALEMBIC_STARTUP: "1"
       STOCKWISE_MODEL_DIR: /workspace/model-artifacts

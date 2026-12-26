@@ -11,6 +11,8 @@ and identity models for:
 - Others / General Retail
 """
 
+import math
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 
 STORE_CAPABILITIES: Dict[str, Dict[str, Any]] = {
@@ -235,11 +237,31 @@ def get_store_capability(raw_type: Optional[str]) -> Dict[str, Any]:
     return cap
 
 
+def is_low_stock(
+    current_stock: float | int | None,
+    reorder_point: float | int | None,
+    is_weight_based: bool = False,
+) -> bool:
+    """Shared low-stock threshold: non-weight items below 20% of reorder point."""
+    if is_weight_based:
+        return False
+    rp = float(reorder_point or 0)
+    if rp <= 0:
+        return False
+    return float(current_stock or 0) * 5 < rp
+
+
 def validate_store_item_quantity(raw_type: Optional[str], quantity: float) -> float:
     """Validates quantity according to store capability rules."""
     cap = get_store_capability(raw_type)
-    if quantity <= 0:
-        raise ValueError("Quantity must be greater than 0.")
+    if quantity is None or not math.isfinite(quantity) or quantity <= 0:
+        raise ValueError("Quantity must be a finite number greater than 0.")
     if not cap["allow_decimal_quantity"]:
-        return float(int(quantity))
-    return round(quantity, 3)
+        try:
+            qty_dec = Decimal(str(quantity))
+        except InvalidOperation as exc:
+            raise ValueError("Quantity must be a valid whole number.") from exc
+        if qty_dec < 1 or qty_dec != qty_dec.to_integral_value():
+            raise ValueError("Quantity must be a whole number of at least 1 for this store type.")
+        return float(int(qty_dec))
+    return round(float(quantity), 3)

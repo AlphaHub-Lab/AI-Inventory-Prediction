@@ -17,39 +17,61 @@ Supports:
 - Full inventory transaction and stock receiving audit history
 """
 
-import io
-import os
+import logging
+import math
 import re
-import csv
 import json
 import uuid
 from datetime import date, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any, Dict, List, Optional
-from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from ..database_manager import get_master_session
-from ..dependencies import get_current_user, get_local_db, get_master_db, require_permission
+from ..dependencies import get_local_db, get_master_db, require_permission
 from ..rate_limit import limiter
 from ..models import User
 from ..services.receipt_service import (
     check_duplicate_delivery,
     clean_str_code,
     compute_file_hash,
-    extract_text_from_pdf,
+    extract_text_from_image,
+    extract_text_from_pdf_with_ocr,
     match_items_with_catalogs,
     parse_receipt_text_or_vision,
-    validate_receipt_file
+    read_upload_limited,
+    validate_receipt_file,
 )
-from ..services.store_config import (
-    get_store_capability,
-    normalize_business_type,
-    validate_store_item_quantity
+from ..services.reorder_service import (
+    ACTIVE_REORDER_STATUSES,
+    DEFAULT_PO_DELIVERY_DAYS,
+    OPEN_BASKET_STATUSES,
+    ORDER_PERMISSION_CREATE,
+    PREVIOUS_PO_DELIVERY_DAYS,
+    REORDER_PERMISSION_CREATE,
+    REORDER_PERMISSION_UPDATE,
+    REORDER_PERMISSION_VIEW,
+    REORDER_STATUS_DRAFT,
+    check_wholesaler_duplicate_guard,
+    compute_receive_status,
+    escape_like,
+    format_reorder_csv_rows,
+    group_items_by_supplier,
+    merge_reorder_reason,
+    normalize_wholesaler_upload_items,
+    parse_positive_int_ids,
+    summarize_wholesaler_items,
+    validate_non_negative_finite,
+    validate_positive_quantity,
+    validate_reorder_status,
+    validate_wholesaler_confirm_rows,
 )
+from ..services.store_config import get_store_capability
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/reorders", tags=["Reorder List"])
 
 
@@ -113,7 +135,11 @@ class ReceiveStockInput(BaseModel):
 
 
 class WholesalerConfirmItem(BaseModel):
+    id: Optional[int] = None
     product_id: Optional[int] = None
+    matched_product_id: Optional[int] = None
+    master_product_id: Optional[str] = None
+    raw_product_name: Optional[str] = None
     product_name: str
     quantity: float = Field(gt=0, default=1.0)
     unit: Optional[str] = "unit"
@@ -122,7 +148,9 @@ class WholesalerConfirmItem(BaseModel):
     batch_number: Optional[str] = None
     expiry_date: Optional[str] = None
     purchase_price: Optional[float] = 0.0
+    selling_price: Optional[float] = None
     mrp: Optional[float] = None
+    gst_percentage: Optional[float] = None
     size: Optional[str] = None
     color: Optional[str] = None
     style: Optional[str] = None
@@ -130,8 +158,10 @@ class WholesalerConfirmItem(BaseModel):
 
 
 class WholesalerConfirmRequest(BaseModel):
+    import_id: Optional[int] = None
     supplier_name: Optional[str] = "Wholesaler"
     invoice_number: Optional[str] = None
+    invoice_date: Optional[str] = None
     file_hash: Optional[str] = None
     items: List[WholesalerConfirmItem]
     note: Optional[str] = None
@@ -236,44 +266,50 @@ def sync_reorder_stock(local_db: Session, business_type: str = "grocery") -> int
 
         is_exp = pid in expired_map
         is_expiring = pid in expiring_soon_map
-        is_low = cstock <= rlevel
+        is_low = pid in low_map
 
         # Calculate target or suggested quantity
         base_target = ptarget if ptarget > 0 else (rlevel * 2)
 
-        # Merge conditions to avoid duplicate reorder rows
+        # Merge conditions via canonical helper to avoid duplicate/divergent rows
+        exp_info = expired_map.get(pid) or {}
+        soon_info = expiring_soon_map.get(pid) or {}
+        expired_qty = exp_info.get("expired_qty", 0)
+        expiring_qty = soon_info.get("expiring_qty", 0)
+        source, reason = merge_reorder_reason(
+            is_low=is_low,
+            is_expired=is_exp,
+            is_expiring=is_expiring,
+            current_stock=cstock,
+            reorder_level=rlevel,
+            unit=punit,
+            expired_qty=expired_qty,
+            expiring_qty=expiring_qty,
+            earliest_expiry=exp_info.get("earliest_expiry"),
+            low_source="low_stock",
+        )
         if is_exp and is_low:
-            exp_info = expired_map[pid]
-            expired_qty = exp_info["expired_qty"]
-            source = "expired_and_low"
-            reason = f"Low stock ({cstock}/{rlevel} {punit}), Expired ({expired_qty} {punit})"
             suggested_qty = max((base_target - cstock) + expired_qty, last_qty)
         elif is_exp:
-            exp_info = expired_map[pid]
-            expired_qty = exp_info["expired_qty"]
-            earliest_date = exp_info["earliest_expiry"].isoformat() if exp_info["earliest_expiry"] else "past"
-            source = "expired_stock"
-            reason = f"Expired stock: {expired_qty} {punit} expired on {earliest_date}"
             suggested_qty = max(expired_qty, last_qty or 10.0)
         elif is_low and is_expiring:
-            exp_info = expiring_soon_map[pid]
-            expiring_qty = exp_info["expiring_qty"]
-            source = "expiring_and_low"
-            reason = f"Low stock ({cstock}/{rlevel} {punit}), Expiring Soon ({expiring_qty} {punit})"
             suggested_qty = max(base_target - cstock + expiring_qty, last_qty)
         elif is_expiring:
-            exp_info = expiring_soon_map[pid]
-            expiring_qty = exp_info["expiring_qty"]
-            source = "expiring_soon"
-            reason = f"Expiring soon: {expiring_qty} {punit} within warning window"
             suggested_qty = max(expiring_qty, last_qty or 10.0)
         else:
-            source = "low_stock"
-            reason = f"Low stock: {cstock} {punit} remaining (Reorder level: {rlevel} {punit})"
             suggested_qty = max(base_target - cstock, last_qty or 20.0)
 
         # Enforce valid quantity steps / decimal constraints
-        suggested_qty = validate_store_item_quantity(business_type, suggested_qty)
+        if not cap["allow_decimal_quantity"]:
+            suggested_qty = max(1.0, float(math.ceil(suggested_qty)))
+        suggested_qty = float(
+            validate_positive_quantity(
+                suggested_qty,
+                "Suggested quantity",
+                require_whole=False,
+                business_type=business_type,
+            )
+        )
 
         # Upsert into reorder_list without creating duplicate rows
         local_db.execute(text("""
@@ -326,7 +362,7 @@ def sync_reorder_stock(local_db: Session, business_type: str = "grocery") -> int
 @limiter.limit("10/minute")
 def trigger_auto_populate(
     request: Request,
-    user: User = Depends(require_permission("reorder.create")),
+    user: User = Depends(require_permission(REORDER_PERMISSION_CREATE)),
     local_db: Session = Depends(get_local_db)
 ):
     """Explicitly triggers auto-sync for low stock, expired, and expiring soon products."""
@@ -342,11 +378,11 @@ def trigger_auto_populate(
 @router.get("/catalog-search")
 def search_local_catalog(
     q: str = Query("", min_length=1),
-    user: User = Depends(require_permission("reorder.view")),
+    user: User = Depends(require_permission(REORDER_PERMISSION_VIEW)),
     local_db: Session = Depends(get_local_db)
 ):
     """Search products in store catalog to add them manually to reorder list."""
-    term = f"%{q.strip()}%"
+    term = f"%{escape_like(q.strip())}%"
     rows = local_db.execute(text("""
         SELECT p.id, p.sku, p.barcode, p.product_name, p.category, p.current_stock,
                p.reorder_level, p.target_stock, p.purchase_price, p.supplier_id, s.name as supplier_name,
@@ -354,8 +390,8 @@ def search_local_catalog(
         FROM products p
         LEFT JOIN suppliers s ON p.supplier_id = s.id
         WHERE p.status = 'active'
-          AND (p.product_name ILIKE :term OR p.sku ILIKE :term OR p.barcode ILIKE :term
-               OR p.size ILIKE :term OR p.color ILIKE :term OR p.variant_name ILIKE :term)
+          AND (p.product_name ILIKE :term ESCAPE '\\' OR p.sku ILIKE :term ESCAPE '\\' OR p.barcode ILIKE :term ESCAPE '\\'
+               OR p.size ILIKE :term ESCAPE '\\' OR p.color ILIKE :term ESCAPE '\\' OR p.variant_name ILIKE :term ESCAPE '\\')
         ORDER BY p.product_name ASC
         LIMIT 30
     """), {"term": term}).fetchall()
@@ -383,7 +419,7 @@ def search_local_catalog(
 
 @router.get("/overview")
 def get_reorder_overview(
-    user: User = Depends(require_permission("reorder.view")),
+    user: User = Depends(require_permission(REORDER_PERMISSION_VIEW)),
     local_db: Session = Depends(get_local_db)
 ):
     """
@@ -791,31 +827,22 @@ def get_reorder_overview(
 @router.get("/export-csv")
 def export_reorder_csv(
     ids: Optional[str] = Query(None, description="Comma-separated reorder item IDs. Defaults to all pending/partially received."),
-    user: User = Depends(require_permission("reorder.view")),
+    user: User = Depends(require_permission(REORDER_PERMISSION_VIEW)),
     local_db: Session = Depends(get_local_db)
 ):
     """
-    Exports the reorder stock list into an Excel/Spreadsheet-safe UTF-8 CSV with BOM.
-    Ensures:
-    - String preservation of barcodes and serial numbers (leading zeros never truncated, no scientific notation)
-    - Store-tailored columns (omits irrelevant columns per business type)
-    - Escaped commas and quotes
-    - Decimal integrity for weight/volume units
+    Exports the reorder stock list into an Excel/Spreadsheet-safe UTF-8 CSV with BOM
+    using the canonical schema and formula neutralization in reorder_service.
     """
     b_type = getattr(user, "business_type_val", "grocery") or "grocery"
     cap = get_store_capability(b_type)
 
     where_clause = "rl.status IN ('pending', 'partially_received', 'ordered')"
     params: Dict[str, Any] = {}
-
-    if ids:
-        try:
-            id_list = [int(x.strip()) for x in ids.split(",") if x.strip()]
-            if id_list:
-                where_clause += " AND rl.id = ANY(:ids)"
-                params["ids"] = id_list
-        except ValueError:
-            pass
+    id_list = parse_positive_int_ids(ids)
+    if id_list is not None:
+        where_clause += " AND rl.id = ANY(:ids)"
+        params["ids"] = id_list
 
     sql = f"""
         SELECT p.product_name, p.id, p.sku, COALESCE(p.barcode, ''), COALESCE(p.unit, 'unit'),
@@ -836,99 +863,35 @@ def export_reorder_csv(
         ORDER BY p.product_name ASC
     """
     rows = local_db.execute(text(sql), params).fetchall()
-
-    output = io.StringIO()
-    # Write UTF-8 BOM so Microsoft Excel interprets characters correctly without mangling
-    output.write("\ufeff")
-    writer = csv.writer(output, lineterminator="\n", quoting=csv.QUOTE_MINIMAL)
-
-    # Dynamic columns based on business type
-    is_clothing = cap["features"].get("variants", False) or b_type == "clothing"
-    has_expiry = cap["features"].get("expiry", False)
-    has_batch = cap["features"].get("batch", False)
-
-    header = [
-        "Product Name",
-        "Product ID",
-        "SKU",
-        "Barcode",
-        "Requested Quantity",
-        "Received Quantity",
-        "Remaining Quantity",
-        "Unit",
-        "Current Stock",
-        "Reorder Level",
-        "Unit Price (INR)",
-        "Estimated Cost (INR)",
-        "Supplier",
-        "Status",
-        "Reason",
-        "Notes"
+    row_dicts = [
+        {
+            "product_name": r[0],
+            "product_id": r[1],
+            "sku": str(r[2] or ""),
+            "barcode": str(r[3] or ""),
+            "unit": r[4],
+            "current_stock": float(r[5] or 0),
+            "reorder_level": float(r[6] or 0),
+            "selected_quantity": float(r[7] or 0),
+            "received_quantity": float(r[8] or 0),
+            "remaining_quantity": float(r[9] or 0),
+            "purchase_price": float(r[10] or 0),
+            "estimated_cost": float(r[11] or 0),
+            "reason": r[12],
+            "supplier_name": r[13],
+            "status": r[14],
+            "notes": r[15],
+            "size": r[16] or "",
+            "color": r[17] or "",
+            "style": r[18] or "",
+            "variant_name": r[19] or "",
+            "pack_size": r[20] or "",
+            "batch_number": r[22] or "",
+            "expiry_date": r[23] or "",
+        }
+        for r in rows
     ]
-
-    if is_clothing:
-        header.extend(["Size", "Color", "Style", "Variant Name"])
-    if has_batch:
-        header.append("Batch Number")
-    if has_expiry:
-        header.append("Expiry Date")
-    if cap["features"].get("pack_size"):
-        header.append("Pack Size")
-
-    writer.writerow(header)
-
-    for r in rows:
-        pname = r[0]
-        pid = r[1]
-        sku = str(r[2])
-        # Format barcode as string literal so Excel preserves leading zeros and avoids 1.23E+11
-        raw_barcode = str(r[3]).strip()
-        formatted_barcode = f'="{raw_barcode}"' if raw_barcode else ""
-        unit = r[4]
-        cstock = float(r[5] or 0)
-        rlevel = float(r[6] or 0)
-        req_qty = float(r[7] or 0)
-        recv_qty = float(r[8] or 0)
-        rem_qty = float(r[9] or 0)
-        price = float(r[10] or 0)
-        est_cost = float(r[11] or 0)
-        supplier = r[13]
-        status_str = r[14]
-        reason_str = r[12]
-        notes_str = r[15]
-
-        row_data = [
-            pname,
-            pid,
-            sku,
-            formatted_barcode,
-            req_qty,
-            recv_qty,
-            rem_qty,
-            unit,
-            cstock,
-            rlevel,
-            price,
-            est_cost,
-            supplier,
-            status_str,
-            reason_str,
-            notes_str
-        ]
-
-        if is_clothing:
-            row_data.extend([r[16] or "", r[17] or "", r[18] or "", r[19] or ""])
-        if has_batch:
-            row_data.append(r[22] or "")
-        if has_expiry:
-            row_data.append(r[23] or "")
-        if cap["features"].get("pack_size"):
-            row_data.append(r[20] or "")
-
-        writer.writerow(row_data)
-
-    csv_data = output.getvalue()
-    filename = f"reorder-stock-{date.today().isoformat()}.csv"
+    csv_data, filename = format_reorder_csv_rows(row_dicts, capability=cap, business_type=b_type)
 
     return StreamingResponse(
         iter([csv_data.encode("utf-8")]),
@@ -945,7 +908,7 @@ def export_reorder_csv(
 def add_to_reorder(
     request: Request,
     body: ReorderItemInput,
-    user: User = Depends(require_permission("reorder.create")),
+    user: User = Depends(require_permission(REORDER_PERMISSION_CREATE)),
     local_db: Session = Depends(get_local_db)
 ):
     """
@@ -955,7 +918,16 @@ def add_to_reorder(
     with options to Increase Quantity or Edit Existing.
     """
     b_type = getattr(user, "business_type_val", "grocery") or "grocery"
-    valid_qty = validate_store_item_quantity(b_type, body.selected_quantity)
+    valid_qty = float(
+        validate_positive_quantity(
+            body.selected_quantity, "Selected quantity", require_whole=False, business_type=b_type
+        )
+    )
+    valid_suggested = float(
+        validate_positive_quantity(
+            body.suggested_quantity, "Suggested quantity", require_whole=False, business_type=b_type
+        )
+    )
 
     if body.product_id is None:
         if not body.product_name or not body.product_name.strip():
@@ -1062,7 +1034,7 @@ def add_to_reorder(
         "sid": sup_id,
         "cstock": float(prod[1] or 0),
         "rlevel": float(prod[2] or 0),
-        "sug": body.suggested_quantity,
+        "sug": valid_suggested,
         "sel": valid_qty,
         "final_qty": final_qty,
         "mode": body.mode or "prompt",
@@ -1084,27 +1056,40 @@ def add_to_reorder(
 def update_reorder_item(
     reorder_id: int,
     body: ReorderItemUpdate,
-    user: User = Depends(require_permission("reorder.update")),
+    user: User = Depends(require_permission(REORDER_PERMISSION_UPDATE)),
     local_db: Session = Depends(get_local_db)
 ):
     """Edit requested quantity, supplier, reason, or notes for a reorder item."""
     fields = []
     params: Dict[str, Any] = {"id": reorder_id}
+    b_type = getattr(user, "business_type_val", "grocery") or "grocery"
 
     if body.selected_quantity is not None:
-        if body.selected_quantity < 0:
-            raise HTTPException(400, "Quantity cannot be negative.")
+        valid_qty = float(
+            validate_positive_quantity(
+                body.selected_quantity,
+                "Selected quantity",
+                require_whole=False,
+                business_type=b_type,
+            )
+        )
+        current_recv = local_db.execute(
+            text("SELECT COALESCE(received_quantity, 0) FROM reorder_list WHERE id = :id"),
+            {"id": reorder_id},
+        ).fetchone()
+        if current_recv is None:
+            raise HTTPException(404, "Reorder item not found.")
         fields.append("selected_quantity = :qty")
-        params["qty"] = body.selected_quantity
+        params["qty"] = max(valid_qty, float(current_recv[0] or 0))
     if body.supplier_id is not None:
         fields.append("supplier_id = :sid")
         params["sid"] = body.supplier_id
     if body.status is not None:
         fields.append("status = :status")
-        params["status"] = body.status
+        params["status"] = validate_reorder_status(body.status, error_code=422)
     if body.reason is not None:
         fields.append("reason = :reason")
-        params["reason"] = body.reason
+        params["reason"] = body.reason[:300]
     if body.notes is not None:
         fields.append("notes = :notes")
         params["notes"] = body.notes
@@ -1114,7 +1099,10 @@ def update_reorder_item(
 
     fields.append("updated_at = NOW()")
     sql = f"UPDATE reorder_list SET {', '.join(fields)} WHERE id = :id"
-    local_db.execute(text(sql), params)
+    result = local_db.execute(text(sql), params)
+    if result.rowcount == 0:
+        local_db.rollback()
+        raise HTTPException(404, "Reorder item not found.")
     local_db.commit()
 
     return {"message": "Reorder item updated successfully."}
@@ -1123,11 +1111,14 @@ def update_reorder_item(
 @router.delete("/item/{reorder_id}")
 def remove_reorder_item(
     reorder_id: int,
-    user: User = Depends(require_permission("reorder.update")),
+    user: User = Depends(require_permission(REORDER_PERMISSION_UPDATE)),
     local_db: Session = Depends(get_local_db)
 ):
     """Remove item from pending reorder list without deleting the product itself."""
-    local_db.execute(text("DELETE FROM reorder_list WHERE id = :id"), {"id": reorder_id})
+    result = local_db.execute(text("DELETE FROM reorder_list WHERE id = :id"), {"id": reorder_id})
+    if result.rowcount == 0:
+        local_db.rollback()
+        raise HTTPException(404, "Reorder item not found.")
     local_db.commit()
     return {"message": "Item removed from pending reorder list."}
 
@@ -1137,7 +1128,7 @@ def remove_reorder_item(
 def receive_reorder_stock_into_inventory(
     request: Request,
     body: ReceiveStockInput,
-    user: User = Depends(require_permission("reorder.update")),
+    user: User = Depends(require_permission(REORDER_PERMISSION_UPDATE)),
     local_db: Session = Depends(get_local_db)
 ):
     """
@@ -1157,14 +1148,22 @@ def receive_reorder_stock_into_inventory(
 
     b_type = getattr(user, "business_type_val", "grocery") or "grocery"
     received_summary = []
+    skipped_items = []
     total_qty_received = 0.0
 
     try:
         for idx, item in enumerate(body.items):
             pid = item.product_id
-            recv_qty = float(item.received_quantity)
-            if recv_qty <= 0:
-                continue
+            recv_qty = float(
+                validate_positive_quantity(
+                    item.received_quantity,
+                    f"Received quantity for product {pid}",
+                    require_whole=False,
+                    business_type=b_type,
+                )
+            )
+            validated_cost = validate_non_negative_finite(item.purchase_price, f"Purchase price for product {pid}")
+            validated_mrp = validate_non_negative_finite(item.mrp, f"MRP for product {pid}")
 
             # 1. Fetch current product record with FOR UPDATE row lock
             prod = local_db.execute(
@@ -1175,6 +1174,7 @@ def receive_reorder_stock_into_inventory(
                 {"id": pid}
             ).fetchone()
             if not prod:
+                skipped_items.append({"product_id": pid, "reason": "Product not found in local catalog."})
                 continue
 
             prod_id, prod_name, curr_stock, curr_cost, curr_barcode, unit, psize, pcolor = prod
@@ -1182,7 +1182,7 @@ def receive_reorder_stock_into_inventory(
             new_stock = prev_stock + recv_qty
             total_qty_received += recv_qty
 
-            cost_price = float(item.purchase_price) if item.purchase_price is not None else float(curr_cost or 0)
+            cost_price = validated_cost if validated_cost is not None else float(curr_cost or 0)
             barcode_val = item.barcode or curr_barcode
             lot_no = item.batch_number or item.serial_number or f"LOT-RECV-{datetime.utcnow().strftime('%Y%m%d%H%M')}-{idx+1}"
             serial_no = clean_str_code(item.serial_number)
@@ -1199,7 +1199,7 @@ def receive_reorder_stock_into_inventory(
             """), {
                 "new_stock": new_stock,
                 "cost": cost_price,
-                "mrp": item.mrp,
+                "mrp": validated_mrp,
                 "bc": barcode_val,
                 "id": prod_id
             })
@@ -1267,17 +1267,21 @@ def receive_reorder_stock_into_inventory(
 
             if reorder_id_target:
                 rl_row = local_db.execute(text("""
-                    SELECT selected_quantity, COALESCE(received_quantity, 0)
-                    FROM reorder_list WHERE id = :rid
+                    SELECT selected_quantity, COALESCE(received_quantity, 0), product_id, status
+                    FROM reorder_list WHERE id = :rid FOR UPDATE
                 """), {"rid": reorder_id_target}).fetchone()
                 if rl_row:
                     requested_qty = float(rl_row[0] or 0)
                     prev_recv = float(rl_row[1] or 0)
-                    cum_recv = prev_recv + recv_qty
-                    if cum_recv >= requested_qty:
-                        new_status = "received"
-                    else:
-                        new_status = "partially_received"
+                    if rl_row[2] != prod_id or rl_row[3] not in ACTIVE_REORDER_STATUSES:
+                        raise HTTPException(422, "Reorder item does not match this product.")
+                    cum_recv, new_status = compute_receive_status(
+                        requested_qty,
+                        prev_recv,
+                        recv_qty,
+                        product_name=prod_name,
+                        reorder_id=reorder_id_target,
+                    )
 
                     local_db.execute(text("""
                         UPDATE reorder_list
@@ -1309,15 +1313,24 @@ def receive_reorder_stock_into_inventory(
 
         return {
             "status": "success",
-            "message": f"Successfully received {len(received_summary)} item(s) ({total_qty_received} total units) into local stock.",
+            "message": (
+                f"Successfully received {len(received_summary)} item(s) ({total_qty_received} total units) into local stock."
+                + (f" Skipped {len(skipped_items)} nonexistent product(s)." if skipped_items else "")
+            ),
             "received_count": len(received_summary),
             "total_units": total_qty_received,
-            "items": received_summary
+            "items": received_summary,
+            "skipped_product_ids": [entry["product_id"] for entry in skipped_items],
+            "skipped_items": skipped_items,
         }
 
-    except Exception as e:
+    except HTTPException:
         local_db.rollback()
-        raise HTTPException(500, f"Stock receiving transaction failed and was rolled back: {str(e)}")
+        raise
+    except Exception:
+        local_db.rollback()
+        logger.exception("Stock receiving transaction failed")
+        raise HTTPException(500, "Stock receiving transaction failed and was rolled back.")
 
 
 @router.post("/upload-wholesaler")
@@ -1325,7 +1338,7 @@ def receive_reorder_stock_into_inventory(
 async def upload_wholesaler_document(
     request: Request,
     file: UploadFile = File(...),
-    user: User = Depends(require_permission("reorder.create")),
+    user: User = Depends(require_permission(REORDER_PERMISSION_CREATE)),
     local_db: Session = Depends(get_local_db),
     master_db: Session = Depends(get_master_db)
 ):
@@ -1339,17 +1352,21 @@ async def upload_wholesaler_document(
     5. Categorizes rows: 'matched', 'needs_review' (with candidate dropdown choices), 'not_found', 'invalid', 'duplicate'.
     6. Does NOT immediately modify stock — presents structured review preview for store manager confirmation.
     """
-    file_bytes = await file.read()
+    file_bytes = await read_upload_limited(file)
     ext = validate_receipt_file(file, file_bytes)
 
     # 1. Compute file hash and check duplicate delivery
     file_hash = compute_file_hash(file_bytes)
 
     raw_text = ""
-    if ext == ".pdf":
-        raw_text = extract_text_from_pdf(file_bytes)
+    if ext in {".jpg", ".jpeg", ".png", ".webp"}:
+        raw_text = extract_text_from_image(file_bytes)
+    elif ext == ".pdf":
+        raw_text = extract_text_from_pdf_with_ocr(file_bytes)
+        if not raw_text.strip():
+            raise HTTPException(422, "No readable text was found in this PDF. Check scan quality or enter delivery details manually.")
     elif ext == ".txt":
-        raw_text = file_bytes.decode("utf-8", errors="ignore")
+        raw_text = file_bytes.decode("utf-8-sig", errors="replace")
 
     business_type = getattr(user, "business_type_val", "grocery") or "grocery"
     extracted_data = parse_receipt_text_or_vision(
@@ -1370,15 +1387,11 @@ async def upload_wholesaler_document(
         invoice_number=invoice_number
     )
 
-    # Multi-signal catalog matching
-    matched_items = match_items_with_catalogs(extracted_data.get("items", []), local_db, master_db)
-
-    # Summary statistics for review preview modal
-    matched_count = sum(1 for i in matched_items if i["status"] == "matched")
-    review_count = sum(1 for i in matched_items if i["status"] == "needs_review")
-    not_found_count = sum(1 for i in matched_items if i["status"] == "not_found")
-    invalid_count = sum(1 for i in matched_items if i["status"] == "invalid")
-    duplicate_count = sum(1 for i in matched_items if i["status"] == "duplicate")
+    # Multi-signal catalog matching normalized via canonical helper (real candidates & prices)
+    matched_items = normalize_wholesaler_upload_items(
+        match_items_with_catalogs(extracted_data.get("items", []), local_db, master_db)
+    )
+    summary = summarize_wholesaler_items(matched_items)
 
     return {
         "status": "success",
@@ -1392,15 +1405,7 @@ async def upload_wholesaler_document(
         "subtotal": extracted_data.get("subtotal", 0.0),
         "total_amount": extracted_data.get("total_amount", 0.0),
         "items_count": len(matched_items),
-        "summary": {
-            "total_rows": len(matched_items),
-            "matched": matched_count,
-            "needs_review": review_count,
-            "not_found": not_found_count,
-            "invalid": invalid_count,
-            "duplicates": duplicate_count,
-            "ready_to_add": matched_count,
-        },
+        "summary": summary,
         "items": matched_items
     }
 
@@ -1410,14 +1415,15 @@ async def upload_wholesaler_document(
 def confirm_wholesaler_into_stock(
     request: Request,
     body: WholesalerConfirmRequest,
-    user: User = Depends(require_permission("reorder.create")),
+    user: User = Depends(require_permission(REORDER_PERMISSION_CREATE)),
     local_db: Session = Depends(get_local_db)
 ):
     """
     Final Wholesaler Stock Confirmation:
     - Server-authoritative transaction.
+    - Reuses canonical duplicate file_hash/invoice guard and matched-subset / real-price validation.
     - Adds verified quantities directly into products.current_stock.
-    - Supports new product creation if requested ('Create New Product').
+    - Supports new product creation only with verified unit cost and selling price/MRP.
     - Creates inventory_batches with batch numbers, serial numbers, expiry dates.
     - Creates inventory_transactions for every line item.
     - Links and updates matching active reorders to 'received' or 'partially_received'.
@@ -1426,26 +1432,144 @@ def confirm_wholesaler_into_stock(
     if not body.items:
         raise HTTPException(400, "No wholesaler items provided.")
 
+    b_type = getattr(user, "business_type_val", "grocery") or "grocery"
     imported_count = 0
     total_qty = 0.0
-    inv_num = body.invoice_number or f"WS-{datetime.utcnow().strftime('%Y%m%d%H%M')}"
-    sup_name = body.supplier_name or "Wholesaler"
-
-    # Find or create supplier
-    sup_row = local_db.execute(text("SELECT id FROM suppliers WHERE name = :name"), {"name": sup_name}).fetchone()
-    if sup_row:
-        supplier_id = sup_row[0]
-    else:
-        new_sup = local_db.execute(text("""
-            INSERT INTO suppliers (name, contact_person, email)
-            VALUES (:name, 'Accounts Dept', :email)
-            RETURNING id
-        """), {"name": sup_name, "email": user.email})
-        supplier_id = new_sup.fetchone()[0]
+    skipped_items = []
+    inv_num = (body.invoice_number or f"WS-{datetime.utcnow().strftime('%Y%m%d%H%M')}").strip()[:100]
+    sup_name = (body.supplier_name or "Wholesaler").strip()[:150]
 
     try:
+        staged_rows = None
+        if body.import_id is not None:
+            imp_row = local_db.execute(
+                text("""
+                    SELECT id, file_hash, processing_status
+                    FROM receipt_imports WHERE id = :id FOR UPDATE
+                """),
+                {"id": body.import_id},
+            ).fetchone()
+            if imp_row is None:
+                raise HTTPException(404, "Uploaded delivery document not found; upload it again.")
+            if imp_row[2] != "review_required":
+                raise HTTPException(409, "This delivery has already been confirmed.")
+            effective_hash = body.file_hash or imp_row[1]
+            if effective_hash:
+                local_db.execute(
+                    text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                    {"lock_key": f"wholesaler-hash:{effective_hash}"},
+                )
+                existing_delivery = local_db.execute(
+                    text("""
+                        SELECT id FROM receipt_imports
+                        WHERE file_hash = :fhash AND processing_status = 'imported' AND id != :imp_id
+                        LIMIT 1
+                    """),
+                    {"fhash": effective_hash, "imp_id": body.import_id},
+                ).fetchone()
+                check_wholesaler_duplicate_guard(existing_import_id=existing_delivery[0] if existing_delivery else None)
+            raw_staged = local_db.execute(
+                text("""
+                    SELECT id, matched_product_id, raw_product_name, unit, master_product_id
+                    FROM receipt_import_items
+                    WHERE receipt_import_id = :imp_id
+                    ORDER BY id
+                """),
+                {"imp_id": body.import_id},
+            ).fetchall()
+            staged_rows = [
+                SimpleNamespace(
+                    id=r[0],
+                    matched_product_id=r[1],
+                    raw_product_name=r[2],
+                    unit=r[3],
+                    master_product_id=r[4],
+                )
+                for r in raw_staged
+            ]
+        elif body.file_hash:
+            # Serialize and reject duplicate delivery/file_hash replay inside the transaction.
+            local_db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:lock_key))"),
+                {"lock_key": f"wholesaler-hash:{body.file_hash}"},
+            )
+            existing_delivery = local_db.execute(
+                text("SELECT id FROM receipt_imports WHERE file_hash = :fhash AND processing_status = 'imported' LIMIT 1"),
+                {"fhash": body.file_hash},
+            ).fetchone()
+            check_wholesaler_duplicate_guard(existing_import_id=existing_delivery[0] if existing_delivery else None)
+
+        # Find or create supplier
+        sup_row = local_db.execute(text("SELECT id FROM suppliers WHERE name = :name"), {"name": sup_name}).fetchone()
+        if sup_row:
+            supplier_id = sup_row[0]
+        else:
+            new_sup = local_db.execute(text("""
+                INSERT INTO suppliers (name, contact_person, email)
+                VALUES (:name, 'Accounts Dept', :email)
+                RETURNING id
+            """), {"name": sup_name, "email": user.email})
+            supplier_id = new_sup.fetchone()[0]
+
+        dup_invoice = local_db.execute(
+            text("SELECT id FROM purchases WHERE supplier_id = :sid AND invoice_number = :inv LIMIT 1"),
+            {"sid": supplier_id, "inv": inv_num},
+        ).fetchone()
+        check_wholesaler_duplicate_guard(
+            existing_invoice_id=dup_invoice[0] if dup_invoice else None,
+            supplier_name=sup_name,
+            invoice_number=inv_num,
+        )
+
+        # Resolve barcode/name matches before canonical validation so existing products
+        # aren't misclassified as brand-new products missing selling prices.
+        raw_items_payload: list[dict[str, Any]] = []
+        for item in body.items:
+            row_dict = item.model_dump()
+            if row_dict.get("product_id") is None and row_dict.get("matched_product_id") is None:
+                barcode_hint = clean_str_code(row_dict.get("barcode"))
+                if barcode_hint:
+                    b_row = local_db.execute(
+                        text("SELECT id FROM products WHERE barcode = :bc LIMIT 1"),
+                        {"bc": barcode_hint},
+                    ).fetchone()
+                    if b_row:
+                        row_dict["product_id"] = b_row[0]
+                if row_dict.get("product_id") is None and row_dict.get("product_name"):
+                    p_row = local_db.execute(
+                        text("SELECT id FROM products WHERE product_name ILIKE :name LIMIT 1"),
+                        {"name": row_dict["product_name"].strip()[:180]},
+                    ).fetchone()
+                    if p_row:
+                        row_dict["product_id"] = p_row[0]
+            raw_items_payload.append(row_dict)
+
+        def _lookup_local_product(pid: int) -> dict[str, Any] | None:
+            row = local_db.execute(
+                text("SELECT id, product_name, purchase_price, selling_price FROM products WHERE id = :id"),
+                {"id": pid},
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "id": row[0],
+                "product_name": row[1],
+                "purchase_price": row[2],
+                "selling_price": row[3],
+            }
+
+        validated_items = validate_wholesaler_confirm_rows(
+            raw_items_payload,
+            staged_rows=staged_rows,
+            import_id=body.import_id,
+            lookup_product=_lookup_local_product,
+            require_whole_quantity=False,
+            business_type=b_type,
+            allow_mrp_as_selling=True,
+        )
+
         # Create purchase record
-        subtotal = sum(float(i.quantity) * float(i.purchase_price or 0) for i in body.items)
+        subtotal = sum(float(i["quantity"]) * float(i["purchase_price"]) for i in validated_items)
         pur_res = local_db.execute(text("""
             INSERT INTO purchases (
                 supplier_id, invoice_number, purchase_date,
@@ -1456,37 +1580,23 @@ def confirm_wholesaler_into_stock(
         """), {"sid": supplier_id, "inv": inv_num, "sub": round(subtotal, 2)})
         purchase_id = pur_res.fetchone()[0]
 
-        for idx, item in enumerate(body.items):
-            raw_name = item.product_name.strip()
-            qty = float(item.quantity)
-            if qty <= 0:
-                continue
-
-            cost = float(item.purchase_price or 0.0)
-            mrp = float(item.mrp) if item.mrp is not None else round(cost * 1.3, 2)
-            barcode = clean_str_code(item.barcode)
-            serial_no = clean_str_code(item.serial_number)
-            lot_no = item.batch_number or serial_no or f"LOT-{datetime.utcnow().strftime('%Y%m%d%H%M')}-{idx+1}"
+        for idx, item in enumerate(validated_items):
+            raw_name = str(item["product_name"]).strip()[:180]
+            qty = float(item["quantity"])
+            cost = float(item["purchase_price"])
+            mrp = float(item["mrp"]) if item.get("mrp") is not None else None
+            barcode = clean_str_code(item.get("barcode"))
+            serial_no = clean_str_code(item.get("serial_number"))
+            lot_no = (item.get("batch_number") or serial_no or f"LOT-{datetime.utcnow().strftime('%Y%m%d%H%M')}-{idx+1}")[:80]
 
             exp_date_val = None
-            if item.expiry_date:
+            if item.get("expiry_date"):
                 try:
-                    exp_date_val = datetime.strptime(item.expiry_date[:10], "%Y-%m-%d").date()
+                    exp_date_val = datetime.strptime(str(item["expiry_date"])[:10], "%Y-%m-%d").date()
                 except Exception:
                     exp_date_val = None
 
-            prod_id = item.product_id
-
-            # If no product_id given, match by barcode or name
-            if not prod_id and barcode:
-                b_row = local_db.execute(text("SELECT id FROM products WHERE barcode = :bc"), {"bc": barcode}).fetchone()
-                if b_row:
-                    prod_id = b_row[0]
-
-            if not prod_id:
-                p_row = local_db.execute(text("SELECT id FROM products WHERE product_name ILIKE :name"), {"name": raw_name}).fetchone()
-                if p_row:
-                    prod_id = p_row[0]
+            prod_id = item["matched_product_id"]
 
             if prod_id:
                 # Update existing product
@@ -1494,12 +1604,15 @@ def confirm_wholesaler_into_stock(
                     text("SELECT current_stock FROM products WHERE id = :id FOR UPDATE"),
                     {"id": prod_id}
                 ).fetchone()
+                if p_info is None:
+                    raise HTTPException(422, f"Matched product {prod_id} was not found in local catalog.")
                 prev_stock = float(p_info[0] or 0)
                 new_stock = prev_stock + qty
                 local_db.execute(text("""
                     UPDATE products
                     SET current_stock = :new_stock,
                         purchase_price = CASE WHEN :cost > 0 THEN :cost ELSE purchase_price END,
+                        mrp = COALESCE(:mrp, mrp),
                         barcode = COALESCE(:bc, barcode),
                         size = COALESCE(:sz, size),
                         color = COALESCE(:clr, color),
@@ -1508,14 +1621,16 @@ def confirm_wholesaler_into_stock(
                 """), {
                     "new_stock": new_stock,
                     "cost": cost,
+                    "mrp": mrp,
                     "bc": barcode,
-                    "sz": item.size,
-                    "clr": item.color,
+                    "sz": item.get("size"),
+                    "clr": item.get("color"),
                     "id": prod_id
                 })
             else:
-                # Create brand-new product from wholesaler
+                # Create brand-new product from wholesaler with verified cost and selling price
                 sku_cand = f"SKU-{re.sub(r'[^A-Z0-9]', '', raw_name.upper())[:8]}-{uuid.uuid4().hex[:4].upper()}"
+                initial_selling = float(item["selling_price"])
                 new_p = local_db.execute(text("""
                     INSERT INTO products (
                         sku, barcode, product_name, current_stock, reorder_level,
@@ -1531,14 +1646,14 @@ def confirm_wholesaler_into_stock(
                     "bc": barcode or f"BAR-{sku_cand}",
                     "name": raw_name,
                     "stock": qty,
-                    "selling": mrp,
+                    "selling": initial_selling,
                     "cost": cost,
                     "mrp": mrp,
-                    "unit": item.unit or "unit",
-                    "sz": item.size,
-                    "clr": item.color,
-                    "sty": item.style,
-                    "vname": item.variant_name,
+                    "unit": str(item.get("unit") or "unit")[:30],
+                    "sz": item.get("size"),
+                    "clr": item.get("color"),
+                    "sty": item.get("style"),
+                    "vname": item.get("variant_name"),
                     "sid": supplier_id
                 })
                 prod_id = new_p.fetchone()[0]
@@ -1598,7 +1713,7 @@ def confirm_wholesaler_into_stock(
                 "pid": prod_id,
                 "name": raw_name,
                 "qty": qty,
-                "unit": item.unit or "unit",
+                "unit": item.get("unit") or "unit",
                 "price": cost,
                 "mrp": mrp,
                 "tot": round(qty * cost, 2),
@@ -1612,13 +1727,18 @@ def confirm_wholesaler_into_stock(
                 FROM reorder_list
                 WHERE product_id = :pid AND status IN ('pending', 'partially_received', 'ordered')
                 ORDER BY id DESC LIMIT 1
+                FOR UPDATE
             """), {"pid": prod_id}).fetchone()
 
             if rl_match:
-                req_qty = float(rl_match[1] or 0)
-                prev_recv = float(rl_match[2] or 0)
-                cum_recv = prev_recv + qty
-                st = "received" if cum_recv >= req_qty else "partially_received"
+                cum_recv, st = compute_receive_status(
+                    float(rl_match[1] or 0),
+                    float(rl_match[2] or 0),
+                    qty,
+                    product_name=raw_name,
+                    reorder_id=rl_match[0],
+                    allow_over_receive=True,
+                )
                 local_db.execute(text("""
                     UPDATE reorder_list
                     SET received_quantity = :cum, status = :st, updated_at = NOW()
@@ -1628,8 +1748,28 @@ def confirm_wholesaler_into_stock(
             imported_count += 1
             total_qty += qty
 
-        # Store import record with file_hash
-        if body.file_hash:
+        # Update existing staged import or store import record with file_hash
+        if body.import_id is not None:
+            local_db.execute(text("""
+                UPDATE receipt_imports
+                SET supplier_id = :sid,
+                    supplier_name_extracted = :sname,
+                    invoice_number = :inv,
+                    processing_status = 'imported',
+                    subtotal = :sub,
+                    total_amount = :sub,
+                    confirmed_at = NOW(),
+                    confirmed_by = :user
+                WHERE id = :imp_id
+            """), {
+                "sid": supplier_id,
+                "sname": sup_name,
+                "inv": inv_num,
+                "sub": round(subtotal, 2),
+                "user": user.email,
+                "imp_id": body.import_id,
+            })
+        elif body.file_hash:
             local_db.execute(text("""
                 INSERT INTO receipt_imports (
                     file_name, file_hash, uploaded_by, supplier_id, supplier_name_extracted,
@@ -1669,20 +1809,32 @@ def confirm_wholesaler_into_stock(
             })
         })
 
+        if imported_count == 0 and skipped_items:
+            local_db.rollback()
+            raise HTTPException(404, "None of the selected products were found in the local catalog.")
+
         local_db.commit()
 
         return {
             "status": "success",
-            "message": f"Successfully added {imported_count} item(s) ({int(total_qty) if total_qty.is_integer() else total_qty} total units) from supplier into local stock.",
+            "message": (
+                f"Successfully added {imported_count} item(s) ({int(total_qty) if total_qty.is_integer() else total_qty} total units) from supplier into local stock."
+                + (f" Skipped {len(skipped_items)} missing product(s)." if skipped_items else "")
+            ),
             "imported_count": imported_count,
             "total_units": total_qty,
             "invoice_number": inv_num,
-            "purchase_id": purchase_id
+            "purchase_id": purchase_id,
+            "skipped_items": skipped_items,
         }
 
-    except Exception as e:
+    except HTTPException:
         local_db.rollback()
-        raise HTTPException(500, f"Wholesaler stock confirmation failed: {str(e)}")
+        raise
+    except Exception:
+        local_db.rollback()
+        logger.exception("Wholesaler stock confirmation failed")
+        raise HTTPException(500, "Wholesaler stock confirmation failed and was rolled back.")
 
 
 @router.get("/history")
@@ -1691,7 +1843,7 @@ def get_reorder_and_receiving_history(
     status: Optional[str] = Query(None, description="Filter reorder status"),
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
-    user: User = Depends(require_permission("reorder.view")),
+    user: User = Depends(require_permission(REORDER_PERMISSION_VIEW)),
     local_db: Session = Depends(get_local_db)
 ):
     """
@@ -1703,13 +1855,13 @@ def get_reorder_and_receiving_history(
     term_filter = ""
     params: Dict[str, Any] = {"limit": limit, "offset": offset}
     if q and q.strip():
-        term_filter = "AND (p.product_name ILIKE :term OR p.sku ILIKE :term OR p.barcode ILIKE :term)"
-        params["term"] = f"%{q.strip()}%"
+        term_filter = "AND (p.product_name ILIKE :term ESCAPE '\\' OR p.sku ILIKE :term ESCAPE '\\' OR p.barcode ILIKE :term ESCAPE '\\')"
+        params["term"] = f"%{escape_like(q.strip())}%"
 
     status_filter = ""
     if status and status.strip():
         status_filter = "AND rl.status = :status_val"
-        params["status_val"] = status.strip()
+        params["status_val"] = validate_reorder_status(status, error_code=400)
 
     reorder_sql = f"""
         SELECT rl.id, rl.product_id, p.product_name, p.sku, p.barcode,
@@ -1802,46 +1954,73 @@ def get_reorder_and_receiving_history(
 def create_purchase_order_from_reorder(
     request: Request,
     body: CreatePOFromReorderInput,
-    user: User = Depends(require_permission("orders.create")),
+    user: User = Depends(require_permission(ORDER_PERMISSION_CREATE)),
     local_db: Session = Depends(get_local_db)
 ):
-    """Generate an official Purchase Order from selected reorder items and mark status as ordered."""
+    """Generate a draft Purchase Order from selected reorder items with strict supplier validation."""
     if not body.reorder_item_ids:
         raise HTTPException(400, "Please select at least one reorder item.")
 
     items = local_db.execute(text("""
         SELECT rl.id, rl.product_id, p.product_name,
                GREATEST(rl.selected_quantity - COALESCE(rl.received_quantity, 0), 0) as remaining_qty,
-               p.purchase_price
+               p.purchase_price, rl.supplier_id
         FROM reorder_list rl
         JOIN products p ON rl.product_id = p.id
-        WHERE rl.id = ANY(:ids)
-    """), {"ids": body.reorder_item_ids}).fetchall()
+        WHERE rl.id = ANY(:ids) AND rl.status = ANY(:open_statuses)
+        FOR UPDATE OF rl
+    """), {
+        "ids": body.reorder_item_ids,
+        "open_statuses": list(OPEN_BASKET_STATUSES),
+    }).fetchall()
 
     if not items:
-        raise HTTPException(404, "No matching reorder items found.")
+        raise HTTPException(404, "No matching pending reorder items found.")
+
+    item_dicts = [
+        {
+            "id": i[0],
+            "product_id": i[1],
+            "product_name": i[2],
+            "remaining_qty": float(i[3] or 0),
+            "purchase_price": float(i[4] or 0),
+            "supplier_id": i[5],
+        }
+        for i in items
+    ]
+    # Strictly reject items assigned to another supplier instead of reassigning them to body.supplier_id.
+    grouped = group_items_by_supplier(
+        item_dicts,
+        fallback_supplier_id=body.supplier_id,
+        strict_supplier_id=body.supplier_id,
+        allow_unassigned_fallback=True,
+    )
+    selected_items = [row for row in grouped.get(str(body.supplier_id), []) if row["remaining_qty"] > 0]
+    if not selected_items:
+        raise HTTPException(422, "Selected reorder items have no remaining quantities.")
 
     po_number = f"PO-{datetime.utcnow().strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
-    total_amount = sum(float(i[3] or 0) * float(i[4] or 0) for i in items)
+    total_amount = sum(i["remaining_qty"] * i["purchase_price"] for i in selected_items)
 
     po_res = local_db.execute(text("""
         INSERT INTO purchase_orders (
             po_number, supplier_id, status, total_amount, expected_delivery, created_by
         ) VALUES (
-            :po_num, :sid, 'draft', :tot, :exp, :user
+            :po_num, :sid, :status, :tot, :exp, :user
         ) RETURNING id
     """), {
         "po_num": po_number,
         "sid": body.supplier_id,
+        "status": REORDER_STATUS_DRAFT,
         "tot": round(total_amount, 2),
-        "exp": body.expected_delivery if body.expected_delivery else (date.today() + timedelta(days=5)).isoformat(),
+        "exp": body.expected_delivery if body.expected_delivery else (date.today() + timedelta(days=DEFAULT_PO_DELIVERY_DAYS)).isoformat(),
         "user": user.email,
     })
     po_id = po_res.fetchone()[0]
 
-    for item in items:
-        rl_id, prod_id, prod_name, qty, cost = item
-        line_total = float(qty) * float(cost)
+    for item in selected_items:
+        qty = item["remaining_qty"]
+        cost = item["purchase_price"]
         local_db.execute(text("""
             INSERT INTO purchase_order_items (
                 purchase_order_id, product_id, product_name, quantity, unit_price, line_total
@@ -1850,18 +2029,19 @@ def create_purchase_order_from_reorder(
             )
         """), {
             "po_id": po_id,
-            "pid": prod_id,
-            "name": prod_name,
+            "pid": item["product_id"],
+            "name": item["product_name"],
             "qty": qty,
             "cost": cost,
-            "tot": round(line_total, 2)
+            "tot": round(qty * cost, 2)
         })
 
+    ordered_ids = [item["id"] for item in selected_items]
     local_db.execute(text("""
         UPDATE reorder_list
-        SET status = 'ordered', updated_at = NOW()
+        SET status = 'ordered', supplier_id = COALESCE(supplier_id, :sid), updated_at = NOW()
         WHERE id = ANY(:ids)
-    """), {"ids": body.reorder_item_ids})
+    """), {"ids": ordered_ids, "sid": body.supplier_id})
 
     local_db.commit()
 
@@ -1870,7 +2050,7 @@ def create_purchase_order_from_reorder(
         "purchase_order_id": po_id,
         "po_number": po_number,
         "total_amount": round(total_amount, 2),
-        "items_count": len(items)
+        "items_count": len(selected_items)
     }
 
 
@@ -1879,7 +2059,7 @@ def create_purchase_order_from_reorder(
 def reorder_from_previous_purchase(
     request: Request,
     purchase_id: int,
-    user: User = Depends(require_permission("orders.create")),
+    user: User = Depends(require_permission(ORDER_PERMISSION_CREATE)),
     local_db: Session = Depends(get_local_db)
 ):
     """Auto-populates a new draft purchase order from a previous purchase history record."""
@@ -1899,25 +2079,30 @@ def reorder_from_previous_purchase(
     if not items:
         raise HTTPException(400, "Purchase record has no items to reorder.")
 
+    valid_lines = [i for i in items if float(i[2] or 0) > 0]
+    if not valid_lines:
+        raise HTTPException(400, "Purchase record has no valid item quantities to reorder.")
+
     po_number = f"PO-RE-{datetime.utcnow().strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
-    total_amount = sum(float(i[2] or 0) * float(i[3] or 0) for i in items)
+    total_amount = sum(float(i[2] or 0) * float(i[3] or 0) for i in valid_lines)
 
     po_res = local_db.execute(text("""
         INSERT INTO purchase_orders (
             po_number, supplier_id, status, total_amount, expected_delivery, created_by
         ) VALUES (
-            :po_num, :sid, 'draft', :tot, :exp, :user
+            :po_num, :sid, :status, :tot, :exp, :user
         ) RETURNING id
     """), {
         "po_num": po_number,
         "sid": pur[1],
+        "status": REORDER_STATUS_DRAFT,
         "tot": round(total_amount, 2),
-        "exp": (date.today() + timedelta(days=4)).isoformat(),
+        "exp": (date.today() + timedelta(days=PREVIOUS_PO_DELIVERY_DAYS)).isoformat(),
         "user": user.email
     })
     po_id = po_res.fetchone()[0]
 
-    for item in items:
+    for item in valid_lines:
         pid, pname, qty, price = item
         local_db.execute(text("""
             INSERT INTO purchase_order_items (
@@ -1941,7 +2126,7 @@ def reorder_from_previous_purchase(
         "purchase_order_id": po_id,
         "po_number": po_number,
         "total_amount": round(total_amount, 2),
-        "items_count": len(items)
+        "items_count": len(valid_lines)
     }
 
 

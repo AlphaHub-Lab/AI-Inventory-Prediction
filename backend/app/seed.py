@@ -1,14 +1,18 @@
 """Deterministic development & demo data. Run with: python -m app.seed"""
 from datetime import date, timedelta
 from decimal import Decimal
+import logging
 import random
 from sqlalchemy.orm import Session
+from .config import is_production_env
 from .db import Base, SessionLocal, engine
 from .models import Business, Category, DatabaseRegistry, KnowledgeChunk, KnowledgeDocument, Product, Role, Sale, Supplier, User
 from .security import hash_password
 from .services.forecasting import forecast_product
 from .services.inventory_movements import record_inventory_movement
 from .services.operations import refresh_operational_insights
+
+logger = logging.getLogger("seed")
 
 CATEGORIES = ["Dairy", "Grains", "Beverages", "Produce", "Bakery", "Snacks"]
 SUPPLIERS = [
@@ -42,6 +46,8 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
     Seed or verify deterministic demo workspace, products, suppliers, categories,
     and 1 year of daily historical sales data. Safe to run repeatedly.
     """
+    if is_production_env():
+        raise RuntimeError("Refusing to seed demo data in production environment.")
     randomizer = random.Random(20260907)
     db.info["super_admin"] = True
     from .database_manager import is_single_database_mode, provision_new_business_database
@@ -116,6 +122,10 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
                 db.add(UserPermission(user_id=staff_user.id, permission=p))
         db.flush()
 
+    # Drop super_admin once global identities exist so demo tenant data writes stay strictly scoped.
+    db.info.pop("super_admin", None)
+    db.info["business_id"] = business.id
+
     # 4. Ensure demo categories exist
     categories = {}
     for cat_name in CATEGORIES:
@@ -178,15 +188,17 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
             )
 
     # 8. Seed exactly reproducible daily sales history across 365 days
+    category_names_by_id = {cat.id: cat.name for cat in categories.values()}
     history_start = today - timedelta(days=364)
     sales = []
     for product_index, product in enumerate(product_rows):
         base = 2 + (product_index % 9)
+        is_seasonal_category = category_names_by_id.get(product.category_id) in ("Beverages", "Snacks")
         for day_offset in range(365):
             sale_date = history_start + timedelta(days=day_offset)
             promo = sale_date.day in (5, 20) and product_index % 3 == 0
             holiday = sale_date.month == 12 and sale_date.day in (24, 25, 31)
-            season = 1.2 if sale_date.month in (11, 12) and product.category_id in (3, 6) else 1.0
+            season = 1.2 if sale_date.month in (11, 12) and is_seasonal_category else 1.0
             weekend = 1.12 if sale_date.weekday() >= 5 else .94
             trend = 1 + day_offset / 3650
             quantity = max(1, int(round((base + randomizer.uniform(-1.4, 1.4) + (2 if promo else 0) + (1 if holiday else 0)) * weekend * season * trend)))
@@ -214,12 +226,14 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
     for product in product_rows:
         try:
             forecast_product(db, product, 30)
-        except Exception:
-            pass
+        except Exception as exc:
+            db.rollback()
+            logger.warning("Baseline forecast failed for seeded product %s: %s", product.sku, exc)
     try:
         refresh_operational_insights(db)
-    except Exception:
-        pass
+    except Exception as exc:
+        db.rollback()
+        logger.warning("Operational insights refresh failed after seeding: %s", exc)
 
     return {
         "ok": True,
@@ -232,6 +246,8 @@ def seed_demo_data(db: Session, force: bool = False) -> dict:
 
 
 def seed() -> None:
+    if is_production_env():
+        raise RuntimeError("Refusing to seed demo data in production environment.")
     from .schema_migration import ensure_schema_compatibility
     ensure_schema_compatibility(engine)
     db = SessionLocal()

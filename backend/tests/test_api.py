@@ -103,7 +103,7 @@ def test_dashboard_and_live_chat_tools(api_client):
     dashboard = api_client.get("/api/dashboard", headers=headers)
     assert dashboard.status_code == 200
     assert dashboard.json()["kpis"]["total_products"] >= 30
-    chat = api_client.post("/api/chat", headers=headers, json={"message": "Which products are below their reorder point?"})
+    chat = api_client.post("/api/chat", headers=headers, json={"message": "Which products are below their reorder point?", "business_id": "api-test-business"})
     assert chat.status_code == 200
     assert chat.json()["intent"] == "low_stock"
     assert chat.json()["tool_data"]["products"]
@@ -115,7 +115,7 @@ def test_forecast_and_reorder_explanation(api_client):
     forecasts = api_client.get(f"/api/forecasts?product_id={product['id']}&horizon_days=7", headers=headers)
     assert forecasts.status_code == 200
     assert len(forecasts.json()) == 7
-    reply = api_client.post("/api/chat", headers=headers, json={"message": f"How much {product['name']} should I order next week?"})
+    reply = api_client.post("/api/chat", headers=headers, json={"message": f"How much {product['name']} should I order next week?", "business_id": "api-test-business"})
     assert reply.status_code == 200
     assert reply.json()["intent"] == "reorder"
     assert "safety stock" in reply.json()["response"]

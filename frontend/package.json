@@ -1,7 +1,6 @@
 {
   "name": "inventory-intelligence-web",
   "private": true,
-  "packageManager": "pnpm@10.34.6",
   "version": "1.0.0",
   "type": "module",
   "scripts": {
@@ -13,9 +12,6 @@
     "test:e2e:install": "node scripts/playwright.mjs install chromium"
   },
   "dependencies": {
-    "@supabase/ssr": "^0.12.7",
-    "@supabase/supabase-js": "^2.117.2",
-    "@vitejs/plugin-react": "^4.3.4",
     "lucide-react": "^0.468.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
@@ -28,6 +24,7 @@
     "@testing-library/react": "^16.1.0",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
     "jsdom": "^25.0.1",
     "postcss": "^8.5.1",
     "tailwindcss": "^4.3.3",

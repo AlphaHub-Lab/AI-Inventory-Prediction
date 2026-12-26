@@ -8,8 +8,6 @@ import os
 import re
 import sys
 
-from sqlalchemy import text
-
 from .db import SessionLocal
 from .models import User
 from .security import hash_password
@@ -29,8 +27,8 @@ def bootstrap_admin() -> str:
 
     db = SessionLocal()
     try:
-        if db.get_bind().dialect.name == "postgresql":
-            db.execute(text("SELECT set_config('app.super_admin', 'true', true)"))
+        db.info["super_admin"] = True
+        db.info["auth_email"] = email
 
         account = db.query(User).filter(User.email == email).first()
         if account:
