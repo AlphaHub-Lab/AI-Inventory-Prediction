@@ -1,8 +1,14 @@
-# Multi-Store Inventory Database — Supabase PostgreSQL
+# [ARCHIVED — LEGACY REFERENCE] Multi-Store Inventory Database Schema-per-Type Design
 
-> **Architecture notice:** This document describes the original schema-per-type layout inside one `postgres` database. The current physical database layout and live provisioning status are documented in [PHYSICAL_DATABASES.md](PHYSICAL_DATABASES.md). Do not run this document's legacy SQL setup steps to provision the physical `admin_db`, `master_*`, or per-business local databases.
+> **WARNING — DO NOT USE FOR CURRENT DEPLOYMENTS:** Everything below describes the **retired** schema-per-type layout (`grocery_master`, `medical_local`, `food_master`, `stationery_local`, `public.stores`) and legacy SQL scripts (`database/migrations/*.sql`).
+>
+> **For the current live architecture and setup, read:**
+> - [PHYSICAL_DATABASES.md](PHYSICAL_DATABASES.md) — canonical shared `postgres` (`public` schema, UUID `business_id`, forced RLS) + 5 read-only `master_*` catalog databases.
+> - [0001_baseline_schema.py](../backend/migrations/versions/0001_baseline_schema.py) & [0002_align_live_parity.py](../backend/migrations/versions/0002_align_live_parity.py) — the canonical Alembic migrations.
+> - [verify_baseline_parity.sql](verify_baseline_parity.sql) — read-only live parity verification.
+> - [cleanup_legacy_dbs.sql](cleanup_legacy_dbs.sql) — backup-first manual retirement runbook for legacy databases and schemas.
 
-> Production-grade database architecture for a multi-store inventory and business management platform
+> Production-grade database architecture for a multi-store inventory and business management platform *(historical reference only)*
 > supporting **Grocery**, **Medical**, **Food**, and **Stationery** stores.
 
 ---

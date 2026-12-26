@@ -15,8 +15,11 @@ RUN apt-get update \
         && rm -rf /var/lib/apt/lists/* \
         && pip install --no-cache-dir "pandas>=2.2.3" "numpy>=2.0.0" "scikit-learn>=1.6.0" "xgboost>=2.1.0" "joblib>=1.3.0"; \
     fi \
-    && useradd --create-home --uid 10001 appuser
+    && useradd --create-home --uid 10001 appuser \
+    && mkdir -p /app/model-artifacts \
+    && chown -R appuser:appuser /app/model-artifacts
 COPY --chown=appuser:appuser . .
 USER appuser
 ENV PYTHONPATH=/app
+ENV STOCKWISE_MODEL_DIR=/app/model-artifacts
 CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000}"]

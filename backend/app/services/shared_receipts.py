@@ -1,5 +1,5 @@
 """Tenant-scoped receipt staging and confirmation for the shared application schema."""
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from difflib import SequenceMatcher
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import math
@@ -440,7 +440,7 @@ def confirm_shared_receipt(
         receipt.invoice_number = invoice_number
         receipt.invoice_date = invoice_date
         receipt.processing_status = "imported"
-        receipt.confirmed_at = datetime.utcnow()
+        receipt.confirmed_at = datetime.now(timezone.utc).replace(tzinfo=None)
         receipt.confirmed_by = _trunc(user_email, 255)
         receipt.subtotal = subtotal
         receipt.gst_amount = gst_total

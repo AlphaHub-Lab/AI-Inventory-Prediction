@@ -31,3 +31,39 @@ services:
       # Must be set to explicit https:// frontend origin(s), comma-separated.
       - key: CORS_ORIGINS
         sync: false
+
+  # Daily forecast generation & retrospective accuracy monitoring (2:00 AM Asia/Kolkata = 20:30 UTC).
+  # Uses the same Docker image and shared PostgreSQL database. Configure DATABASE_URL with the
+  # restricted runtime role (or SCHEDULER_DATABASE_URL if using a dedicated role).
+  - type: cron
+    name: stockwise-forecast-scheduler
+    runtime: docker
+    schedule: "30 20 * * *"
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    dockerCommand: python -m app.jobs.scheduled_forecasts --once
+    # Optional XGBoost runtime (requires matching validated artifact in STOCKWISE_MODEL_DIR):
+    # dockerBuildArgs:
+    #   INSTALL_ML_DEPS: "true"
+    envVars:
+      - key: ENVIRONMENT
+        value: production
+      - key: DATABASE_TOPOLOGY
+        value: shared
+      - key: RUNTIME_DB_ROLE
+        value: stockwise_app
+      - key: FORECAST_ENGINE
+        value: auto
+      - key: FORECAST_HORIZON_DAYS
+        value: "14"
+      - key: FORECAST_SCHEDULE_TIMEZONE
+        value: Asia/Kolkata
+      - key: FORECAST_MONITOR_MIN_SAMPLES
+        value: "20"
+      - key: FORECAST_MONITOR_MAX_WAPE_PCT
+        value: "80"
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false

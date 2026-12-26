@@ -20,10 +20,15 @@ Netlify deploys the Vite frontend from `frontend/`. The FastAPI backend runs in 
 
 ### API connectivity: Same-site Netlify proxy vs direct CORS
 
-1. **Same-site Netlify proxy (recommended):** `netlify.toml` proxies `/api/*` and `/health` to `https://stockwise-api-4xni.onrender.com/...` with `status = 200` and `force = true` **before** the SPA `/* -> /index.html` fallback. Set `VITE_API_URL` to an empty string (`""`) in Netlify build environment variables so browser requests remain same-origin and authentication cookies behave as first-party `SameSite=Lax` cookies (avoiding third-party cookie blocking in modern browsers). Keep `CORS_ORIGINS` on Render set to the exact Netlify HTTPS origin so CSRF origin checks continue to pass.
-2. **Direct cross-origin CORS mode:** Set `VITE_API_URL` to `https://<render-service>.onrender.com` (without a trailing slash) and trigger a Netlify rebuild. The browser calls Render directly and relies on explicit `CORS_ORIGINS` and cross-site cookie settings. `vercel.json` is not used by Netlify.
+1. **Same-site Netlify proxy (first-party cookies — best with always-on Render):** `netlify.toml` proxies `/api/*` and `/health` to `https://stockwise-api-4xni.onrender.com/...` with `status = 200` and `force = true` **before** the SPA `/* -> /index.html` fallback. Set `VITE_API_URL` to an empty string (`""`) in Netlify build environment variables so browser requests remain same-origin and authentication cookies behave as first-party `SameSite=Lax` cookies (avoiding third-party cookie blocking in modern browsers). Keep `CORS_ORIGINS` on Render set to the exact Netlify HTTPS origin so CSRF origin checks continue to pass.
+   - **Important `504` timeout trade-off on Render `free`:** Netlify Edge proxies time out around **26–28 seconds**, whereas a sleeping Render `free` container often takes **38–55 seconds** to cold-start. On Render `free`, the very first proxied request after idle can return HTTP **`504`**. `frontend/src/lib/api.ts` automatically retries idempotent `GET`/`HEAD` requests once on `502`/`504`, but upgrading Render to `plan: starter` (always-on) removes cold-start `504`s entirely.
+2. **Direct cross-origin CORS mode (avoids Netlify's ~28 s proxy timeout on Render `free`):** Set `VITE_API_URL` to `https://<render-service>.onrender.com` (without a trailing slash) and trigger a Netlify rebuild. The browser calls Render directly with a `65 s` client timeout and relies on `ENVIRONMENT=production`, explicit `CORS_ORIGINS`, and `SameSite=None; Secure` cookies. `vercel.json` is not used by Netlify.
 
 After Render deploys, verify `https://<render-service>.onrender.com/health` (and `https://<your-site>.netlify.app/health` when using the proxy).
+
+### Scheduled forecast job on Render
+
+`render.yaml` defines a separate **`stockwise-forecast-scheduler`** `type: cron` service running `python -m app.jobs.scheduled_forecasts --once` daily at `30 20 * * *` UTC (`02:00 Asia/Kolkata`). Configure its `DATABASE_URL` with the restricted runtime role (and confirm `ENVIRONMENT=production`, `DATABASE_TOPOLOGY=shared`, and `FORECAST_ENGINE=auto`). If the API container runs without `INSTALL_ML_DEPS=true` or without a validated artifact at `STOCKWISE_MODEL_DIR=/app/model-artifacts`, the scheduler runs cleanly with `seasonal_baseline` and logs accurate monitoring output.
 
 ## Forecasting runtime, optional ML deps, and external ML workers
 
@@ -43,14 +48,17 @@ Token signing and password verification use **`PyJWT[crypto]`** and direct **`bc
 - Password hashing and verification enforce bcrypt's 72-byte UTF-8 maximum explicitly.
 - Existing `$2a$`/`$2b$`/`$2y$` bcrypt hashes remain compatible without forced password resets.
 
-## Alembic frozen baseline and legacy database cleanup
+## Alembic frozen baseline, live parity alignment, and legacy database cleanup
 
-- **Frozen baseline stamp (existing `0014` databases):** Existing deployments that were already migrated through revision `0014` should stamp the consolidated baseline revision before running further migrations:
+- **Verify live parity first (read-only):** Run `database/verify_baseline_parity.sql` against `postgres` using `MIGRATION_DATABASE_URL` (after taking a backup).
+- **Align & stamp existing `0014` databases:**
   ```powershell
   Set-Location backend
-  alembic stamp 0001_baseline_schema
+  # Test on a staging copy first!
+  alembic stamp --purge 0001_baseline_schema
+  alembic upgrade head   # runs 0002_align_live_parity (UUID business_id, NOT NULLs, CHECKs, split users RLS)
   ```
-- **Legacy database cleanup:** The script to drop retired per-business/legacy databases is located at `database/cleanup_legacy_dbs.sql`. **Always take and verify a full database backup before running it.**
+- **Legacy database cleanup:** The script to archive and drop retired per-business/legacy databases is located at `database/cleanup_legacy_dbs.sql`. It is **manual-only** with all destructive statements commented out and pre-drop dependency checks included. **Always take and verify a full database backup before running it.**
 
 ## Retraining and model tracking
 

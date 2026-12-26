@@ -73,6 +73,34 @@ SELECT id, database_name, database_type, business_type, business_id, status
 FROM public.database_registry
 ORDER BY database_type, database_name;
 
+-- Check for views/rules in `public` that depend on legacy schemas or `catalog`:
+SELECT DISTINCT
+    dependent_ns.nspname AS dependent_schema,
+    dependent_view.relname AS dependent_view,
+    source_ns.nspname AS referenced_schema,
+    source_table.relname AS referenced_object
+FROM pg_depend d
+JOIN pg_rewrite rw ON rw.oid = d.objid
+JOIN pg_class dependent_view ON dependent_view.oid = rw.ev_class
+JOIN pg_namespace dependent_ns ON dependent_ns.oid = dependent_view.relnamespace
+JOIN pg_class source_table ON source_table.oid = d.refobjid
+JOIN pg_namespace source_ns ON source_ns.oid = source_table.relnamespace
+WHERE source_ns.nspname IN (
+    'grocery_local', 'grocery_master',
+    'medical_local', 'medical_master',
+    'food_local', 'food_master',
+    'stationery_local', 'stationery_master',
+    'catalog'
+)
+  AND dependent_ns.nspname = 'public'
+ORDER BY 1, 2, 3, 4;
+
+-- Check for foreign tables / FDWs pointing at legacy databases:
+SELECT srvname, fdwname
+FROM pg_foreign_server s
+JOIN pg_foreign_data_wrapper w ON w.oid = s.srvfdw
+ORDER BY srvname;
+
 -- ----------------------------------------------------------------------------
 -- STEP 2: Archive backups BEFORE dropping anything (run in shell, not psql)
 -- ----------------------------------------------------------------------------

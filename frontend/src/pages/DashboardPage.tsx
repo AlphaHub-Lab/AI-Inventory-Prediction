@@ -24,6 +24,22 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState('')
   const requestSeqRef = useRef(0)
+  const categorySeqRef = useRef(0)
+
+  const loadCategories = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++categorySeqRef.current
+    setCategoryError('')
+    try {
+      const rows = await api<Category[]>('/api/categories', { signal })
+      if (seq === categorySeqRef.current && !signal?.aborted) {
+        setCategories(rows)
+        setCategoryError('')
+      }
+    } catch (e) {
+      if (signal?.aborted || seq !== categorySeqRef.current) return
+      setCategoryError(e instanceof Error ? e.message : 'Could not load categories.')
+    }
+  }, [])
 
   const loadData = useCallback(async (days: number, catId: string, signal?: AbortSignal) => {
     const seq = ++requestSeqRef.current
@@ -56,19 +72,9 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
 
   useEffect(() => {
     const controller = new AbortController()
-    api<Category[]>('/api/categories', { signal: controller.signal })
-      .then(rows => {
-        if (!controller.signal.aborted) {
-          setCategories(rows)
-          setCategoryError('')
-        }
-      })
-      .catch(e => {
-        if (controller.signal.aborted) return
-        setCategoryError(e instanceof Error ? e.message : 'Could not load categories.')
-      })
+    void loadCategories(controller.signal)
     return () => controller.abort()
-  }, [])
+  }, [loadCategories])
 
   useEffect(() => {
     const controller = new AbortController()
@@ -200,9 +206,12 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
           </div>
         </div>
         {categoryError && (
-          <p role="alert" style={{ margin: '0.5rem 0 0', fontSize: 12, color: '#b42318' }}>
-            Categories could not be loaded: {categoryError}
-          </p>
+          <div role="alert" style={{ margin: '0.5rem 0 0', fontSize: 12, color: '#b42318', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
+            <span>Categories could not be loaded: {categoryError}</span>
+            <button type="button" className="secondary-button" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => void loadCategories()}>
+              Retry categories
+            </button>
+          </div>
         )}
       </section>
 

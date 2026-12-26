@@ -35,14 +35,16 @@ The former `0001..0015` Alembic chain has been replaced with a single frozen bas
 - **Fresh database (PostgreSQL or SQLite):**
   ```bash
   cd backend
-  alembic upgrade head
+  alembic upgrade head   # applies 0001_baseline_schema -> 0002_align_live_parity
   ```
-- **Existing live `postgres` database (already migrated through `0014`/`0015`):**
-  Verify schema parity first, then stamp the frozen baseline without re-running table creation DDL:
-  ```bash
-  cd backend
-  alembic stamp 0001_baseline_schema
-  ```
+- **Existing live `postgres` database (already migrated through `0014`):**
+  1. Run read-only checks in [verify_baseline_parity.sql](verify_baseline_parity.sql) and take a verified backup.
+  2. Stamp the baseline and run the idempotent parity alignment migration (`0002_align_live_parity` converts `database_registry.business_id` from `integer` to `uuid` when all rows are `NULL`, restores missing `NOT NULL` constraints after checking zero `NULL` rows, adds the 5 missing `CHECK` constraints, and splits `public.users` RLS into `SELECT` vs write policies):
+     ```bash
+     cd backend
+     alembic stamp 0001_baseline_schema
+     alembic upgrade head
+     ```
   Always execute Alembic CLI commands with `MIGRATION_DATABASE_URL` (owner/admin connection), never with the restricted runtime role.
 
 ## Runtime Schema Compatibility & Retired Tooling

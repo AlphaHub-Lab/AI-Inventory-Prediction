@@ -1,15 +1,81 @@
 const API_ROOT = (import.meta.env.VITE_API_URL || '').replace(/\/+$/, '')
 // Render's free web service can need close to a minute to wake after inactivity.
 const API_TIMEOUT_MS = 65_000
+const RETRY_DELAY_MS = 1_500
 let desktopApiRoot: Promise<string> | undefined
+let warnedRelativeApiRoot = false
 
 export type ApiError = Error & { status?: number }
 
 function apiRoot(): Promise<string> {
   if (API_ROOT) return Promise.resolve(API_ROOT)
-  if (!window.stockwiseDesktop) return Promise.resolve('')
+  if (!window.stockwiseDesktop) {
+    if (
+      !warnedRelativeApiRoot &&
+      typeof window !== 'undefined' &&
+      !['localhost', '127.0.0.1'].includes(window.location.hostname) &&
+      import.meta.env.PROD
+    ) {
+      warnedRelativeApiRoot = true
+      console.info(
+        'Stockwise API: VITE_API_URL is empty; using relative paths. Confirm your host proxies /api/* and /health to the backend.'
+      )
+    }
+    return Promise.resolve('')
+  }
   desktopApiRoot ??= window.stockwiseDesktop.getApiBaseUrl().then(url => url.replace(/\/+$/, ''))
   return desktopApiRoot
+}
+
+function waitWithSignal(ms: number, signal?: AbortSignal | null): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new DOMException('Aborted', 'AbortError'))
+      return
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'))
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function isIdempotentMethod(method?: string): boolean {
+  const normalized = (method || 'GET').toUpperCase()
+  return normalized === 'GET' || normalized === 'HEAD'
+}
+
+export function fallbackMessageForStatus(status: number, cleanPath: string): string {
+  switch (status) {
+    case 400:
+    case 422:
+      return 'The request could not be processed. Please check your input and try again.'
+    case 401:
+      return cleanPath === '/api/auth/login'
+        ? 'Incorrect email or password.'
+        : 'Your session has expired. Please sign in again.'
+    case 403:
+      return 'You do not have permission to perform this action.'
+    case 404:
+      return 'The requested resource was not found.'
+    case 429:
+      return 'Too many requests. Wait a minute, then try again.'
+    case 502:
+      return 'The gateway could not reach the backend service. Please try again in a moment.'
+    case 503:
+      return 'Service or database is temporarily unavailable. Please retry momentarily.'
+    case 504:
+      return 'The backend took too long to wake up or respond. Please try again in a moment.'
+    case 500:
+      return 'An unexpected server error occurred. Please try again in a moment.'
+    default:
+      return `The request failed (${status}). Please try again.`
+  }
 }
 
 let inMemoryToken: string | null = null
@@ -135,10 +201,15 @@ async function refreshAccessToken(): Promise<string | null | false> {
 }
 
 export async function apiResponse(path: string, init: RequestInit = {}): Promise<Response> {
+  const genAtStart = sessionGeneration
   let response = await send(path, init)
+  if ((response.status === 502 || response.status === 504) && isIdempotentMethod(init.method)) {
+    await waitWithSignal(RETRY_DELAY_MS, init.signal)
+    response = await send(path, init)
+  }
   const cleanPath = path.split('?')[0].replace(/\/+$/, '')
   const authRoute = ['/api/auth/login', '/api/auth/refresh', '/api/auth/logout'].includes(cleanPath)
-  if (response.status === 401 && !authRoute) {
+  if (response.status === 401 && !authRoute && genAtStart === sessionGeneration) {
     const genBeforeRefresh = sessionGeneration
     const refreshedToken = await refreshAccessToken()
     if (typeof refreshedToken === 'string' && genBeforeRefresh + 1 === sessionGeneration && inMemoryToken === refreshedToken) {
@@ -167,16 +238,7 @@ export async function apiResponse(path: string, init: RequestInit = {}): Promise
       }
     }
 
-    const fallback =
-      response.status === 429
-        ? 'Too many requests. Wait a minute, then try again.'
-        : response.status === 401
-        ? cleanPath === '/api/auth/login'
-          ? 'Incorrect email or password.'
-          : 'Your session has expired. Please sign in again.'
-        : response.status === 500 || response.status === 503
-        ? 'The server encountered an error. Please try again in a moment.'
-        : `The request failed (${response.status}). Please try again.`
+    const fallback = fallbackMessageForStatus(response.status, cleanPath)
 
     const err = new Error(message || fallback) as ApiError
     err.status = response.status

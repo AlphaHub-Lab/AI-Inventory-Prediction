@@ -8,6 +8,7 @@ from alembic.config import Config
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.exceptions import HTTPException as StarletteHTTPException
 from sqlalchemy import text
 from slowapi.errors import RateLimitExceeded
 from .config import get_settings, is_production_env
@@ -149,8 +150,9 @@ async def csrf_and_security_headers_middleware(request: Request, call_next):
     return response
 
 
+@app.exception_handler(StarletteHTTPException)
 @app.exception_handler(HTTPException)
-async def http_error(_: Request, exc: HTTPException):
+async def http_error(_: Request, exc: StarletteHTTPException):
     return JSONResponse(
         status_code=exc.status_code,
         content={"error": {"message": str(exc.detail), "status": exc.status_code}}
