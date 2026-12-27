@@ -10,31 +10,19 @@ Compose runs PostgreSQL, the API, the frontend, and a separate daily forecast sc
 
 The API runtime uses `DATABASE_URL` with a non-superuser `NOBYPASSRLS` role. For Supabase's shared pooler, the username format is `<role>.<project-ref>`. The scheduler uses `SCHEDULER_DATABASE_URL` when set. Explicit Alembic commands can use `MIGRATION_DATABASE_URL` with an owner/admin connection; do not expose that variable to the runtime deployment. The scheduler sets its service context to enumerate active businesses, then applies each business ID to its forecast session.
 
-## Netlify frontend with hosted FastAPI backend (Docker on Render)
+## AWS Amplify and Elastic Beanstalk
 
-Netlify deploys the Vite frontend from `frontend/`. The FastAPI backend runs in Docker on Render (`render.yaml`, `runtime: docker`, `rootDir: backend`, `dockerfilePath: ./Dockerfile`, `dockerContext: .`).
+Amplify builds the Vite frontend from `frontend/` using the repository's `amplify.yml`. The frontend reads `VITE_API_URL` at build time. Redeploy the production branch after changing this value.
 
-- **OCR support baked into Docker:** `backend/Dockerfile` installs `tesseract-ocr` with English, Hindi, and Marathi language packs (`tesseract-ocr-eng`, `tesseract-ocr-hin`, `tesseract-ocr-mar`) so receipt scanning works on Render without manual OS setup.
-- **Cold-start and plan note:** The initial `plan: free` setting in `render.yaml` is for validation only and sleeps after 15 minutes without traffic (~60 second cold start on the first request). Upgrade to `plan: starter` (always-on) for production and uncomment `preDeployCommand: alembic upgrade head` (paid plans only; requires a privileged migration connection, or run migrations explicitly from a trusted shell).
-- **Required Render environment variables:** Provide `DATABASE_URL` using the restricted `stockwise_app` runtime database role and `CORS_ORIGINS` using the exact Netlify site origin(s) (for example, `https://your-site.netlify.app`). `ENVIRONMENT=production`, `DATABASE_TOPOLOGY=shared`, `RUNTIME_DB_ROLE=stockwise_app`, and `FORECAST_ENGINE=auto` are declared in `render.yaml`. Render generates `SECRET_KEY`. Do not add `MIGRATION_DATABASE_URL` to the runtime service.
+Elastic Beanstalk runs the FastAPI backend using `backend/Dockerfile`. The backend's `/health` endpoint checks database connectivity. Verify the deployed API endpoint and database health before pointing the frontend at it.
 
-### API connectivity: Same-site Netlify proxy vs direct CORS
-
-1. **Same-site Netlify proxy (first-party cookies — best with always-on Render):** `netlify.toml` proxies `/api/*` and `/health` to `https://stockwise-api-4xni.onrender.com/...` with `status = 200` and `force = true` **before** the SPA `/* -> /index.html` fallback. Set `VITE_API_URL` to an empty string (`""`) in Netlify build environment variables so browser requests remain same-origin and authentication cookies behave as first-party `SameSite=Lax` cookies (avoiding third-party cookie blocking in modern browsers). Keep `CORS_ORIGINS` on Render set to the exact Netlify HTTPS origin so CSRF origin checks continue to pass.
-   - **Important `504` timeout trade-off on Render `free`:** Netlify Edge proxies time out around **26–28 seconds**, whereas a sleeping Render `free` container often takes **38–55 seconds** to cold-start. On Render `free`, the very first proxied request after idle can return HTTP **`504`**. `frontend/src/lib/api.ts` automatically retries idempotent `GET`/`HEAD` requests once on `502`/`504`, but upgrading Render to `plan: starter` (always-on) removes cold-start `504`s entirely.
-2. **Direct cross-origin CORS mode (avoids Netlify's ~28 s proxy timeout on Render `free`):** Set `VITE_API_URL` to `https://<render-service>.onrender.com` (without a trailing slash) and trigger a Netlify rebuild. The browser calls Render directly with a `65 s` client timeout and relies on `ENVIRONMENT=production`, explicit `CORS_ORIGINS`, and `SameSite=None; Secure` cookies. `vercel.json` is not used by Netlify.
-
-After Render deploys, verify `https://<render-service>.onrender.com/health` (and `https://<your-site>.netlify.app/health` when using the proxy).
-
-### Scheduled forecast job on Render
-
-`render.yaml` defines a separate **`stockwise-forecast-scheduler`** `type: cron` service running `python -m app.jobs.scheduled_forecasts --once` daily at `30 20 * * *` UTC (`02:00 Asia/Kolkata`). Configure its `DATABASE_URL` with the restricted runtime role (and confirm `ENVIRONMENT=production`, `DATABASE_TOPOLOGY=shared`, and `FORECAST_ENGINE=auto`). If the API container runs without `INSTALL_ML_DEPS=true` or without a validated artifact at `STOCKWISE_MODEL_DIR=/app/model-artifacts`, the scheduler runs cleanly with `seasonal_baseline` and logs accurate monitoring output.
+The current API Gateway URL is `https://wrwnj37wm6.execute-api.ap-south-1.amazonaws.com`. Its `/health` and `/api/categories` requests returned 404 during deployment verification. The Beanstalk HTTP `/health` endpoint returned `database: connected`. Frontend-to-backend connectivity is still pending.
 
 ## Forecasting runtime, optional ML deps, and external ML workers
 
 By default, `backend/Dockerfile` builds with `INSTALL_ML_DEPS=false` to keep the API image small enough for Render Free/low-RAM instances.
 
-- **Optional XGBoost dependencies in the API image:** For Render `starter`+ plans with sufficient RAM, pass `--build-arg INSTALL_ML_DEPS=true` (or uncomment `dockerBuildArgs.INSTALL_ML_DEPS: "true"` in `render.yaml`) to install `libgomp1` and the forecasting packages matching `ml/requirements.txt` (`pandas`, `numpy`, `scikit-learn`, `xgboost`, `joblib`).
+- **Optional XGBoost dependencies in the API image:** Build `backend/Dockerfile` with `INSTALL_ML_DEPS=true` to install `libgomp1` and the forecasting packages matching `ml/requirements.txt` (`pandas`, `numpy`, `scikit-learn`, `xgboost`, `joblib`). Allow sufficient memory for this build.
 - **External ML worker architecture:** For heavier forecasting (`chronos2`, `timesfm25`, or large XGBoost retraining), run the scheduler/worker separately (for example `docker compose run --rm forecast-scheduler python -m app.jobs.scheduled_forecasts --once` or a dedicated worker instance with mounted artifacts and `HF_HOME` cache) instead of embedding model weights inside the web API container.
 - **Honest forecast engine status:** `FORECAST_ENGINE=auto` never hides a fallback to `seasonal_baseline`. Inspect `GET /api/forecasts/engine-status` (requires `ai.forecast` permission) or the `forecast_engine_status` object inside `GET /api/system/info` to see `requested_engine`, `active_engine`, `fallback_active`, `fallback_reason`, `ml_dependencies_available`, and `artifact_present`.
 

@@ -31,4 +31,5 @@ COPY --chown=appuser:appuser . .
 USER appuser
 ENV PYTHONPATH=/app
 ENV STOCKWISE_MODEL_DIR=/app/model-artifacts
+EXPOSE 8000
 CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8000} --timeout-keep-alive 65"]
