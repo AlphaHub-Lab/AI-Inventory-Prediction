@@ -25,6 +25,8 @@ interface CreateProductModalProps {
   onError: (message: string) => void
 }
 
+const COMMON_UNITS = ['unit', 'pack', 'pcs', 'box', 'strip', 'bottle', 'jar', 'sachet', 'kg', 'g', 'L', 'ml']
+
 export default function CreateProductModal({
   open,
   categories,
@@ -44,17 +46,23 @@ export default function CreateProductModal({
   const [categoryId, setCategoryId] = useState('')
   const [weightBased, setWeightBased] = useState(false)
   const [weightUnit, setWeightUnit] = useState<'kg' | 'g'>('kg')
+  const [unitValue, setUnitValue] = useState('unit')
+  const [mfgDate, setMfgDate] = useState('')
   const [formKey, setFormKey] = useState(0)
 
   useEffect(() => {
     if (open) {
       setModalError('')
+      setUnitValue('unit')
+      setMfgDate('')
       setFormKey((k) => k + 1)
     } else {
       setModalError('')
       setCategoryId('')
       setWeightBased(false)
       setWeightUnit('kg')
+      setUnitValue('unit')
+      setMfgDate('')
     }
   }, [open])
 
@@ -104,11 +112,54 @@ export default function CreateProductModal({
     const unitChoice = String(form.get('weight_unit') || weightUnit) as 'kg' | 'g'
     const factor = unitChoice === 'kg' ? 1000 : 1
     const effectiveWeightBased = weightBased && canSellByWeight
+
+    const purchaseRaw = String(form.get('purchase_price') ?? '').trim()
+    const mrpRaw = String(form.get('mrp') ?? '').trim()
+    const gstRaw = String(form.get('gst_percentage') ?? '').trim()
+    const barcodeRaw = String(form.get('barcode') ?? '').trim()
+    const brandRaw = String(form.get('brand') ?? '').trim()
+    const mfgRaw = String(form.get('manufacturing_date') ?? '').trim()
+    const expiryRaw = String(form.get('expiry_date') ?? '').trim()
+    const unitRaw = String(form.get('unit') ?? 'unit').trim() || 'unit'
+
+    if (purchaseRaw !== '') {
+      const val = Number(purchaseRaw)
+      if (!Number.isFinite(val) || val < 0) {
+        onError('Purchase cost must be zero or greater.')
+        return
+      }
+    }
+    if (mrpRaw !== '') {
+      const val = Number(mrpRaw)
+      if (!Number.isFinite(val) || val < 0) {
+        onError('MRP must be zero or greater.')
+        return
+      }
+    }
+    if (gstRaw !== '') {
+      const val = Number(gstRaw)
+      if (!Number.isFinite(val) || val < 0 || val > 100) {
+        onError('GST % must be between 0 and 100.')
+        return
+      }
+    }
+    if (mfgRaw && expiryRaw && expiryRaw < mfgRaw) {
+      onError('Expiry date must be on or after the manufacturing date.')
+      return
+    }
+
     if (effectiveWeightBased) {
       const minW = Number(form.get('minimum_weight'))
       const defW = Number(form.get('default_weight'))
       const maxW = Number(form.get('maximum_weight'))
-      if (!Number.isFinite(minW) || !Number.isFinite(defW) || !Number.isFinite(maxW) || minW <= 0 || defW <= 0 || maxW <= 0) {
+      if (
+        !Number.isFinite(minW) ||
+        !Number.isFinite(defW) ||
+        !Number.isFinite(maxW) ||
+        minW <= 0 ||
+        defW <= 0 ||
+        maxW <= 0
+      ) {
         onError('Weight bounds must be positive numbers.')
         return
       }
@@ -117,8 +168,9 @@ export default function CreateProductModal({
         return
       }
     }
+
     setBusy(true)
-    const body = {
+    const body: Record<string, unknown> = {
       name: String(form.get('name')).trim(),
       category_id: Number(form.get('category')),
       supplier_id: String(form.get('supplier')),
@@ -128,7 +180,7 @@ export default function CreateProductModal({
       reorder_point: Number(form.get('reorder')),
       safety_stock: Number(form.get('safety')),
       lead_time_days: Number(form.get('lead')),
-      unit: effectiveWeightBased ? unitChoice : 'pack',
+      unit: effectiveWeightBased ? unitChoice : unitRaw,
       status: 'active',
       is_weight_based: effectiveWeightBased,
       weight_unit: effectiveWeightBased ? unitChoice : null,
@@ -141,6 +193,15 @@ export default function CreateProductModal({
       weight_stock_g: effectiveWeightBased ? Math.round(Number(form.get('weight_stock')) * factor) : null,
       current_stock: effectiveWeightBased ? 0 : Number(form.get('stock'))
     }
+
+    if (purchaseRaw !== '') body.purchase_price = Number(purchaseRaw)
+    if (mrpRaw !== '') body.mrp = Number(mrpRaw)
+    if (gstRaw !== '') body.gst_percentage = Number(gstRaw)
+    if (barcodeRaw) body.barcode = barcodeRaw
+    if (brandRaw) body.brand = brandRaw
+    if (mfgRaw) body.manufacturing_date = mfgRaw
+    if (expiryRaw) body.expiry_date = expiryRaw
+
     try {
       const created = await api<Product>('/api/products', {
         method: 'POST',
@@ -148,6 +209,7 @@ export default function CreateProductModal({
       })
       formElement.reset()
       setWeightBased(false)
+      setMfgDate('')
       await onCreated(created)
     } catch (e) {
       onError(e instanceof Error ? e.message : 'Could not create product')
@@ -162,18 +224,25 @@ export default function CreateProductModal({
       error={modalError}
       onClose={handleRequestClose}
       closeOnBackdrop={!busy}
-      title="Add Custom Local Product"
+      title="Add Product"
       titleId="add-product-heading"
-      className="max-w-3xl!"
+      className="max-w-3xl"
     >
       <p className="subtle-text" style={{ marginTop: -10, marginBottom: 14 }}>
-        The SKU is generated automatically per business. Incoming receipts add to both current stock and the reorder threshold.
+        Add a product directly to your store catalog (use Master Catalog to quickly import standard items).
+        The SKU is generated automatically per business. Incoming batches and receipts add to current stock.
       </p>
       <form key={formKey} onSubmit={handleSubmit} style={{ display: 'grid', gap: 12 }}>
+        <datalist id="stockwise-unit-options">
+          {COMMON_UNITS.map((u) => (
+            <option key={u} value={u} />
+          ))}
+        </datalist>
+
         <div className="form-grid">
           <label>
-            Product Name
-            <input name="name" required minLength={2} maxLength={180} placeholder="Product Name" />
+            Product Name *
+            <input name="name" required minLength={2} maxLength={180} placeholder="e.g. Paracetamol 500mg" />
           </label>
           <label>
             SKU
@@ -184,7 +253,7 @@ export default function CreateProductModal({
             />
           </label>
           <label>
-            Category
+            Category *
             <select
               name="category"
               value={activeCategoryId}
@@ -199,7 +268,7 @@ export default function CreateProductModal({
             </select>
           </label>
           <label>
-            Supplier
+            Supplier *
             <select name="supplier" required>
               {suppliers.map((s) => (
                 <option key={String(s.id)} value={String(s.id)}>
@@ -209,10 +278,42 @@ export default function CreateProductModal({
             </select>
           </label>
           <label>
-            Selling Price (₹{weightBased ? ` / ${weightUnit}` : ''})
-            <input name="price" type="number" step="0.01" min="0.01" required />
+            Brand (optional)
+            <input name="brand" maxLength={120} placeholder="e.g. Cipla, India Gate" />
           </label>
-          <label style={{ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+          <label>
+            Barcode (optional)
+            <input name="barcode" maxLength={100} placeholder="EAN / UPC barcode" />
+          </label>
+          <label>
+            Unit
+            <input
+              name="unit"
+              list="stockwise-unit-options"
+              maxLength={30}
+              value={weightBased ? weightUnit : unitValue}
+              disabled={weightBased}
+              onChange={(e) => setUnitValue(e.target.value)}
+              placeholder="unit, pack, box, strip"
+            />
+          </label>
+          <label>
+            Selling Price (₹{weightBased ? ` / ${weightUnit}` : ''}) *
+            <input name="price" type="number" step="0.01" min="0.01" required placeholder="0.00" />
+          </label>
+          <label>
+            Purchase Cost (₹)
+            <input name="purchase_price" type="number" step="0.01" min="0" placeholder="Optional" />
+          </label>
+          <label>
+            MRP (₹)
+            <input name="mrp" type="number" step="0.01" min="0" placeholder="Optional" />
+          </label>
+          <label>
+            GST %
+            <input name="gst_percentage" type="number" step="0.01" min="0" max="100" placeholder="e.g. 5, 12, 18" />
+          </label>
+          <label className="weight-product-toggle" style={{ cursor: canSellByWeight ? 'pointer' : 'not-allowed' }}>
             <input
               type="checkbox"
               checked={weightBased && canSellByWeight}
@@ -222,7 +323,7 @@ export default function CreateProductModal({
             <span>
               Sold by weight (loose kg / g)
               {!canSellByWeight && (
-                <small style={{ display: 'block', fontWeight: 400, color: '#64748b' }}>
+                <small style={{ display: 'block', fontWeight: 400, color: '#52645c' }}>
                   Grocery categories only
                 </small>
               )}
@@ -242,7 +343,7 @@ export default function CreateProductModal({
                 </select>
               </label>
               <label>
-                Initial Weight Stock ({weightUnit})
+                Initial Weight Stock ({weightUnit}) *
                 <input
                   name="weight_stock"
                   type="number"
@@ -253,7 +354,7 @@ export default function CreateProductModal({
                 />
               </label>
               <label>
-                Default Pack Weight ({weightUnit})
+                Default Pack Weight ({weightUnit}) *
                 <input
                   name="default_weight"
                   type="number"
@@ -265,7 +366,7 @@ export default function CreateProductModal({
                 />
               </label>
               <label>
-                Weight Increment ({weightUnit})
+                Weight Increment ({weightUnit}) *
                 <input
                   name="weight_increment"
                   type="number"
@@ -277,7 +378,7 @@ export default function CreateProductModal({
                 />
               </label>
               <label>
-                Minimum Sale Weight ({weightUnit})
+                Minimum Sale Weight ({weightUnit}) *
                 <input
                   name="minimum_weight"
                   type="number"
@@ -289,7 +390,7 @@ export default function CreateProductModal({
                 />
               </label>
               <label>
-                Maximum Sale Weight ({weightUnit})
+                Maximum Sale Weight ({weightUnit}) *
                 <input
                   name="maximum_weight"
                   type="number"
@@ -303,29 +404,42 @@ export default function CreateProductModal({
             </>
           ) : (
             <label>
-              Initial Stock
+              Initial Stock *
               <input name="stock" type="number" min="0" required defaultValue="10" />
             </label>
           )}
           <label>
-            Reorder Threshold
+            Reorder Threshold *
             <input name="reorder" type="number" min="0" required defaultValue="10" />
           </label>
           <label>
-            Minimum Stock
+            Minimum Stock *
             <input name="minimum" type="number" min="0" required defaultValue="10" />
           </label>
           <label>
-            Maximum Stock
+            Maximum Stock *
             <input name="maximum" type="number" min="0" required defaultValue="100" />
           </label>
           <label>
-            Safety Stock
+            Safety Stock *
             <input name="safety" type="number" min="0" required defaultValue="5" />
           </label>
           <label>
-            Supplier Lead Time (days)
+            Supplier Lead Time (days) *
             <input name="lead" type="number" min="0" required defaultValue="3" />
+          </label>
+          <label>
+            Manufacturing Date (optional)
+            <input
+              name="manufacturing_date"
+              type="date"
+              value={mfgDate}
+              onChange={(e) => setMfgDate(e.target.value)}
+            />
+          </label>
+          <label>
+            Expiry Date (optional)
+            <input name="expiry_date" type="date" min={mfgDate || undefined} />
           </label>
         </div>
         <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>

@@ -1,13 +1,43 @@
-import { parseApiDate } from '../../lib/format'
+import type { CSSProperties } from 'react'
 import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Layers, Search, Truck } from 'lucide-react'
 import { api } from '../../lib/api'
+import { parseApiDate, safeDateLabel } from '../../lib/format'
 import type { ReceivingHistoryItem } from '../../types'
 import { HISTORY_PAGE_SIZE, type HistoryReorderItem } from './types'
 
 interface HistoryTabProps {
   overviewReceipts?: ReceivingHistoryItem[]
   refreshKey: number
+}
+
+function formatHistoryDate(value?: string | null): string {
+  if (!value) return '—'
+  const parsed = parseApiDate(value)
+  if (Number.isNaN(parsed.getTime())) return '—'
+  return parsed.toLocaleDateString('en-IN')
+}
+
+function formatHistoryDateTime(value?: string | null): string {
+  if (!value) return 'Recent'
+  const parsed = parseApiDate(value)
+  if (Number.isNaN(parsed.getTime())) return '—'
+  return parsed.toLocaleString('en-IN')
+}
+
+function statusStyle(status: string): CSSProperties {
+  switch (status.toLowerCase()) {
+    case 'received':
+      return { background: '#d7f2e5', color: '#0b392f', border: '1px solid #9fd8bc' }
+    case 'partially_received':
+      return { background: '#fff3e9', color: '#a45c21', border: '1px solid #f0d3b8' }
+    case 'ordered':
+      return { background: '#e4f3f1', color: '#0f766e', border: '1px solid #b5ded9' }
+    case 'cancelled':
+      return { background: '#fff0ee', color: '#b84737', border: '1px solid #f5c6c0' }
+    default:
+      return { background: '#fff7e4', color: '#8a560b', border: '1px solid #f0dcaa' }
+  }
 }
 
 export default function HistoryTab({ refreshKey }: HistoryTabProps) {
@@ -17,10 +47,13 @@ export default function HistoryTab({ refreshKey }: HistoryTabProps) {
   const [historyOffset, setHistoryOffset] = useState(0)
   const [historyReorders, setHistoryReorders] = useState<HistoryReorderItem[]>([])
   const [historyReceipts, setHistoryReceipts] = useState<ReceivingHistoryItem[] | null>(null)
+  const [receiptsQueryKey, setReceiptsQueryKey] = useState<string | null>(null)
   const [historyLoading, setHistoryLoading] = useState(false)
   const [historyError, setHistoryError] = useState<string | null>(null)
   const historyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const historySeqRef = useRef(0)
+
+  const currentReceiptKey = `${historySearch.trim()}|${refreshKey}`
 
   useEffect(() => {
     if (historyTimerRef.current) clearTimeout(historyTimerRef.current)
@@ -45,8 +78,12 @@ export default function HistoryTab({ refreshKey }: HistoryTabProps) {
           offset: number
         }>(`/api/reorders/history?${params.toString()}`, { signal: controller.signal })
         if (controller.signal.aborted || seq !== historySeqRef.current) return
-        setHistoryReorders(res.reorders || [])
-        setHistoryReceipts(res.receiving_history || [])
+        if (historySubTab === 'reorders') {
+          setHistoryReorders(res.reorders || [])
+        } else {
+          setHistoryReceipts(res.receiving_history || [])
+          setReceiptsQueryKey(currentReceiptKey)
+        }
       } catch (err) {
         if (controller.signal.aborted || seq !== historySeqRef.current) return
         setHistoryError(err instanceof Error ? err.message : 'Failed to load reorder history')
@@ -59,7 +96,7 @@ export default function HistoryTab({ refreshKey }: HistoryTabProps) {
       if (historyTimerRef.current) clearTimeout(historyTimerRef.current)
       controller.abort()
     }
-  }, [historySearch, historyStatusFilter, historyOffset, historySubTab, refreshKey])
+  }, [historySearch, historyStatusFilter, historyOffset, historySubTab, refreshKey, currentReceiptKey])
 
   const filteredReceiptHistory = (historyReceipts ?? []).filter((item) => {
     if (!historySearch.trim()) return true
@@ -73,32 +110,40 @@ export default function HistoryTab({ refreshKey }: HistoryTabProps) {
     )
   })
 
+  const showReceiptsCount = historyReceipts !== null && receiptsQueryKey === currentReceiptKey
+
   return (
-    <div className="space-y-4" role="tabpanel" id="panel-history" aria-labelledby="tab-history">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={() => { setHistorySubTab('reorders'); setHistoryOffset(0) }}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
-              historySubTab === 'reorders'
-                ? 'bg-indigo-600 text-white'
-                : 'bg-slate-50 text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Reorder Requests History
-          </button>
-          <button
-            type="button"
-            onClick={() => { setHistorySubTab('receipts'); setHistoryOffset(0) }}
-            className={`px-3.5 py-1.5 rounded-lg text-xs font-semibold transition ${
-              historySubTab === 'receipts'
-                ? 'bg-emerald-600 text-white'
-                : 'bg-slate-50 text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            Stock Receiving Audit Log ({filteredReceiptHistory.length})
-          </button>
+    <section className="panel table-panel" role="tabpanel" id="panel-history" aria-labelledby="tab-history">
+      <div className="studio-tabs">
+        <button
+          type="button"
+          onClick={() => { setHistorySubTab('reorders'); setHistoryOffset(0) }}
+          className={`studio-tab ${historySubTab === 'reorders' ? 'active' : ''}`}
+        >
+          Reorder Requests History
+        </button>
+        <button
+          type="button"
+          onClick={() => { setHistorySubTab('receipts'); setHistoryOffset(0) }}
+          className={`studio-tab ${historySubTab === 'receipts' ? 'active' : ''}`}
+        >
+          Stock Receiving Audit Log{showReceiptsCount ? ` (${filteredReceiptHistory.length})` : ''}
+        </button>
+      </div>
+
+      <div className="table-toolbar flex-wrap gap-3">
+        <div className="search">
+          <Search size={14} />
+          <input
+            type="text"
+            aria-label="Search history"
+            value={historySearch}
+            onChange={(e) => {
+              setHistorySearch(e.target.value)
+              setHistoryOffset(0)
+            }}
+            placeholder="Search history by name, SKU, batch..."
+          />
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -110,7 +155,7 @@ export default function HistoryTab({ refreshKey }: HistoryTabProps) {
                 setHistoryStatusFilter(e.target.value)
                 setHistoryOffset(0)
               }}
-              className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 text-xs text-slate-800"
+              className="min-h-[34px] px-2.5 rounded-[7px] bg-white border border-[#dce5e0] text-[12px] text-[#18352d]"
             >
               <option value="">All statuses</option>
               <option value="pending">Pending</option>
@@ -120,26 +165,15 @@ export default function HistoryTab({ refreshKey }: HistoryTabProps) {
               <option value="cancelled">Cancelled</option>
             </select>
           )}
-
-          <div className="relative w-64">
-            <Search size={14} className="absolute left-3 top-2.5 text-slate-600" />
-            <input
-              type="text"
-              aria-label="Search history"
-              value={historySearch}
-              onChange={(e) => {
-                setHistorySearch(e.target.value)
-                setHistoryOffset(0)
-              }}
-              placeholder="Search history by name, SKU, batch..."
-              className="w-full pl-8 pr-3 py-1.5 rounded-lg bg-slate-50 border border-slate-200 text-slate-900 text-xs focus:outline-none focus:border-indigo-500"
-            />
-          </div>
         </div>
       </div>
 
       {historyError && (
-        <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
+        <div
+          role="alert"
+          className="error-state mx-4 my-3 flex items-center gap-2 text-left text-[12px]"
+          style={{ padding: '10px 14px', border: '1px solid #f2c6c2' }}
+        >
           <AlertTriangle size={15} />
           <span>{historyError}</span>
         </div>
@@ -147,43 +181,50 @@ export default function HistoryTab({ refreshKey }: HistoryTabProps) {
 
       {historySubTab === 'reorders' ? (
         historyLoading ? (
-          <div className="p-10 text-center rounded-xl bg-white border border-slate-200 text-slate-600 text-sm">
-            Loading reorder requests history…
-          </div>
+          <div className="loading">Loading reorder requests history…</div>
         ) : historyReorders.length === 0 ? (
-          <div className="p-12 text-center rounded-xl bg-white border border-slate-200 text-slate-600">
-            <Layers size={36} className="mx-auto text-slate-600 mb-2 opacity-60" />
-            <p className="font-medium text-slate-900">No reorder history entries found.</p>
-            <p className="text-sm mt-1">Try adjusting your search or status filter.</p>
+          <div className="empty-state">
+            <Layers size={36} className="mx-auto text-[#62736b] mb-2 opacity-60" />
+            <p className="font-semibold text-[#17382e] m-0">No reorder history entries found.</p>
+            <p className="text-[13px] mt-1 mb-0">Try adjusting your search or status filter.</p>
           </div>
         ) : (
-          <div className="space-y-3">
-            <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-              <table className="w-full text-left text-xs text-slate-700">
-                <thead className="bg-slate-50 text-[11px] uppercase text-slate-600 border-b border-slate-200">
+          <>
+            <div className="table-wrap">
+              <table>
+                <thead>
                   <tr>
-                    <th className="py-2.5 px-3">Product Name</th>
-                    <th className="py-2.5 px-3">SKU / Barcode</th>
-                    <th className="py-2.5 px-3">Requested</th>
-                    <th className="py-2.5 px-3">Received</th>
-                    <th className="py-2.5 px-3">Supplier</th>
-                    <th className="py-2.5 px-3">Reason</th>
-                    <th className="py-2.5 px-3">Status</th>
+                    <th>Date</th>
+                    <th>Product Name</th>
+                    <th>SKU / Barcode</th>
+                    <th>Requested</th>
+                    <th>Received</th>
+                    <th>Supplier</th>
+                    <th>Reason</th>
+                    <th>Status</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-slate-200">
+                <tbody>
                   {historyReorders.map((item) => (
-                    <tr key={item.id} className="hover:bg-slate-50">
-                      <td className="py-2.5 px-3 font-semibold text-slate-900">{item.product_name}</td>
-                      <td className="py-2.5 px-3 font-mono text-slate-600">{item.sku}</td>
-                      <td className="py-2.5 px-3 font-bold text-slate-900 font-mono">
+                    <tr key={item.id}>
+                      <td className="font-mono text-[12px] text-[#52645c]">
+                        {formatHistoryDate(item.updated_at || item.created_at || item.reorder_date)}
+                      </td>
+                      <td>
+                        <strong>{item.product_name}</strong>
+                      </td>
+                      <td className="sku-cell">
+                        {item.sku}
+                        {item.barcode ? ` · ${item.barcode}` : ''}
+                      </td>
+                      <td className="font-mono font-semibold text-[#17382e]">
                         {item.requested_quantity ?? item.selected_quantity} {item.unit}
                       </td>
-                      <td className="py-2.5 px-3 font-mono text-emerald-700">{item.received_quantity} {item.unit}</td>
-                      <td className="py-2.5 px-3 text-slate-700">{item.supplier_name}</td>
-                      <td className="py-2.5 px-3 text-slate-600">{item.reason || item.source}</td>
-                      <td className="py-2.5 px-3">
-                        <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-slate-50 text-slate-700 uppercase">
+                      <td className="font-mono text-[#147252]">{item.received_quantity} {item.unit}</td>
+                      <td>{item.supplier_name}</td>
+                      <td>{item.reason || item.source}</td>
+                      <td>
+                        <span className="badge" style={statusStyle(item.status)}>
                           {item.status.replaceAll('_', ' ')}
                         </span>
                       </td>
@@ -193,7 +234,7 @@ export default function HistoryTab({ refreshKey }: HistoryTabProps) {
               </table>
             </div>
             {(historyOffset > 0 || historyReorders.length === HISTORY_PAGE_SIZE) && (
-              <div className="flex items-center justify-end gap-2 text-xs">
+              <div className="table-toolbar justify-end gap-2 border-t border-[#e6ece8] border-b-0">
                 <button
                   type="button"
                   disabled={historyOffset === 0 || historyLoading}
@@ -202,7 +243,7 @@ export default function HistoryTab({ refreshKey }: HistoryTabProps) {
                 >
                   Previous
                 </button>
-                <span className="text-slate-600">
+                <span className="text-[#52645c]">
                   Rows {historyOffset + 1}–{historyOffset + historyReorders.length}
                 </span>
                 <button
@@ -215,64 +256,87 @@ export default function HistoryTab({ refreshKey }: HistoryTabProps) {
                 </button>
               </div>
             )}
-          </div>
+          </>
         )
       ) : historyLoading ? (
-        <div className="p-10 text-center rounded-xl bg-white border border-slate-200 text-slate-600 text-sm">Loading receiving history…</div>
+        <div className="loading">Loading receiving history…</div>
       ) : filteredReceiptHistory.length === 0 ? (
-        <div className="p-12 text-center rounded-xl bg-white border border-slate-200 text-slate-600">
-          <Truck size={36} className="mx-auto text-slate-600 mb-2 opacity-60" />
-          <p className="font-medium text-slate-900">No stock receiving audit records found.</p>
-          <p className="text-sm mt-1">Received shipments will appear here automatically.</p>
+        <div className="empty-state">
+          <Truck size={36} className="mx-auto text-[#62736b] mb-2 opacity-60" />
+          <p className="font-semibold text-[#17382e] m-0">No stock receiving audit records found.</p>
+          <p className="text-[13px] mt-1 mb-0">Received shipments will appear here automatically.</p>
         </div>
       ) : (
-        <div className="space-y-3">
-        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-          <table className="w-full text-left text-xs text-slate-700">
-            <thead className="bg-slate-50 text-[11px] uppercase text-slate-600 border-b border-slate-200">
-              <tr>
-                <th className="py-2.5 px-3">Receipt / Tx Ref</th>
-                <th className="py-2.5 px-3">Product Name</th>
-                <th className="py-2.5 px-3">Stock Before</th>
-                <th className="py-2.5 px-3">Received Qty</th>
-                <th className="py-2.5 px-3">Stock After</th>
-                <th className="py-2.5 px-3">Batch / Lot</th>
-                <th className="py-2.5 px-3">Serial No</th>
-                <th className="py-2.5 px-3">Received By</th>
-                <th className="py-2.5 px-3">Date &amp; Time</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              {filteredReceiptHistory.map((item) => (
-                <tr key={item.id} className="hover:bg-slate-50">
-                  <td className="py-2.5 px-3 font-mono text-indigo-700 font-semibold">{item.transaction_id || `TX-${item.id}`}</td>
-                  <td className="py-2.5 px-3 font-semibold text-slate-900">
-                    {item.product_name}
-                    {item.size && <span className="ml-1 text-[10px] text-purple-700">({item.size})</span>}
-                  </td>
-                  <td className="py-2.5 px-3 font-mono text-slate-600">{item.previous_stock}</td>
-                  <td className="py-2.5 px-3 font-mono font-bold text-emerald-700">+{item.received_quantity} {item.unit}</td>
-                  <td className="py-2.5 px-3 font-mono text-slate-900 font-semibold">{item.new_stock}</td>
-                  <td className="py-2.5 px-3 font-mono text-slate-600">{item.lot_number || '—'}</td>
-                  <td className="py-2.5 px-3 font-mono text-amber-700">{item.serial_number || '—'}</td>
-                  <td className="py-2.5 px-3 text-slate-600">{item.performed_by}</td>
-                  <td className="py-2.5 px-3 text-slate-600 font-mono text-[11px]">
-                    {item.received_at ? parseApiDate(item.received_at).toLocaleString('en-IN') : 'Recent'}
-                  </td>
+        <>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Receipt / Tx Ref</th>
+                  <th>Product Name</th>
+                  <th>Stock Before</th>
+                  <th>Received Qty</th>
+                  <th>Stock After</th>
+                  <th>Batch / Lot</th>
+                  <th>Expiry Date</th>
+                  <th>Serial No</th>
+                  <th>Received By</th>
+                  <th>Date &amp; Time</th>
                 </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        {(historyOffset > 0 || (historyReceipts?.length ?? 0) === HISTORY_PAGE_SIZE) && (
-          <div className="flex items-center justify-end gap-2 text-xs">
-            <button type="button" disabled={historyOffset === 0 || historyLoading} onClick={() => setHistoryOffset(prev => Math.max(0, prev - HISTORY_PAGE_SIZE))} className="secondary-button">Previous</button>
-            <span className="text-slate-600">Rows {historyOffset + 1}–{historyOffset + (historyReceipts?.length ?? 0)}</span>
-            <button type="button" disabled={(historyReceipts?.length ?? 0) < HISTORY_PAGE_SIZE || historyLoading} onClick={() => setHistoryOffset(prev => prev + HISTORY_PAGE_SIZE)} className="secondary-button">Next</button>
+              </thead>
+              <tbody>
+                {filteredReceiptHistory.map((item) => (
+                  <tr key={item.id}>
+                    <td className="font-mono text-[#0f766e] font-semibold">
+                      {item.transaction_id || `TX-${item.id}`}
+                    </td>
+                    <td>
+                      <strong>
+                        {item.product_name}
+                        {item.size && <span className="ml-1 text-[11px] text-[#52645c]">({item.size})</span>}
+                      </strong>
+                      <small className="sku-cell">{item.sku}</small>
+                    </td>
+                    <td className="font-mono text-[#52645c]">{item.previous_stock}</td>
+                    <td className="font-mono font-semibold text-[#147252]">+{item.received_quantity} {item.unit}</td>
+                    <td className="font-mono font-semibold text-[#17382e]">{item.new_stock}</td>
+                    <td className="font-mono text-[#52645c]">{item.lot_number || '—'}</td>
+                    <td className="font-mono text-[#52645c]">{safeDateLabel(item.expiry_date)}</td>
+                    <td className="font-mono text-[#8a560b]">{item.serial_number || '—'}</td>
+                    <td className="text-[#52645c]">{item.performed_by}</td>
+                    <td className="font-mono text-[11px] text-[#52645c]">
+                      {formatHistoryDateTime(item.received_at)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
-        )}
-        </div>
+          {(historyOffset > 0 || (historyReceipts?.length ?? 0) === HISTORY_PAGE_SIZE) && (
+            <div className="table-toolbar justify-end gap-2 border-t border-[#e6ece8] border-b-0">
+              <button
+                type="button"
+                disabled={historyOffset === 0 || historyLoading}
+                onClick={() => setHistoryOffset((prev) => Math.max(0, prev - HISTORY_PAGE_SIZE))}
+                className="secondary-button"
+              >
+                Previous
+              </button>
+              <span className="text-[#52645c]">
+                Rows {historyOffset + 1}–{historyOffset + (historyReceipts?.length ?? 0)}
+              </span>
+              <button
+                type="button"
+                disabled={(historyReceipts?.length ?? 0) < HISTORY_PAGE_SIZE || historyLoading}
+                onClick={() => setHistoryOffset((prev) => prev + HISTORY_PAGE_SIZE)}
+                className="secondary-button"
+              >
+                Next
+              </button>
+            </div>
+          )}
+        </>
       )}
-    </div>
+    </section>
   )
 }

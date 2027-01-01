@@ -1,11 +1,23 @@
-import type { ReceiptImport, ReceiptItem } from '../../types'
+import type { ReceiptImport, ReceiptItem, WholesalerCandidate } from '../../types'
 
-export type ReceiptImportDetail = ReceiptImport & {
+export type ReceiptPaymentStatus = 'PAID' | 'PENDING'
+
+export type ReceiptImportRow = ReceiptImport & {
   supplier_gstin?: string | null
+  purchase_id?: string | number | null
+  payment_status?: string | null
+  batch_summary?: string | null
+  earliest_expiry?: string | null
+  items_count?: number
+  duplicate_warning?: boolean
 }
+
+export type ReceiptImportDetail = ReceiptImportRow
 
 export type EditableReceiptItem = ReceiptItem & {
   _localKey: string
+  candidates?: WholesalerCandidate[]
+  error_message?: string | null
 }
 
 export type ReceiptViewMode = 'upload' | 'review' | 'history'

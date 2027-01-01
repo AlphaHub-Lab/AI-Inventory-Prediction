@@ -1,6 +1,8 @@
-import { useRef, useState } from 'react'
+import type { CSSProperties } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AlertTriangle, Barcode, CheckCircle2, RefreshCw, UploadCloud, X } from 'lucide-react'
 import Modal from '../Modal'
+import { safeDateLabel } from '../../lib/format'
 import type { WholesalerCandidate } from '../../types'
 import type { WholesalerDocState } from './types'
 
@@ -16,7 +18,21 @@ interface WholesalerModalProps {
   onResetFile: () => void
   onSelectCandidate: (rowIndex: number, candidate: WholesalerCandidate) => void
   onClearCandidate?: (rowIndex: number) => void
+  onUpdatePrice?: (rowIndex: number, price: number | undefined) => void
   onConfirm: () => void
+}
+
+function wholesalerStatusStyle(status?: string): CSSProperties {
+  switch (status) {
+    case 'matched':
+      return { background: '#e7f7ef', color: '#147252', border: '1px solid #bde6cf' }
+    case 'needs_review':
+      return { background: '#fff7e4', color: '#8a560b', border: '1px solid #f0dcaa' }
+    case 'not_found':
+      return { background: '#e4f3f1', color: '#0f766e', border: '1px solid #b5ded9' }
+    default:
+      return { background: '#fff0ee', color: '#b84737', border: '1px solid #f5c6c0' }
+  }
 }
 
 export default function WholesalerModal({
@@ -31,10 +47,28 @@ export default function WholesalerModal({
   onResetFile,
   onSelectCandidate,
   onClearCandidate,
+  onUpdatePrice,
   onConfirm
 }: WholesalerModalProps) {
   const fileInputRef = useRef<HTMLInputElement>(null)
   const [dragging, setDragging] = useState(false)
+  const [priceDrafts, setPriceDrafts] = useState<Record<number, string>>({})
+
+  const docIdentity = data ? `${data.import_id ?? ''}|${data.file_hash ?? ''}|${data.filename}|${data.items.length}` : ''
+  useEffect(() => {
+    if (!data) {
+      setPriceDrafts({})
+      return
+    }
+    const next: Record<number, string> = {}
+    data.items.forEach((item, idx) => {
+      next[idx] = item.purchase_price != null && Number.isFinite(item.purchase_price) && item.purchase_price > 0
+        ? String(item.purchase_price)
+        : ''
+    })
+    setPriceDrafts(next)
+  }, [docIdentity]) // eslint-disable-line react-hooks/exhaustive-deps
+
   const readyCount = data ? data.items.filter((i) => i.status === 'matched' && Number.isFinite(i.quantity) && i.quantity > 0).length : 0
   const skippedCount = data ? Math.max(0, data.items.length - readyCount) : 0
 
@@ -46,40 +80,48 @@ export default function WholesalerModal({
       }}
       closeOnBackdrop={!confirming}
       titleId="wholesaler-modal-title"
-      backdropClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 overflow-y-auto"
-      className="max-w-5xl! bg-white border border-slate-200 rounded-2xl w-full p-6 space-y-5 shadow-2xl my-8"
+      backdropClassName="modal-backdrop"
+      className="max-w-6xl! w-full space-y-4"
     >
-      <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+      <div className="modal-header mb-0 pb-3 border-b border-[#e5ece8]">
         <div>
-          <h3 id="wholesaler-modal-title" className="text-xl font-bold text-slate-900 flex items-center gap-2">
-            <UploadCloud size={22} className="text-blue-700" />
+          <p className="eyebrow m-0">DELIVERY IMPORT</p>
+          <h2 id="wholesaler-modal-title" className="flex items-center gap-2 mt-1">
+            <UploadCloud size={20} className="text-[#0f766e]" />
             <span>Import Supplier / Wholesaler Delivery File</span>
-          </h3>
-          <p className="text-xs text-slate-600 mt-1">
-            Upload delivery files (CSV, Excel, PDF, Images). Uses strict matching priority (Barcode &gt; SKU &gt; Serial &gt; Variant &gt; Name). Review before confirming stock.
+          </h2>
+          <p className="text-[12px] text-[#52645c] m-0 mt-1">
+            Upload delivery files (CSV, Excel, PDF, Images). Uses strict matching priority (Barcode &gt; SKU &gt; Serial &gt; Variant &gt; Name). Review matches and unit costs before confirming.
           </p>
         </div>
         <button
           type="button"
+          className="icon-button"
           aria-label="Close wholesaler import modal"
           disabled={confirming}
           onClick={onClose}
-          className="text-slate-600 hover:text-slate-900 disabled:opacity-50"
         >
-          <X size={20} />
+          <X size={18} />
         </button>
       </div>
 
       {error && (
-        <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
-          <AlertTriangle size={16} />
+        <div
+          role="alert"
+          className="error-state flex items-center gap-2 text-left text-[12px]"
+          style={{ padding: '10px 14px', border: '1px solid #f2c6c2' }}
+        >
+          <AlertTriangle size={16} className="shrink-0" />
           <span>{error}</span>
         </div>
       )}
 
       {data?.duplicate_delivery_warning && (
-        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-700 text-xs flex items-center gap-2">
-          <AlertTriangle size={18} className="text-amber-700 shrink-0" />
+        <div
+          className="rounded-[9px] text-[12px] flex items-center gap-2"
+          style={{ padding: '10px 14px', background: '#fff7e4', color: '#8a560b', border: '1px solid #f0dcaa' }}
+        >
+          <AlertTriangle size={16} className="shrink-0" />
           <span>{data.duplicate_delivery_warning}</span>
         </div>
       )}
@@ -114,20 +156,22 @@ export default function WholesalerModal({
               const file = e.dataTransfer.files?.[0]
               if (file) onUploadFile(file)
             }}
-            className={`w-full border-2 border-dashed rounded-2xl p-8 text-center cursor-pointer transition group disabled:opacity-60 disabled:cursor-wait ${
-              dragging ? 'border-blue-500 bg-blue-50/40' : 'border-slate-200 hover:border-blue-500 bg-white hover:bg-slate-50'
-            }`}
+            className="w-full border-2 border-dashed rounded-[10px] p-8 text-center cursor-pointer transition disabled:opacity-60 disabled:cursor-wait"
+            style={{
+              borderColor: dragging ? '#0f766e' : '#cfe0d8',
+              background: dragging ? '#eef7f2' : '#f8fbf9'
+            }}
           >
-            <div className="w-12 h-12 rounded-xl bg-blue-50 border border-blue-200 text-blue-700 flex items-center justify-center mx-auto mb-3 group-hover:scale-105 transition">
-              <UploadCloud size={24} />
+            <div className="kpi-icon mx-auto mb-3" style={{ width: 44, height: 44 }}>
+              <UploadCloud size={22} />
             </div>
-            <p className="font-semibold text-slate-900 text-base">Click or drag a supplier delivery file here</p>
-            <p className="text-xs text-slate-600 mt-1">
+            <p className="font-semibold text-[#17382e] text-[15px] m-0">Click or drag a supplier delivery file here</p>
+            <p className="text-[12px] text-[#52645c] mt-1 mb-0">
               Supports CSV, XLSX, XLS, PDF, PNG, JPG, and JSON (max 15 MB)
             </p>
             {uploading && (
-              <div className="mt-4 flex items-center justify-center gap-2 text-sm text-blue-700">
-                <RefreshCw size={16} className="animate-spin" />
+              <div className="mt-4 flex items-center justify-center gap-2 text-[13px] text-[#0f766e]">
+                <RefreshCw size={15} className="animate-spin" />
                 <span>Extracting line items, preserving barcodes &amp; serials, and matching catalog…</span>
               </div>
             )}
@@ -137,32 +181,22 @@ export default function WholesalerModal({
 
       {data && (
         <div className="space-y-4">
-          <div className="p-4 rounded-xl bg-white border border-slate-200 flex flex-wrap items-center justify-between gap-4 text-xs">
+          <div className="insight-strip m-0 flex-wrap items-center justify-between gap-3">
             <div>
-              <span className="text-slate-600">Supplier: </span>
-              <strong className="text-slate-900 text-sm">{data.supplier_name}</strong>
-              <span className="mx-2 text-slate-600">|</span>
-              <span className="text-slate-600">Invoice: </span>
-              <strong className="text-slate-900 font-mono">{data.invoice_number}</strong>
+              <span>Supplier: <strong>{data.supplier_name}</strong></span>
+              <span className="mx-2 text-[#a2b8ac]">|</span>
+              <span>Invoice: <strong className="font-mono">{data.invoice_number}</strong></span>
             </div>
 
             {data.summary && (
-              <div className="flex flex-wrap items-center gap-3">
-                <span className="px-2.5 py-1 rounded bg-slate-50 text-slate-700">
-                  Total Rows: <strong>{data.summary.total_rows}</strong>
-                </span>
-                <span className="px-2.5 py-1 rounded bg-emerald-50 text-emerald-700 border border-emerald-200">
-                  Matched: <strong>{data.summary.matched}</strong>
-                </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="badge">Total: {data.summary.total_rows}</span>
+                <span className="badge active">Matched: {data.summary.matched}</span>
                 {data.summary.needs_review > 0 && (
-                  <span className="px-2.5 py-1 rounded bg-amber-50 text-amber-700 border border-amber-200">
-                    Needs Review: <strong>{data.summary.needs_review}</strong>
-                  </span>
+                  <span className="badge medium">Needs Review: {data.summary.needs_review}</span>
                 )}
                 {data.summary.invalid > 0 && (
-                  <span className="px-2.5 py-1 rounded bg-rose-50 text-rose-700 border border-rose-200">
-                    Invalid: <strong>{data.summary.invalid}</strong>
-                  </span>
+                  <span className="badge low">Invalid: {data.summary.invalid}</span>
                 )}
               </div>
             )}
@@ -170,53 +204,59 @@ export default function WholesalerModal({
             <button
               type="button"
               onClick={onResetFile}
-              className="text-xs text-blue-700 hover:underline"
+              className="text-action"
             >
               Upload Different File
             </button>
           </div>
 
-          <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white max-h-80">
-            <table className="w-full text-left text-xs text-slate-700">
-              <thead className="bg-slate-50 text-[11px] uppercase text-slate-600 border-b border-slate-200 sticky top-0 z-10">
+          <div className="table-wrap border border-[#e3e9e5] rounded-[10px] max-h-80">
+            <table>
+              <thead className="sticky top-0 z-10">
                 <tr>
-                  <th className="py-2.5 px-3">Imported Item</th>
-                  <th className="py-2.5 px-3">Matched Catalog Product</th>
-                  <th className="py-2.5 px-3">Quantity</th>
-                  <th className="py-2.5 px-3">Barcode</th>
-                  <th className="py-2.5 px-3">Serial / Batch</th>
-                  {supportsExpiry && <th className="py-2.5 px-3">Expiry</th>}
-                  <th className="py-2.5 px-3">Status</th>
+                  <th>Imported Item</th>
+                  <th>Matched Catalog Product</th>
+                  <th>Quantity</th>
+                  <th>Unit Cost (₹)</th>
+                  <th>Barcode</th>
+                  <th>Serial / Batch</th>
+                  {supportsExpiry && <th>Expiry</th>}
+                  <th>Status</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200">
+              <tbody>
                 {data.items.map((item, idx) => {
                   const isReview = item.status === 'needs_review'
                   const isMatched = item.status === 'matched'
                   const isNotFound = item.status === 'not_found'
+                  const draftValue = priceDrafts[idx] ?? (item.purchase_price ? String(item.purchase_price) : '')
+                  const parsedPrice = draftValue.trim() === '' ? null : Number(draftValue)
+                  const missingOrZeroCost = isMatched && (parsedPrice === null || !Number.isFinite(parsedPrice) || parsedPrice <= 0)
 
                   return (
-                    <tr key={item.id ?? idx} className="hover:bg-slate-50">
-                      <td className="py-2.5 px-3">
-                        <div className="font-semibold text-slate-900">{item.raw_product_name}</div>
+                    <tr key={item.id ?? idx}>
+                      <td style={{ maxWidth: 220, whiteSpace: 'normal' }}>
+                        <strong>{item.raw_product_name}</strong>
                         {item.size && (
-                          <div className="text-[10px] text-purple-700">Variant: {item.color} {item.size}</div>
+                          <small>Variant: {item.color} {item.size}</small>
                         )}
                         {item.error_message && (
-                          <div className="text-[10px] text-rose-700">{item.error_message}</div>
+                          <small style={{ color: '#b84737' }}>{item.error_message}</small>
                         )}
                       </td>
-                      <td className="py-2.5 px-3">
+                      <td>
                         {isReview && item.candidates && item.candidates.length > 0 ? (
                           <div className="space-y-1">
-                            <div className="text-[10px] text-amber-700 font-semibold">Multiple Matches - Select One:</div>
+                            <small className="font-semibold" style={{ color: '#8a560b' }}>
+                              Multiple Matches - Select One:
+                            </small>
                             <select
                               aria-label={`Select catalog match for ${item.raw_product_name}`}
                               onChange={(e) => {
                                 const cand = item.candidates?.find((c) => c.product_id === Number(e.target.value))
                                 if (cand) onSelectCandidate(idx, cand)
                               }}
-                              className="bg-white border border-amber-200 rounded px-2 py-1 text-xs text-slate-900 max-w-xs"
+                              className="bg-white border border-[#f0dcaa] rounded-[6px] px-2 py-1 text-[12px] text-[#18352d] max-w-xs"
                               defaultValue=""
                             >
                               <option value="" disabled>Choose matching product…</option>
@@ -229,53 +269,73 @@ export default function WholesalerModal({
                           </div>
                         ) : isMatched ? (
                           <div className="flex flex-col items-start gap-1">
-                            <span className="font-semibold text-emerald-700">{item.matched_product_name}</span>
+                            <strong className="text-[#147252]">{item.matched_product_name}</strong>
                             {onClearCandidate && item.candidates && item.candidates.length > 0 && (
                               <button
                                 type="button"
                                 onClick={() => onClearCandidate(idx)}
-                                className="text-[11px] text-blue-700 hover:underline"
+                                className="text-action"
                               >
                                 Change match
                               </button>
                             )}
                           </div>
                         ) : isNotFound ? (
-                          <span className="text-slate-600 italic">Not Found in Catalog</span>
+                          <span className="text-[#62736b] italic">Not Found in Catalog</span>
                         ) : (
-                          <span className="text-slate-600">—</span>
+                          <span className="text-[#62736b]">—</span>
                         )}
                       </td>
-                      <td className="py-2.5 px-3 font-mono font-bold text-slate-900">
+                      <td className="font-mono font-semibold text-[#17382e]">
                         {item.quantity} {item.unit || ''}
                       </td>
-                      <td className="py-2.5 px-3 font-mono text-indigo-700">
+                      <td>
+                        <input
+                          type="number"
+                          aria-label={`Unit cost for ${item.matched_product_name || item.raw_product_name}`}
+                          min="0"
+                          step="0.01"
+                          value={draftValue}
+                          placeholder="0.00"
+                          onChange={(e) => {
+                            const raw = e.target.value
+                            setPriceDrafts((prev) => ({ ...prev, [idx]: raw }))
+                            if (onUpdatePrice) {
+                              if (raw.trim() === '') {
+                                onUpdatePrice(idx, undefined)
+                              } else {
+                                const num = Number(raw)
+                                onUpdatePrice(idx, Number.isFinite(num) ? num : undefined)
+                              }
+                            }
+                          }}
+                          className="w-24 min-h-[30px] px-2 rounded-[6px] font-mono text-[12px] text-[#18352d]"
+                          style={{
+                            border: `1px solid ${missingOrZeroCost ? '#d99b38' : '#d9e3de'}`,
+                            background: missingOrZeroCost ? '#fffaf0' : '#fff'
+                          }}
+                        />
+                        {missingOrZeroCost && (
+                          <small style={{ color: '#8a560b' }}>Enter if unpriced</small>
+                        )}
+                      </td>
+                      <td className="font-mono text-[#0f766e]">
                         {item.barcode ? (
-                          <span className="flex items-center gap-1"><Barcode size={13} /> {item.barcode}</span>
+                          <span className="inline-flex items-center gap-1"><Barcode size={13} /> {item.barcode}</span>
                         ) : (
                           '—'
                         )}
                       </td>
-                      <td className="py-2.5 px-3 font-mono text-slate-700">
+                      <td className="font-mono text-[#52645c]">
                         {item.serial_number ? `SN: ${item.serial_number}` : item.batch_number ? `Lot: ${item.batch_number}` : '—'}
                       </td>
                       {supportsExpiry && (
-                        <td className="py-2.5 px-3 text-slate-600 font-mono">
-                          {item.expiry_date || '—'}
+                        <td className="font-mono text-[#52645c]">
+                          {safeDateLabel(item.expiry_date)}
                         </td>
                       )}
-                      <td className="py-2.5 px-3">
-                        <span
-                          className={`px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase ${
-                            isMatched
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                              : isReview
-                              ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                              : isNotFound
-                              ? 'bg-blue-50 text-blue-700 border border-blue-200'
-                              : 'bg-rose-50 text-rose-700 border border-rose-200'
-                          }`}
-                        >
+                      <td>
+                        <span className="badge" style={wholesalerStatusStyle(item.status)}>
                           {item.status?.replaceAll('_', ' ') || 'Unknown'}
                         </span>
                       </td>
@@ -286,12 +346,12 @@ export default function WholesalerModal({
             </table>
           </div>
 
-          <div className="pt-3 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3">
-            <div className="text-xs text-slate-600">
+          <div className="pt-3 border-t border-[#e5ece8] flex flex-col sm:flex-row items-center justify-between gap-3">
+            <div className="text-[12px] text-[#52645c]">
               Ready to Add into Stock:{' '}
-              <strong className="text-emerald-700 font-mono text-sm">{readyCount} items</strong>
+              <strong className="text-[#147252] font-mono text-[13px]">{readyCount} {readyCount === 1 ? 'item' : 'items'}</strong>
               {skippedCount > 0 && (
-                <span className="ml-2 text-amber-800">
+                <span className="ml-2 text-[#8a560b]">
                   ({skippedCount} unmatched or invalid {skippedCount === 1 ? 'row' : 'rows'} will be skipped)
                 </span>
               )}
@@ -301,7 +361,7 @@ export default function WholesalerModal({
                 type="button"
                 disabled={confirming}
                 onClick={onClose}
-                className="px-4 py-2 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-700 text-sm font-medium transition disabled:opacity-50"
+                className="secondary-button"
               >
                 Cancel
               </button>
@@ -309,9 +369,9 @@ export default function WholesalerModal({
                 type="button"
                 onClick={onConfirm}
                 disabled={confirming || readyCount === 0}
-                className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold text-sm transition shadow-lg shadow-emerald-600/20 flex items-center gap-2"
+                className="primary-button"
               >
-                {confirming ? <RefreshCw size={16} className="animate-spin" /> : <CheckCircle2 size={16} />}
+                {confirming ? <RefreshCw size={15} className="animate-spin" /> : <CheckCircle2 size={15} />}
                 <span>Confirm &amp; Add Directly to Stock</span>
               </button>
             </div>

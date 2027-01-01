@@ -799,6 +799,23 @@ def build_shared_receiving_history(
     txns = db.execute(
         stmt.order_by(InventoryTransaction.created_at.desc()).limit(limit).offset(offset)
     ).all()
+    product_ids = {t.product_id for t, _, _ in txns if t.product_id is not None}
+    lot_numbers = {t.reference_id for t, _, _ in txns if t.reference_id}
+    expiry_map: dict[tuple[int, str], str] = {}
+    if product_ids and lot_numbers:
+        batches = db.scalars(
+            select(InventoryBatch).where(
+                InventoryBatch.product_id.in_(product_ids),
+                InventoryBatch.lot_number.in_(lot_numbers),
+                InventoryBatch.expiry_date.is_not(None),
+            )
+        ).all()
+        for batch in batches:
+            key = (batch.product_id, batch.lot_number)
+            iso = batch.expiry_date.isoformat()
+            prev = expiry_map.get(key)
+            if prev is None or iso < prev:
+                expiry_map[key] = iso
     return [
         {
             "id": offset + i,
@@ -811,6 +828,7 @@ def build_shared_receiving_history(
             "new_stock": t.stock_after or 0,
             "unit": product.unit or "unit",
             "lot_number": t.reference_id,
+            "expiry_date": expiry_map.get((t.product_id, t.reference_id)) if t.reference_id else None,
             "performed_by": actor_email or "System",
             "transaction_id": str(t.id),
             "note": t.note,
@@ -879,6 +897,7 @@ def serialize_shared_basket_row(row: ReorderBasketItem) -> dict[str, Any]:
         "reason": row.reason,
         "notes": row.notes,
         "unit": row.unit,
+        "expiry_date": row.product.expiry_date.isoformat() if row.product and row.product.expiry_date else None,
         "size": row.product.size if row.product else None,
         "color": row.product.color if row.product else None,
         "style": row.product.style if row.product else None,
@@ -1036,12 +1055,22 @@ def build_shared_overview(db: Session, user: User) -> dict[str, Any]:
         if item.purchase and item.purchase.purchase_date >= today - timedelta(days=90):
             recently.append(row)
 
-    suggested = [row for row in low if row["product_id"] not in {r.product_id for r in basket_rows}]
+    suggested = [
+        {
+            **row,
+            "reason": (
+                f"Low stock ({row['current_stock']}/{row['reorder_level']} {row.get('unit') or 'unit'})"
+                if row.get("reorder_level", 0) > 0 and row.get("current_stock", 0) <= row.get("reorder_level", 0)
+                else "Based on recent stock & order history"
+            ),
+        }
+        for row in low
+        if row["product_id"] not in {r.product_id for r in basket_rows}
+    ]
     orders = (
         db.scalars(
             select(PurchaseOrder)
             .options(joinedload(PurchaseOrder.items), joinedload(PurchaseOrder.supplier))
-            .where(PurchaseOrder.status != REORDER_STATUS_DRAFT)
             .order_by(PurchaseOrder.created_at.desc())
             .limit(100)
         )
@@ -1050,7 +1079,7 @@ def build_shared_overview(db: Session, user: User) -> dict[str, Any]:
     )
     completed = [
         {
-            "id": i,
+            "id": str(po.id),
             "po_number": f"PO-{str(po.id)[:8].upper()}",
             "supplier_id": str(po.supplier_id),
             "supplier_name": po.supplier.name if po.supplier else "Supplier",
@@ -1060,7 +1089,7 @@ def build_shared_overview(db: Session, user: User) -> dict[str, Any]:
             "expected_delivery": po.expected_delivery.isoformat() if po.expected_delivery else None,
             "item_count": len(po.items),
         }
-        for i, po in enumerate(orders, 1)
+        for po in orders
     ]
     history = build_shared_receiving_history(db, limit=100, offset=0)
     return {

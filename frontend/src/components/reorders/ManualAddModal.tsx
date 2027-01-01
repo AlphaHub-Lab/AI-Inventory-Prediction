@@ -1,6 +1,6 @@
 import { handleTabNavigation } from '../../lib/tabNavigation'
 import { type FormEvent, useEffect, useRef, useState } from 'react'
-import { AlertCircle, Search } from 'lucide-react'
+import { AlertCircle, Search, X } from 'lucide-react'
 import { api } from '../../lib/api'
 import { formatINR } from '../../lib/format'
 import Modal from '../Modal'
@@ -176,6 +176,11 @@ export default function ManualAddModal({
     const form = new FormData(event.currentTarget)
     const productName = String(form.get('product_name') || '').trim()
     const quantity = Number(form.get('quantity'))
+    const purchasePriceRaw = String(form.get('purchase_price') || '').trim()
+    const purchasePrice = purchasePriceRaw === '' ? 0 : Number(purchasePriceRaw)
+    const sellingPriceRaw = String(form.get('selling_price') || '').trim()
+    const sellingPrice = sellingPriceRaw === '' ? null : Number(sellingPriceRaw)
+
     if (!Number.isFinite(quantity) || quantity <= 0) {
       onError('Enter a valid quantity greater than zero.')
       return
@@ -184,26 +189,39 @@ export default function ManualAddModal({
       onError('Enter a whole-number quantity because this store tracks integer units.')
       return
     }
+    if (!Number.isFinite(purchasePrice) || purchasePrice < 0) {
+      onError('Purchase price must be zero or greater.')
+      return
+    }
+    if (sellingPrice !== null && (!Number.isFinite(sellingPrice) || sellingPrice < 0)) {
+      onError('Selling price must be zero or greater.')
+      return
+    }
 
     setManualAdding(true)
     try {
+      const payload: Record<string, unknown> = {
+        product_name: productName,
+        product_unit: String(form.get('unit') || capability.default_unit),
+        product_category: String(form.get('category') || '').trim() || null,
+        product_size: String(form.get('size') || '').trim() || null,
+        product_color: String(form.get('color') || '').trim() || null,
+        product_style: String(form.get('style') || '').trim() || null,
+        supplier_name: String(form.get('supplier_name') || '').trim() || null,
+        purchase_price: purchasePrice,
+        suggested_quantity: quantity,
+        selected_quantity: quantity,
+        source: 'manual',
+        reason: String(form.get('reason') || 'Manual replenishment order').trim(),
+        notes: 'Item added directly from the reorder page'
+      }
+      if (sellingPrice !== null && sellingPrice > 0) {
+        payload.selling_price = sellingPrice
+      }
+
       const response = await api<{ message?: string }>('/api/reorders/item', {
         method: 'POST',
-        body: JSON.stringify({
-          product_name: productName,
-          product_unit: String(form.get('unit') || capability.default_unit),
-          product_category: String(form.get('category') || '').trim() || null,
-          product_size: String(form.get('size') || '').trim() || null,
-          product_color: String(form.get('color') || '').trim() || null,
-          product_style: String(form.get('style') || '').trim() || null,
-          supplier_name: String(form.get('supplier_name') || '').trim() || null,
-          purchase_price: Number(form.get('purchase_price') || 0),
-          suggested_quantity: quantity,
-          selected_quantity: quantity,
-          source: 'manual',
-          reason: String(form.get('reason') || 'Manual replenishment order').trim(),
-          notes: 'Item added directly from the reorder page'
-        })
+        body: JSON.stringify(payload)
       })
       setSearchQuery('')
       setSearchResults([])
@@ -226,20 +244,26 @@ export default function ManualAddModal({
       closeOnBackdrop={!manualAdding}
       titleId="manual-reorder-heading"
       backdropClassName="modal-backdrop"
-      className="max-w-2xl! p-5 md:p-6 space-y-4 w-full"
+      className="max-w-2xl! w-full space-y-4"
     >
-      <div className="flex items-center justify-between gap-3 border-b border-slate-200 pb-3">
+      <div className="modal-header mb-0 pb-3 border-b border-[#e5ece8]">
         <div>
-          <p className="eyebrow">MANUAL REPLENISHMENT</p>
-          <h2 id="manual-reorder-heading" className="text-lg font-bold">Add to Reorder Basket</h2>
-          <p className="text-sm subtle-text mt-1">Choose a catalog item or enter something new to order.</p>
+          <p className="eyebrow m-0">MANUAL REPLENISHMENT</p>
+          <h2 id="manual-reorder-heading" className="mt-1">Add to Reorder Basket</h2>
+          <p className="text-[12px] text-[#52645c] m-0 mt-1">Choose a catalog item or enter something new to order.</p>
         </div>
-        <button type="button" disabled={manualAdding} onClick={onClose} className="secondary-button">
-          Close
+        <button
+          type="button"
+          className="icon-button"
+          aria-label="Close add item modal"
+          disabled={manualAdding}
+          onClick={onClose}
+        >
+          <X size={18} />
         </button>
       </div>
 
-      <div className="flex flex-wrap gap-2" role="tablist" onKeyDown={handleTabNavigation} aria-label="Choose reorder item source">
+      <div className="studio-tabs px-0" role="tablist" onKeyDown={handleTabNavigation} aria-label="Choose reorder item source">
         <button
           type="button"
           role="tab"
@@ -248,7 +272,7 @@ export default function ManualAddModal({
             setManualEntryMode('catalog')
             setDuplicatePrompt(null)
           }}
-          className={manualEntryMode === 'catalog' ? 'primary-button' : 'secondary-button'}
+          className={`studio-tab ${manualEntryMode === 'catalog' ? 'active' : ''}`}
         >
           From inventory
         </button>
@@ -261,24 +285,27 @@ export default function ManualAddModal({
             setSelectedProduct(null)
             setDuplicatePrompt(null)
           }}
-          className={manualEntryMode === 'new' ? 'primary-button' : 'secondary-button'}
+          className={`studio-tab ${manualEntryMode === 'new' ? 'active' : ''}`}
         >
           New product
         </button>
       </div>
 
       {duplicatePrompt && manualEntryMode === 'catalog' && (
-        <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-800 space-y-3">
+        <div
+          className="p-4 rounded-[10px] space-y-3"
+          style={{ background: '#fff7e4', border: '1px solid #f0dcaa', color: '#8a560b' }}
+        >
           <div className="flex items-start gap-2">
             <AlertCircle size={18} className="shrink-0 mt-0.5" />
             <div>
               <strong>Already in the active reorder list</strong>
-              <p className="text-sm mt-1">
+              <p className="text-[13px] mt-1 mb-0">
                 {duplicatePrompt.product_name} is pending with quantity {duplicatePrompt.current_requested_quantity}.
               </p>
             </div>
           </div>
-          <div className="flex flex-wrap gap-2 pt-2 border-t border-amber-200">
+          <div className="flex flex-wrap gap-2 pt-2 border-t border-[#f0dcaa]">
             <button type="button" disabled={manualAdding} onClick={() => void handleManualAddSubmit('increase')} className="primary-button">
               Increase by {duplicatePrompt.new_quantity}
             </button>
@@ -294,30 +321,34 @@ export default function ManualAddModal({
 
       {manualEntryMode === 'catalog' && !duplicatePrompt && (
         <div className="space-y-4" role="tabpanel" aria-label="Add from inventory">
-          <label className="text-sm font-medium block">
+          <label className="text-[12px] font-semibold text-[#4e6059] grid gap-1.5">
             Search inventory (name, SKU, barcode, or variant)
-            <div className="relative mt-1.5">
-              <Search size={16} className="absolute left-3 top-3 text-slate-600" />
+            <div className="search w-full">
+              <Search size={15} />
               <input
                 type="search"
+                style={{ width: '100%', minHeight: 38 }}
                 placeholder={`e.g. ${isClothing ? 'T-Shirt, Black M…' : 'Flour, Paracetamol, Pen…'}`}
                 value={searchQuery}
                 onChange={(event) => searchCatalog(event.target.value)}
-                className="w-full pl-9 pr-4 py-2 rounded-xl border border-slate-300 bg-white text-sm"
               />
             </div>
           </label>
-          {searchingCatalog && <div className="text-sm subtle-text py-2">Searching inventory…</div>}
+          {searchingCatalog && <div className="text-[13px] subtle-text py-2">Searching inventory…</div>}
           {searchError && (
-            <div role="alert" className="text-sm text-rose-700 bg-rose-50 border border-rose-200 rounded-lg px-3 py-2">
+            <div
+              role="alert"
+              className="error-state text-left text-[12px]"
+              style={{ padding: '10px 12px', border: '1px solid #f2c6c2' }}
+            >
               {searchError}
             </div>
           )}
           {!searchingCatalog && !searchError && searchQuery.trim().length > 0 && !selectedProduct && searchResults.length === 0 && (
-            <div className="text-sm subtle-text py-2">No matching inventory items found.</div>
+            <div className="text-[13px] subtle-text py-2">No matching inventory items found.</div>
           )}
           {searchResults.length > 0 && !selectedProduct && (
-            <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-100">
+            <div className="max-h-56 overflow-y-auto rounded-[10px] border border-[#e3e9e5] divide-y divide-[#edf1ee]">
               {searchResults.map((item) => (
                 <button
                   type="button"
@@ -327,19 +358,19 @@ export default function ManualAddModal({
                     const target = item.target_stock && item.target_stock > 0 ? item.target_stock : item.reorder_level * 2
                     setManualAddQty(String(Math.max(target - item.current_stock, 1)))
                   }}
-                  className="w-full p-3 text-left hover:bg-slate-50 flex items-center justify-between gap-3"
+                  className="w-full p-3 text-left hover:bg-[#f0f8f4] flex items-center justify-between gap-3 transition"
                 >
                   <span>
-                    <strong className="block">
+                    <strong className="block text-[#17382e]">
                       {item.product_name}
                       {isClothing && (item.color || item.size) ? ` · ${item.color || ''} ${item.size || ''}` : ''}
                     </strong>
-                    <small className="subtle-text">
+                    <small className="subtle-text sku-cell">
                       {item.sku}
                       {item.barcode ? ` · ${item.barcode}` : ''}
                     </small>
                   </span>
-                  <span className="text-right text-sm">
+                  <span className="text-right text-[12px] text-[#18352d]">
                     Stock {item.current_stock} {item.unit}
                     <small className="block subtle-text">Cost {formatINR(item.purchase_price)}</small>
                   </span>
@@ -348,32 +379,34 @@ export default function ManualAddModal({
             </div>
           )}
           {selectedProduct && (
-            <div className="grid gap-3 md:grid-cols-2 items-end rounded-xl border border-slate-200 p-4">
-              <div className="md:col-span-2">
-                <strong>{selectedProduct.product_name}</strong>
-                <p className="text-sm subtle-text">
+            <div className="panel space-y-3" style={{ background: '#f8fbf9' }}>
+              <div>
+                <strong className="text-[#17382e]">{selectedProduct.product_name}</strong>
+                <p className="text-[12px] subtle-text m-0 mt-0.5">
                   Current stock {selectedProduct.current_stock}/{selectedProduct.reorder_level} {selectedProduct.unit || 'units'}
                 </p>
               </div>
-              <label>
-                Requested quantity
-                <input
-                  type="number"
-                  step={allowDecimals ? 'any' : '1'}
-                  min={allowDecimals ? '0.001' : '1'}
-                  value={manualAddQty}
-                  onChange={(event) => setManualAddQty(event.target.value)}
-                />
-              </label>
-              <label>
-                Reason / notes
-                <input
-                  value={manualAddReason}
-                  onChange={(event) => setManualAddReason(event.target.value)}
-                  placeholder="e.g. Expected demand"
-                />
-              </label>
-              <div className="md:col-span-2 flex justify-end gap-2">
+              <div className="form-grid grid-cols-1 sm:grid-cols-2" style={{ margin: 0 }}>
+                <label>
+                  Requested quantity
+                  <input
+                    type="number"
+                    step={allowDecimals ? 'any' : '1'}
+                    min={allowDecimals ? '0.001' : '1'}
+                    value={manualAddQty}
+                    onChange={(event) => setManualAddQty(event.target.value)}
+                  />
+                </label>
+                <label>
+                  Reason / notes
+                  <input
+                    value={manualAddReason}
+                    onChange={(event) => setManualAddReason(event.target.value)}
+                    placeholder="e.g. Expected demand"
+                  />
+                </label>
+              </div>
+              <div className="flex justify-end gap-2 pt-2 border-t border-[#e5ece8]">
                 <button type="button" className="secondary-button" onClick={() => setSelectedProduct(null)}>
                   Change item
                 </button>
@@ -393,10 +426,10 @@ export default function ManualAddModal({
 
       {manualEntryMode === 'new' && (
         <form onSubmit={handleAddUnlistedProduct} className="space-y-4" role="tabpanel" aria-label="Add new product">
-          <p className="text-sm subtle-text">
+          <p className="text-[12px] subtle-text m-0">
             This creates a zero-stock local catalog entry and adds the requested quantity to the reorder basket. Stock is added when delivery is received.
           </p>
-          <div className="form-grid">
+          <div className="form-grid grid-cols-1 sm:grid-cols-2" style={{ margin: 0 }}>
             <label>
               Product name
               <input name="product_name" minLength={2} maxLength={180} required placeholder="Enter any item to order" />
@@ -440,6 +473,13 @@ export default function ManualAddModal({
               <input name="purchase_price" type="number" min="0" step="0.01" defaultValue="0" />
             </label>
             <label>
+              Selling Price (₹)
+              <input name="selling_price" type="number" min="0" step="0.01" placeholder="Optional" />
+              <small className="font-normal text-[#52645c] text-[11px]">
+                Leave blank/0 to save as draft until priced.
+              </small>
+            </label>
+            <label>
               Requested quantity
               <input
                 name="quantity"
@@ -450,12 +490,12 @@ export default function ManualAddModal({
                 defaultValue="10"
               />
             </label>
-            <label className="field-wide">
+            <label>
               Reason / notes
               <input name="reason" maxLength={500} defaultValue="Manual replenishment order" />
             </label>
           </div>
-          <div className="flex justify-end">
+          <div className="flex justify-end pt-2 border-t border-[#e5ece8]">
             <button type="submit" disabled={manualAdding} className="primary-button">
               {manualAdding ? 'Creating…' : 'Create item and add to basket'}
             </button>

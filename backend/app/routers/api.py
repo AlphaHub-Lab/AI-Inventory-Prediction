@@ -24,7 +24,7 @@ from ..config import cookie_params, get_settings, is_production_env
 from ..db import Base, engine, get_db
 from ..dependencies import get_current_user, require_permission, require_roles
 from ..models import (AuditLog, AuthSession, Business, Category, ChatbotConversation, ChatbotMessage, CheckoutItem, CheckoutTransaction, DatabaseRegistry, ExpiryAlert, Forecast, InventoryBatch, InventoryTransaction, OwnerEmailVerification,
-                      KnowledgeChunk, KnowledgeDocument, ModelRun, Product, PurchaseOrder, PurchaseOrderItem, ReorderRecommendation,
+                      KnowledgeChunk, KnowledgeDocument, ModelRun, Product, PurchaseOrder, PurchaseOrderItem, ReorderBasketItem, ReorderRecommendation,
                       Sale, Supplier, User, UserPermission, WastePrediction)
 from ..schemas import (AdminUserUpdate, BatchInput, BulkBatchInput, BusinessCreate, BusinessStatusUpdate, OwnerEmailCodeRequest, OwnerEmailCodeVerify, CategoryInput, ChatRequest, CheckoutInput, ConvertReordersInput, ForecastRequest, KnowledgeInput, LoginRequest, PermissionUpdate, POReceiveInput, ProductInput, PurchaseOrderInput,
                        RefreshRequest, ReorderAction, SaleInput, StatusUpdate, StockAdjustment, SupplierInput, TokenResponse, UserCreate, UserRead, WeightStockAdjustment,
@@ -134,8 +134,17 @@ def audit(db: Session, user: User | None, action: str, entity: str, entity_id: i
 
 
 def product_data(product: Product) -> dict:
+    purchase_price = getattr(product, "purchase_price", None)
+    mrp = getattr(product, "mrp", None)
+    gst_percentage = getattr(product, "gst_percentage", None)
     return {"id": product.id, "sku": product.sku, "name": product.name, "category_id": product.category_id, "category_name": product.category.name if product.category else None,
-            "unit": product.unit, "price": float(product.price), "supplier_id": product.supplier_id, "supplier_name": product.supplier.name if product.supplier else None,
+            "barcode": getattr(product, "barcode", None), "brand": getattr(product, "brand", None),
+            "subcategory": getattr(product, "subcategory", None), "description": getattr(product, "description", None),
+            "unit": product.unit, "price": float(product.price),
+            "purchase_price": float(purchase_price) if purchase_price is not None else None,
+            "mrp": float(mrp) if mrp is not None else None,
+            "gst_percentage": float(gst_percentage) if gst_percentage is not None else None,
+            "supplier_id": product.supplier_id, "supplier_name": product.supplier.name if product.supplier else None,
             "manufacturing_date": product.manufacturing_date, "expiry_date": product.expiry_date, "current_stock": product.current_stock, "minimum_stock": product.minimum_stock,
             "maximum_stock": product.maximum_stock, "reorder_point": product.reorder_point, "safety_stock": product.safety_stock, "target_service_level": product.target_service_level, "lead_time_days": product.lead_time_days,
             "status": product.status, "is_weight_based": product.is_weight_based, "category_is_grocery": bool(product.category and product.category.is_grocery),
@@ -1177,6 +1186,7 @@ def list_suppliers(db: Session = Depends(get_db), _: User = Depends(require_perm
             "name": s.name,
             "email": s.email,
             "phone": s.phone,
+            "gstin": s.gstin,
             "lead_time_days": s.lead_time_days,
             "minimum_order_quantity": s.minimum_order_quantity,
             "reliability_score": s.reliability_score,
@@ -1188,7 +1198,23 @@ def list_suppliers(db: Session = Depends(get_db), _: User = Depends(require_perm
 
 @api.post("/suppliers", status_code=201, tags=["suppliers"])
 def create_supplier(body: SupplierInput, db: Session = Depends(get_db), user: User = Depends(require_roles("admin", "business_owner"))):
-    supplier = Supplier(**body.model_dump()); db.add(supplier); db.flush(); audit(db, user, "create", "supplier", supplier.id); db.commit()
+    dup_query = db.query(Supplier.id).filter(func.lower(Supplier.name) == body.name.strip().lower())
+    if user.business_id is not None:
+        dup_query = dup_query.filter(Supplier.business_id == user.business_id)
+    if dup_query.first():
+        raise HTTPException(409, "A supplier with this name already exists.")
+    values = body.model_dump()
+    if user.business_id is not None:
+        values["business_id"] = user.business_id
+    supplier = Supplier(**values)
+    db.add(supplier)
+    try:
+        db.flush()
+        audit(db, user, "create", "supplier", supplier.id)
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "A supplier with this name already exists.") from exc
     return {"id": supplier.id, **body.model_dump()}
 
 
@@ -1197,8 +1223,22 @@ def update_supplier(supplier_id: str, body: SupplierInput, db: Session = Depends
     parsed_supplier_id = _parse_id(db, supplier_id, "supplier_id")
     supplier = db.get(Supplier, parsed_supplier_id)
     if not supplier: raise HTTPException(404, "Supplier not found")
+    dup_query = db.query(Supplier.id).filter(
+        func.lower(Supplier.name) == body.name.strip().lower(),
+        Supplier.id != supplier.id,
+    )
+    if user.business_id is not None:
+        dup_query = dup_query.filter(Supplier.business_id == user.business_id)
+    if dup_query.first():
+        raise HTTPException(409, "A supplier with this name already exists.")
     for field, value in body.model_dump().items(): setattr(supplier, field, value)
-    audit(db, user, "update", "supplier", supplier.id); db.commit(); return {"id": supplier.id, **body.model_dump()}
+    audit(db, user, "update", "supplier", supplier.id)
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "A supplier with this name already exists.") from exc
+    return {"id": supplier.id, **body.model_dump()}
 
 
 @api.get("/products", tags=["products"])
@@ -1232,6 +1272,9 @@ def create_product(body: ProductInput, db: Session = Depends(get_db), user: User
     sku = _next_product_sku(db, business_id)
     values = body.model_dump(exclude={"sku"})
     values["supplier_id"] = supplier_id
+    for optional_field in ("barcode", "mrp", "brand", "gst_percentage"):
+        if optional_field not in body.model_fields_set:
+            values.pop(optional_field, None)
     item = Product(**{**values, "sku": sku}); db.add(item); db.flush()
     if item.current_stock:
         record_inventory_movement(db, item, transaction_type="opening_balance", user=user,
@@ -1271,6 +1314,9 @@ def update_product(product_id: int, body: ProductInput, db: Session = Depends(ge
         values.pop("target_service_level", None)
     if "purchase_price" not in body.model_fields_set:
         values.pop("purchase_price", None)
+    for optional_field in ("barcode", "mrp", "brand", "gst_percentage"):
+        if optional_field not in body.model_fields_set:
+            values.pop(optional_field, None)
     for field, value in values.items(): setattr(product, field, value)
     if old_stock != product.current_stock:
         record_inventory_movement(db, product, transaction_type="adjustment", user=user,
@@ -2003,26 +2049,32 @@ def list_forecasts(
 ):
     today = business_today()
     end_date = today + timedelta(days=horizon_days)
-    query = db.query(Forecast).filter(Forecast.forecast_date > today, Forecast.forecast_date <= end_date)
+    query = (
+        db.query(Forecast, Product)
+        .join(Product, Product.id == Forecast.product_id)
+        .filter(Forecast.forecast_date > today, Forecast.forecast_date <= end_date)
+    )
     if product_id:
         query = query.filter(Forecast.product_id == product_id)
 
-    rows = query.order_by(Forecast.forecast_date.asc()).limit(300).all()
+    horizon_pairs = query.filter(Forecast.horizon_days == horizon_days).order_by(Forecast.forecast_date.asc()).limit(2000).all()
+    pairs = horizon_pairs if horizon_pairs else query.order_by(Forecast.forecast_date.asc()).limit(2000).all()
 
-    if (not rows or (product_id and len(rows) < horizon_days)) and product_id:
+    if (not pairs or (product_id and len(pairs) < horizon_days)) and product_id:
         p_obj = db.get(Product, product_id)
         if p_obj:
-            rows = forecast_product(db, p_obj, horizon_days, persist=False)
-
-    product_ids = {f.product_id for f in rows}
-    products = {p.id: p for p in db.query(Product).filter(Product.id.in_(product_ids)).all()} if product_ids else {}
+            generated_rows = forecast_product(db, p_obj, horizon_days, persist=False)
+            pairs = [(f, p_obj) for f in generated_rows]
 
     return [
         {
             "id": f.id,
             "product_id": f.product_id,
-            "product_name": products[f.product_id].name if f.product_id in products else f"Product #{f.product_id}",
-            "sku": products[f.product_id].sku if f.product_id in products else "—",
+            "product_name": p.name if p else f"Product #{f.product_id}",
+            "sku": p.sku if p else "—",
+            "current_stock": int(p.current_stock or 0) if p else 0,
+            "reorder_point": int(p.reorder_point or 0) if p else 0,
+            "unit": (p.unit or "unit") if p else "unit",
             "forecast_date": f.forecast_date.isoformat() if f.forecast_date else None,
             "predicted_quantity": float(f.predicted_quantity),
             "horizon_days": f.horizon_days,
@@ -2030,7 +2082,7 @@ def list_forecasts(
             "model_version": f.model_version,
             "created_at": f.created_at.isoformat() if f.created_at else None,
         }
-        for f in rows
+        for f, p in pairs
     ]
 
 
@@ -2180,9 +2232,11 @@ def list_pos(db: Session = Depends(get_db), _: User = Depends(require_permission
     return [
         {
             "id": po.id,
+            "po_number": f"PO-{str(po.id)[:8].upper()}",
             "supplier_id": po.supplier_id,
             "supplier_name": po.supplier.name if po.supplier else "Unknown Supplier",
             "status": po.status,
+            "total_amount": float(sum((Decimal(str(i.unit_price or 0)) * int(i.quantity or 0)) for i in po.items)),
             "expected_delivery": po.expected_delivery,
             "created_at": po.created_at,
             "items": [
@@ -2305,6 +2359,26 @@ def receive_po(po_id: str, body: POReceiveInput, db: Session = Depends(get_db), 
             if line.expiry_date and (not product.expiry_date or line.expiry_date < product.expiry_date):
                 product.expiry_date = line.expiry_date
             item.received_quantity = (item.received_quantity or 0) + line.received_quantity
+            basket_query = db.query(ReorderBasketItem).filter(
+                ReorderBasketItem.product_id == item.product_id,
+                ReorderBasketItem.status == "ordered",
+            )
+            if po.business_id is not None:
+                basket_query = basket_query.filter(ReorderBasketItem.business_id == po.business_id)
+            remaining_to_sync = int(line.received_quantity)
+            for basket_row in basket_query.order_by(ReorderBasketItem.created_at.asc()).with_for_update().all():
+                if remaining_to_sync <= 0:
+                    break
+                selected_qty = int(basket_row.selected_quantity or 0)
+                current_recv = int(basket_row.received_quantity or 0)
+                gap = max(selected_qty - current_recv, 0)
+                if gap <= 0:
+                    basket_row.status = "received"
+                    continue
+                applied = min(remaining_to_sync, gap)
+                basket_row.received_quantity = current_recv + applied
+                basket_row.status = "received" if basket_row.received_quantity >= selected_qty else "partially_received"
+                remaining_to_sync -= applied
             record_inventory_movement(db, product, transaction_type="receipt", user=user,
                                       quantity_before=stock_before, quantity_after=product.current_stock,
                                       source="purchase_order", reference_id=f"{po.id}:{item.id}:{batch.id}",

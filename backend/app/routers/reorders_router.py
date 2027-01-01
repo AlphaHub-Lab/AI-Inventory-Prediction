@@ -1966,7 +1966,7 @@ def create_purchase_order_from_reorder(
     user: User = Depends(require_permission(ORDER_PERMISSION_CREATE)),
     local_db: Session = Depends(get_local_db)
 ):
-    """Generate a draft Purchase Order from selected reorder items with strict supplier validation."""
+    """Generate draft Purchase Order(s) from selected reorder items, grouped by supplier."""
     if not body.reorder_item_ids:
         raise HTTPException(400, "Please select at least one reorder item.")
 
@@ -1997,69 +1997,91 @@ def create_purchase_order_from_reorder(
         }
         for i in items
     ]
-    # Strictly reject items assigned to another supplier instead of reassigning them to body.supplier_id.
     grouped = group_items_by_supplier(
         item_dicts,
         fallback_supplier_id=body.supplier_id,
-        strict_supplier_id=body.supplier_id,
         allow_unassigned_fallback=True,
     )
-    selected_items = [row for row in grouped.get(str(body.supplier_id), []) if row["remaining_qty"] > 0]
-    if not selected_items:
-        raise HTTPException(422, "Selected reorder items have no remaining quantities.")
+    created_po_ids: list[int] = []
+    po_numbers: list[str] = []
+    total_amount = 0.0
+    total_items_count = 0
+    expected_delivery = (
+        body.expected_delivery
+        if body.expected_delivery
+        else (business_today() + timedelta(days=DEFAULT_PO_DELIVERY_DAYS)).isoformat()
+    )
 
-    po_number = f"PO-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
-    total_amount = sum(i["remaining_qty"] * i["purchase_price"] for i in selected_items)
+    for group_supplier_id, group_rows in grouped.items():
+        selected_items = [row for row in group_rows if row["remaining_qty"] > 0]
+        if not selected_items:
+            continue
+        supplier_id_int = int(group_supplier_id)
+        po_number = f"PO-{datetime.now(timezone.utc).strftime('%Y%m%d')}-{uuid.uuid4().hex[:4].upper()}"
+        group_total = sum(i["remaining_qty"] * i["purchase_price"] for i in selected_items)
 
-    po_res = local_db.execute(text("""
-        INSERT INTO purchase_orders (
-            po_number, supplier_id, status, total_amount, expected_delivery, created_by
-        ) VALUES (
-            :po_num, :sid, :status, :tot, :exp, :user
-        ) RETURNING id
-    """), {
-        "po_num": po_number,
-        "sid": body.supplier_id,
-        "status": REORDER_STATUS_DRAFT,
-        "tot": round(total_amount, 2),
-        "exp": body.expected_delivery if body.expected_delivery else (business_today() + timedelta(days=DEFAULT_PO_DELIVERY_DAYS)).isoformat(),
-        "user": user.email,
-    })
-    po_id = po_res.fetchone()[0]
-
-    for item in selected_items:
-        qty = item["remaining_qty"]
-        cost = item["purchase_price"]
-        local_db.execute(text("""
-            INSERT INTO purchase_order_items (
-                purchase_order_id, product_id, product_name, quantity, unit_price, line_total
+        po_res = local_db.execute(text("""
+            INSERT INTO purchase_orders (
+                po_number, supplier_id, status, total_amount, expected_delivery, created_by
             ) VALUES (
-                :po_id, :pid, :name, :qty, :cost, :tot
-            )
+                :po_num, :sid, :status, :tot, :exp, :user
+            ) RETURNING id
         """), {
-            "po_id": po_id,
-            "pid": item["product_id"],
-            "name": item["product_name"],
-            "qty": qty,
-            "cost": cost,
-            "tot": round(qty * cost, 2)
+            "po_num": po_number,
+            "sid": supplier_id_int,
+            "status": REORDER_STATUS_DRAFT,
+            "tot": round(group_total, 2),
+            "exp": expected_delivery,
+            "user": user.email,
         })
+        po_id = po_res.fetchone()[0]
 
-    ordered_ids = [item["id"] for item in selected_items]
-    local_db.execute(text("""
-        UPDATE reorder_list
-        SET status = 'ordered', supplier_id = COALESCE(supplier_id, :sid), updated_at = NOW()
-        WHERE id = ANY(:ids)
-    """), {"ids": ordered_ids, "sid": body.supplier_id})
+        for item in selected_items:
+            qty = item["remaining_qty"]
+            cost = item["purchase_price"]
+            local_db.execute(text("""
+                INSERT INTO purchase_order_items (
+                    purchase_order_id, product_id, product_name, quantity, unit_price, line_total
+                ) VALUES (
+                    :po_id, :pid, :name, :qty, :cost, :tot
+                )
+            """), {
+                "po_id": po_id,
+                "pid": item["product_id"],
+                "name": item["product_name"],
+                "qty": qty,
+                "cost": cost,
+                "tot": round(qty * cost, 2)
+            })
+
+        ordered_ids = [item["id"] for item in selected_items]
+        local_db.execute(text("""
+            UPDATE reorder_list
+            SET status = 'ordered', supplier_id = COALESCE(supplier_id, :sid), updated_at = NOW()
+            WHERE id = ANY(:ids)
+        """), {"ids": ordered_ids, "sid": supplier_id_int})
+
+        created_po_ids.append(po_id)
+        po_numbers.append(po_number)
+        total_amount += group_total
+        total_items_count += len(selected_items)
+
+    if not po_numbers:
+        raise HTTPException(422, "Selected reorder items have no remaining quantities.")
 
     local_db.commit()
 
     return {
-        "message": f"Purchase Order {po_number} created successfully.",
-        "purchase_order_id": po_id,
-        "po_number": po_number,
+        "message": (
+            f"Purchase Order {po_numbers[0]} created successfully."
+            if len(po_numbers) == 1
+            else f"Created {len(po_numbers)} draft purchase orders, grouped by supplier."
+        ),
+        "purchase_order_id": created_po_ids[0],
+        "po_number": ", ".join(po_numbers),
+        "po_numbers": po_numbers,
         "total_amount": round(total_amount, 2),
-        "items_count": len(selected_items)
+        "items_count": total_items_count
     }
 
 

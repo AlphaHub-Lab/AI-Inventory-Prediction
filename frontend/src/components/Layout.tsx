@@ -48,9 +48,8 @@ const allLinks: NavLinkItem[] = [
   { key: 'analytics', label: 'What-If Simulation', icon: BarChart3, generalAi: true },
   { key: 'chat', label: 'AI Copilot Chat', icon: Bot, generalAi: true },
   { key: 'knowledge', label: 'Knowledge Base (RAG)', icon: FileText, generalAi: true },
-  { key: 'models', label: 'Model Evaluation', icon: BrainCircuit, generalAi: true },
-  { key: 'users', label: 'Associate Management', icon: Users, ownerOnly: true },
-  { key: 'settings', label: 'System Settings', icon: Boxes },
+  { key: 'users', label: 'User Enroll', icon: Users, ownerOnly: true },
+  { key: 'settings', label: 'System Settings', icon: Boxes, adminOnly: true },
   { key: 'admin', label: 'Administrator Portal', icon: ShieldCheck, adminOnly: true },
 ]
 
@@ -72,8 +71,8 @@ export function canAccessPage(user: User, page: PageKey): boolean {
     return true
   }
 
-  // Business Owner sees all business tools, receipt AI, general AI, and associate management
-  return !link.adminOnly
+  // Business Owner sees business tools, receipt AI, general AI, and User Enroll (not admin/settings)
+  return !link.adminOnly && page !== 'settings'
 }
 
 export default function Layout({

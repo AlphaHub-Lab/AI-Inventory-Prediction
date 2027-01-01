@@ -281,23 +281,79 @@ def save_shared_receipt(
     return receipt.id
 
 
-def serialize_receipt(receipt: ReceiptImport, supplier_gstin: str | None = None, *, include_items: bool = True) -> dict[str, Any]:
+def _summarize_receipt_items(items: list[Any]) -> dict[str, Any]:
+    expiries = [row.expiry_date for row in items if getattr(row, "expiry_date", None) is not None]
+    batches = sorted({
+        batch.strip()
+        for row in items
+        if (batch := getattr(row, "batch_number", None)) and batch.strip()
+    })
+    if len(batches) > 3:
+        batch_summary = f"{', '.join(batches[:3])} (+{len(batches) - 3} more)"
+    elif batches:
+        batch_summary = ", ".join(batches)
+    else:
+        batch_summary = None
+    return {
+        "item_count": len(items),
+        "earliest_expiry": min(expiries).isoformat() if expiries else None,
+        "batch_summary": batch_summary,
+    }
+
+
+def serialize_receipt(
+    receipt: ReceiptImport,
+    supplier_gstin: str | None = None,
+    *,
+    include_items: bool = True,
+    purchase: Purchase | None = None,
+    item_summary: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     resolved_gstin = supplier_gstin
-    if include_items and not resolved_gstin and receipt.supplier_id is not None:
-        session = object_session(receipt)
-        if session is not None:
-            resolved_gstin = session.scalar(select(Supplier.gstin).where(Supplier.id == receipt.supplier_id).limit(1))
+    resolved_purchase = purchase
+    session = object_session(receipt) if include_items else None
+    if include_items and not resolved_gstin and receipt.supplier_id is not None and session is not None:
+        resolved_gstin = session.scalar(select(Supplier.gstin).where(Supplier.id == receipt.supplier_id).limit(1))
+    if include_items and resolved_purchase is None and receipt.supplier_id is not None and receipt.invoice_number and session is not None:
+        resolved_purchase = session.scalar(
+            select(Purchase)
+            .where(
+                Purchase.supplier_id == receipt.supplier_id,
+                Purchase.invoice_number == receipt.invoice_number,
+            )
+            .limit(1)
+        )
     if not resolved_gstin and isinstance(receipt.raw_extraction_json, dict):
         resolved_gstin = receipt.raw_extraction_json.get("supplier_gstin")
+    summary = (
+        item_summary
+        if item_summary is not None
+        else (_summarize_receipt_items(receipt.items) if include_items else {"item_count": 0, "earliest_expiry": None, "batch_summary": None})
+    )
+    payment_status = (
+        resolved_purchase.payment_status or "PAID"
+        if resolved_purchase is not None
+        else ("PENDING" if receipt.processing_status != "imported" else "PAID")
+    )
+    updated_at = getattr(receipt, "updated_at", None)
     return {
         "id": receipt.id, "file_name": receipt.file_name, "uploaded_by": receipt.uploaded_by,
+        "supplier_id": str(receipt.supplier_id) if receipt.supplier_id is not None else None,
         "supplier_name": receipt.supplier_name_extracted,
         "supplier_gstin": resolved_gstin,
         "invoice_number": receipt.invoice_number,
         "invoice_date": receipt.invoice_date.isoformat() if receipt.invoice_date else None,
-        "processing_status": receipt.processing_status, "subtotal": float(receipt.subtotal or 0),
+        "processing_status": receipt.processing_status,
+        "duplicate_warning": bool(getattr(receipt, "duplicate_warning", False)),
+        "purchase_id": resolved_purchase.id if resolved_purchase is not None else None,
+        "payment_status": payment_status,
+        "item_count": summary["item_count"],
+        "earliest_expiry": summary["earliest_expiry"],
+        "batch_summary": summary["batch_summary"],
+        "subtotal": float(receipt.subtotal or 0),
         "gst_amount": float(receipt.gst_amount or 0), "total_amount": float(receipt.total_amount or 0),
         "ai_confidence": float(receipt.ai_confidence or 0), "created_at": receipt.created_at.isoformat() if receipt.created_at else None,
+        "updated_at": updated_at.isoformat() if updated_at else None,
         "confirmed_at": receipt.confirmed_at.isoformat() if receipt.confirmed_at else None,
         "confirmed_by": receipt.confirmed_by,
         "items": [{
@@ -342,6 +398,9 @@ def confirm_shared_receipt(
         items = payload.get("items") or []
         if not supplier_name or not invoice_number or not items:
             raise HTTPException(422, "Verified supplier, invoice number, date, and at least one item are required.")
+        payment_status = str(payload.get("payment_status") or "PAID").strip().upper()
+        if payment_status not in {"PAID", "PENDING"}:
+            raise HTTPException(422, "Payment status must be PAID or PENDING.")
 
         supplier = db.scalar(select(Supplier).where(func.lower(Supplier.name) == supplier_name.lower()).limit(1))
         if supplier is None:
@@ -357,8 +416,11 @@ def confirm_shared_receipt(
         if duplicate_purchase:
             raise HTTPException(409, "This supplier invoice has already been imported.")
 
-        prepared: list[tuple[dict[str, Any], Product, int, Decimal, Decimal | None, Decimal | None]] = []
-        receipt_items_by_id = {row.id: row for row in receipt.items}
+        prepared: list[tuple[dict[str, Any], Product, int, Decimal, Decimal | None, Decimal | None, str]] = []
+        original_items = list(receipt.items)
+        receipt_items_by_id = {row.id: row for row in original_items}
+        submitted_ids: set[int] = set()
+        fallback_batch = _trunc(f"INV-{invoice_number}", 80) or f"RCPT-{import_id}"
         for item in items:
             qty_dec = _to_decimal(item.get("quantity", 0), "quantity")
             cost = _to_decimal(item.get("purchase_price", 0), "purchase_price")
@@ -423,11 +485,14 @@ def confirm_shared_receipt(
                 if mrp_value < 0:
                     raise HTTPException(422, "MRP must be zero or greater.")
 
+            batch_value = _trunc(item.get("batch_number"), 80) or fallback_batch
+            expiry_value = _date_or_none(item.get("expiry_date"))
             receipt_item_id = item.get("id")
             if receipt_item_id is not None:
                 receipt_item = receipt_items_by_id.get(int(receipt_item_id))
                 if receipt_item is None:
                     raise HTTPException(422, "A receipt line does not belong to this import.")
+                submitted_ids.add(int(receipt_item_id))
                 receipt_item.raw_product_name = _trunc(item.get("raw_product_name") or receipt_item.raw_product_name, 255) or receipt_item.raw_product_name
                 receipt_item.matched_product_id = product.id
                 receipt_item.quantity = qty_dec
@@ -436,15 +501,42 @@ def confirm_shared_receipt(
                 receipt_item.mrp = mrp_value if mrp_value is not None and mrp_value > 0 else None
                 receipt_item.purchase_price = cost
                 receipt_item.gst_percentage = gst
-                receipt_item.batch_number = _trunc(item.get("batch_number"), 80)
-                receipt_item.expiry_date = _date_or_none(item.get("expiry_date"))
+                receipt_item.batch_number = batch_value
+                receipt_item.expiry_date = expiry_value
                 receipt_item.review_status = "verified"
                 receipt_item.edited_by = _trunc(user_email, 255)
-            prepared.append((item, product, int(qty_dec), cost, gst, mrp_value))
+            else:
+                db.add(ReceiptImportItem(
+                    business_id=business_id,
+                    receipt_import_id=receipt.id,
+                    raw_product_name=_trunc(item.get("raw_product_name"), 255) or product.name,
+                    matched_product_id=product.id,
+                    match_source="manual",
+                    master_product_id=_trunc(item.get("master_product_id"), 100),
+                    quantity=qty_dec,
+                    unit=_trunc(item.get("unit"), 30) or "unit",
+                    barcode=_trunc(item.get("barcode"), 100),
+                    serial_number=_trunc(item.get("serial_number"), 100),
+                    mrp=mrp_value if mrp_value is not None and mrp_value > 0 else None,
+                    purchase_price=cost,
+                    gst_percentage=gst,
+                    batch_number=batch_value,
+                    expiry_date=expiry_value,
+                    confidence_score=100,
+                    confidence_level="HIGH",
+                    review_status="verified",
+                    edited_by=_trunc(user_email, 255),
+                ))
+            prepared.append((item, product, int(qty_dec), cost, gst, mrp_value, batch_value))
 
-        subtotal = sum((Decimal(qty) * cost for _, _, qty, cost, _, _ in prepared), Decimal("0")).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
+        if submitted_ids:
+            for existing_row in original_items:
+                if existing_row.id not in submitted_ids:
+                    db.delete(existing_row)
+
+        subtotal = sum((Decimal(qty) * cost for _, _, qty, cost, _, _, _ in prepared), Decimal("0")).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
         gst_total = sum(
-            (Decimal(qty) * cost * (gst if gst is not None else Decimal("0")) / Decimal("100") for _, _, qty, cost, gst, _ in prepared),
+            (Decimal(qty) * cost * (gst if gst is not None else Decimal("0")) / Decimal("100") for _, _, qty, cost, gst, _, _ in prepared),
             Decimal("0"),
         ).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
         grand_total = (subtotal + gst_total).quantize(_TWO_DP, rounding=ROUND_HALF_UP)
@@ -452,14 +544,14 @@ def confirm_shared_receipt(
         purchase = Purchase(
             business_id=business_id, supplier_id=supplier.id, invoice_number=invoice_number,
             purchase_date=invoice_date, subtotal=subtotal, gst_amount=gst_total, total_amount=grand_total,
-            payment_status="PAID", source="receipt_ai",
+            payment_status=payment_status, source="receipt_ai",
         )
         db.add(purchase)
         db.flush()
 
         actor_id = actor_user_id if actor_user_id is not None else db.scalar(select(User.id).where(User.email == user_email).limit(1))
 
-        for item, product, qty, cost, gst, mrp in prepared:
+        for item, product, qty, cost, gst, mrp, batch in prepared:
             before = int(product.current_stock or 0)
             product.current_stock = before + qty
             product.purchase_price = cost
@@ -470,7 +562,6 @@ def confirm_shared_receipt(
             if item.get("barcode"):
                 product.barcode = _trunc(item["barcode"], 100)
             expiry = _date_or_none(item.get("expiry_date"))
-            batch = _trunc(item.get("batch_number"), 80) or _trunc(f"INV-{invoice_number}", 80) or f"RCPT-{import_id}"
             db.add(InventoryBatch(business_id=business_id, product_id=product.id, lot_number=batch, quantity=qty, received_date=invoice_date, expiry_date=expiry))
             db.add(InventoryTransaction(
                 business_id=business_id, product_id=product.id, quantity_delta=qty,
@@ -499,12 +590,12 @@ def confirm_shared_receipt(
         db.add(AuditLog(
             business_id=business_id, user_id=actor_id, action="RECEIPT_IMPORTED", entity="receipt_imports",
             entity_id=str(import_id), payload={"invoice_number": invoice_number, "supplier": supplier_name,
-                "items_count": len(prepared), "total_amount": float(grand_total)},
+                "items_count": len(prepared), "total_amount": float(grand_total), "payment_status": payment_status},
         ))
         db.commit()
         return {"status": "success", "message": f"Successfully imported receipt {invoice_number} with {len(prepared)} items.",
-            "import_id": import_id, "purchase_id": purchase.id, "total_amount": float(grand_total),
-            "items_imported": len(prepared)}
+            "import_id": import_id, "purchase_id": purchase.id, "payment_status": payment_status,
+            "total_amount": float(grand_total), "items_imported": len(prepared)}
     except HTTPException:
         db.rollback()
         raise

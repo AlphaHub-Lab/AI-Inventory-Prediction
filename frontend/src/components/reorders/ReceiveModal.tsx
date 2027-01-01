@@ -46,114 +46,134 @@ export default function ReceiveModal({
       }}
       closeOnBackdrop={!submitting}
       titleId="receive-modal-title"
-      backdropClassName="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4 overflow-y-auto"
-      className="max-w-4xl! bg-white border border-slate-200 rounded-2xl w-full p-6 space-y-5 shadow-2xl my-8"
+      backdropClassName="modal-backdrop"
+      className="max-w-5xl! w-full space-y-4"
     >
-      <div className="flex items-center justify-between pb-3 border-b border-slate-200">
+      <div className="modal-header mb-0 pb-3 border-b border-[#e5ece8]">
         <div>
-          <h3 id="receive-modal-title" className="text-xl font-bold text-slate-900 flex items-center gap-2">
-            <Truck size={22} className="text-emerald-700" />
+          <p className="eyebrow m-0">STOCK RECEIVING</p>
+          <h2 id="receive-modal-title" className="flex items-center gap-2 mt-1">
+            <Truck size={20} className="text-[#0f766e]" />
             <span>Receive Stock into Local Inventory</span>
-          </h3>
-          <p className="text-xs text-slate-600 mt-1">
-            Enter actual delivered quantities (never assumes requested == received). Supports partial delivery and business attributes.
+          </h2>
+          <p className="text-[12px] text-[#52645c] m-0 mt-1">
+            Enter actual delivered quantities. Supports partial delivery, batch tracking, and optional expiry dates.
           </p>
         </div>
         <button
           type="button"
+          className="icon-button"
           aria-label="Close receive stock modal"
           disabled={submitting}
           onClick={onClose}
-          className="text-slate-600 hover:text-slate-900 disabled:opacity-50"
         >
-          <X size={20} />
+          <X size={18} />
         </button>
       </div>
 
       {error && (
-        <div role="alert" className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs flex items-center gap-2">
-          <AlertTriangle size={16} />
+        <div
+          role="alert"
+          className="error-state flex items-center gap-2 text-left text-[12px]"
+          style={{ padding: '10px 14px', border: '1px solid #f2c6c2' }}
+        >
+          <AlertTriangle size={16} className="shrink-0" />
           <span>{error}</span>
         </div>
       )}
 
-      <div>
-        <label htmlFor="general-receive-note" className="text-xs font-medium text-slate-700 block mb-1">
+      <div className="form-grid" style={{ gridTemplateColumns: '1fr', margin: 0 }}>
+        <label htmlFor="general-receive-note">
           Receiving Delivery Reference / Note
+          <input
+            id="general-receive-note"
+            type="text"
+            value={generalNote}
+            onChange={(e) => setGeneralNote(e.target.value)}
+            placeholder="e.g. Shipment delivered via courier, verified by store manager"
+          />
         </label>
-        <input
-          id="general-receive-note"
-          type="text"
-          value={generalNote}
-          onChange={(e) => setGeneralNote(e.target.value)}
-          className="w-full px-3 py-2 rounded-xl bg-slate-50 border border-slate-200 text-slate-900 text-sm"
-          placeholder="e.g. Shipment delivered via BlueDart Courier, verified by store manager"
-        />
       </div>
 
-      <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white max-h-96">
-        <table className="w-full text-left text-xs text-slate-700">
-          <thead className="bg-slate-50 text-[11px] uppercase text-slate-600 border-b border-slate-200 sticky top-0 z-10">
+      <div className="table-wrap border border-[#e3e9e5] rounded-[10px] max-h-96">
+        <table>
+          <thead className="sticky top-0 z-10">
             <tr>
-              <th className="py-2.5 px-3">Product</th>
-              <th className="py-2.5 px-3">Requested</th>
-              <th className="py-2.5 px-3">Received Qty</th>
-              <th className="py-2.5 px-3">Delivery Status</th>
-              {supportsBatch && <th className="py-2.5 px-3">Batch / Lot #</th>}
-              {supportsSerial && <th className="py-2.5 px-3">Serial Number</th>}
-              {supportsExpiry && <th className="py-2.5 px-3">Expiry Date</th>}
-              <th className="py-2.5 px-3">Cost Price (₹)</th>
+              <th>Product</th>
+              <th>Requested</th>
+              <th>Received Qty</th>
+              <th>Delivery Status</th>
+              {supportsBatch && <th>Batch / Lot #</th>}
+              {supportsSerial && <th>Serial Number</th>}
+              {supportsExpiry && <th>Expiry Date (optional)</th>}
+              <th>Cost Price (₹)</th>
             </tr>
           </thead>
-          <tbody className="divide-y divide-slate-200">
+          <tbody>
             {items.map((item, idx) => {
+              const remainingToReceive = Math.max(
+                Number(((item.requested_quantity || 0) - (item.already_received || 0)).toFixed(3)),
+                0
+              )
               const parsedQty = Number(item.received_quantity)
               const enteredQty = Number.isFinite(parsedQty) && parsedQty > 0 ? parsedQty : 0
+              const exceedsRemaining = remainingToReceive > 0 && enteredQty > remainingToReceive + 1e-9
               const isPartial = item.already_received + enteredQty < item.requested_quantity
-              const remaining = Math.max(item.requested_quantity - (item.already_received + enteredQty), 0)
+              const remainingAfter = Math.max(item.requested_quantity - (item.already_received + enteredQty), 0)
 
               return (
-                <tr key={item.reorder_id ?? `${item.product_id}-${idx}`} className="hover:bg-slate-50">
-                  <td className="py-2.5 px-3">
-                    <div className="font-semibold text-slate-900 text-xs">{item.product_name}</div>
-                    <div className="text-[11px] text-slate-600 font-mono flex items-center gap-1.5">
-                      <span>{item.sku}</span>
-                      {item.size && <span className="text-purple-700">({item.color} {item.size})</span>}
-                    </div>
+                <tr key={item.reorder_id ?? `${item.product_id}-${idx}`}>
+                  <td>
+                    <strong>{item.product_name}</strong>
+                    <small className="sku-cell">
+                      {item.sku}
+                      {item.size ? ` · ${item.color || ''} ${item.size}` : ''}
+                    </small>
                   </td>
-                  <td className="py-2.5 px-3 font-mono text-slate-700">
+                  <td className="font-mono text-[#52645c]">
                     {item.requested_quantity} {item.unit}
                     {item.already_received > 0 && (
-                      <div className="text-[10px] text-slate-600">({item.already_received} prev)</div>
+                      <small>({item.already_received} prev)</small>
                     )}
                   </td>
-                  <td className="py-2.5 px-3">
+                  <td>
                     <input
                       type="number"
                       aria-label={`Received quantity for ${item.product_name}`}
                       step={allowDecimals ? 'any' : '1'}
                       min={allowDecimals ? '0.001' : '1'}
+                      max={remainingToReceive > 0 ? remainingToReceive : undefined}
                       value={item.received_quantity}
                       onChange={(e) => {
                         const val = e.target.value
                         setItems((prev) => prev.map((it, i) => (i === idx ? { ...it, received_quantity: val } : it)))
                       }}
-                      className="w-20 px-2 py-1 rounded bg-white border border-indigo-500 text-slate-900 font-mono text-xs font-bold"
+                      className={`w-24 min-h-[32px] px-2 rounded-[6px] bg-white border font-mono text-[12px] font-semibold text-[#18352d] ${
+                        exceedsRemaining ? 'border-[#b84737]' : 'border-[#0f766e]'
+                      }`}
                     />
+                    <small
+                      className="font-mono block mt-1"
+                      style={{ color: exceedsRemaining ? '#b84737' : '#52645c' }}
+                    >
+                      {remainingToReceive > 0
+                        ? `Max: ${remainingToReceive} ${item.unit}`
+                        : `0 ${item.unit} remaining`}
+                    </small>
                   </td>
-                  <td className="py-2.5 px-3">
-                    {isPartial ? (
-                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
-                        Partial ({Number(remaining.toFixed(3))} remaining)
+                  <td>
+                    {exceedsRemaining ? (
+                      <span className="badge low">Exceeds remaining</span>
+                    ) : isPartial ? (
+                      <span className="badge medium">
+                        Partial ({Number(remainingAfter.toFixed(3))} left)
                       </span>
                     ) : (
-                      <span className="px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">
-                        Full Delivery
-                      </span>
+                      <span className="badge active">Full Delivery</span>
                     )}
                   </td>
                   {supportsBatch && (
-                    <td className="py-2.5 px-3">
+                    <td>
                       <input
                         type="text"
                         aria-label={`Batch number for ${item.product_name}`}
@@ -162,13 +182,13 @@ export default function ReceiveModal({
                           const val = e.target.value
                           setItems((prev) => prev.map((it, i) => (i === idx ? { ...it, batch_number: val } : it)))
                         }}
-                        className="w-28 px-2 py-1 rounded bg-white border border-slate-200 text-slate-900 font-mono text-xs"
+                        className="w-28 min-h-[32px] px-2 rounded-[6px] bg-white border border-[#d9e3de] text-[#18352d] font-mono text-[12px]"
                         placeholder="LOT-XXX"
                       />
                     </td>
                   )}
                   {supportsSerial && (
-                    <td className="py-2.5 px-3">
+                    <td>
                       <input
                         type="text"
                         aria-label={`Serial number for ${item.product_name}`}
@@ -177,26 +197,26 @@ export default function ReceiveModal({
                           const val = e.target.value
                           setItems((prev) => prev.map((it, i) => (i === idx ? { ...it, serial_number: val } : it)))
                         }}
-                        className="w-28 px-2 py-1 rounded bg-white border border-slate-200 text-slate-900 font-mono text-xs"
+                        className="w-28 min-h-[32px] px-2 rounded-[6px] bg-white border border-[#d9e3de] text-[#18352d] font-mono text-[12px]"
                         placeholder="SN-12345"
                       />
                     </td>
                   )}
                   {supportsExpiry && (
-                    <td className="py-2.5 px-3">
+                    <td>
                       <input
                         type="date"
-                        aria-label={`Expiry date for ${item.product_name}`}
+                        aria-label={`Expiry date (optional) for ${item.product_name}`}
                         value={item.expiry_date}
                         onChange={(e) => {
                           const val = e.target.value
                           setItems((prev) => prev.map((it, i) => (i === idx ? { ...it, expiry_date: val } : it)))
                         }}
-                        className="w-32 px-2 py-1 rounded bg-white border border-slate-200 text-slate-900 text-xs"
+                        className="w-36 min-h-[32px] px-2 rounded-[6px] bg-white border border-[#d9e3de] text-[#18352d] text-[12px]"
                       />
                     </td>
                   )}
-                  <td className="py-2.5 px-3">
+                  <td>
                     <input
                       type="number"
                       aria-label={`Cost price for ${item.product_name}`}
@@ -207,7 +227,7 @@ export default function ReceiveModal({
                         const val = e.target.value
                         setItems((prev) => prev.map((it, i) => (i === idx ? { ...it, purchase_price: val } : it)))
                       }}
-                      className="w-20 px-2 py-1 rounded bg-white border border-slate-200 text-slate-900 font-mono text-xs"
+                      className="w-24 min-h-[32px] px-2 rounded-[6px] bg-white border border-[#d9e3de] text-[#18352d] font-mono text-[12px]"
                     />
                   </td>
                 </tr>
@@ -217,17 +237,17 @@ export default function ReceiveModal({
         </table>
       </div>
 
-      <div className="pt-3 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3">
-        <div className="text-xs text-slate-600">
-          Total Products: <strong className="text-slate-900">{items.length}</strong> | Total Units to Add:{' '}
-          <strong className="text-emerald-700 font-mono">{totalUnits}</strong>
+      <div className="pt-3 border-t border-[#e5ece8] flex flex-col sm:flex-row items-center justify-between gap-3">
+        <div className="text-[12px] text-[#52645c]">
+          Total Products: <strong className="text-[#17382e]">{items.length}</strong> | Total Units to Add:{' '}
+          <strong className="text-[#147252] font-mono">{totalUnits}</strong>
         </div>
         <div className="flex gap-2">
           <button
             type="button"
             disabled={submitting}
             onClick={onClose}
-            className="px-4 py-2 rounded-xl bg-slate-50 hover:bg-slate-100 text-slate-700 text-sm font-medium transition disabled:opacity-50"
+            className="secondary-button"
           >
             Cancel
           </button>
@@ -235,9 +255,9 @@ export default function ReceiveModal({
             type="button"
             onClick={onConfirm}
             disabled={submitting || items.length === 0}
-            className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white font-semibold text-sm transition shadow-lg shadow-emerald-600/20 flex items-center gap-2"
+            className="primary-button"
           >
-            {submitting ? <RefreshCw size={16} className="animate-spin" /> : <CheckCircle2 size={16} />}
+            {submitting ? <RefreshCw size={15} className="animate-spin" /> : <CheckCircle2 size={15} />}
             <span>Confirm Receipt &amp; Update Stock</span>
           </button>
         </div>

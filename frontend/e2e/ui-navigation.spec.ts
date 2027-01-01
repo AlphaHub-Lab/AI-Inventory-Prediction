@@ -19,9 +19,11 @@ test('business owner can open every role-visible feature from the UI', async ({ 
     'Overview', 'Products & Master Catalog', 'Receipt Intake', 'Reorder Replenishment',
     'Inventory & Batches', 'POS Checkout', 'Sales Activity', 'Purchase Orders', 'Suppliers',
     'Data Input Studio', 'Demand Forecasting', 'Waste & Expiry Risk', 'What-If Simulation',
-    'AI Copilot Chat', 'Knowledge Base (RAG)', 'Model Evaluation', 'Associate Management',
-    'System Settings',
+    'AI Copilot Chat', 'Knowledge Base (RAG)', 'User Enroll',
   ]
+
+  await expect(page.getByRole('button', { name: 'Model Evaluation', exact: true })).toHaveCount(0)
+  await expect(page.getByRole('button', { name: 'System Settings', exact: true })).toHaveCount(0)
 
   for (const section of sections) {
     await page.getByRole('button', { name: section, exact: true }).click()

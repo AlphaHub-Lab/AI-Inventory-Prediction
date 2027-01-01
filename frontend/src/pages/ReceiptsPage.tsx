@@ -1,8 +1,9 @@
 import { handleTabNavigation } from '../lib/tabNavigation'
 import { useEffect, useRef, useState } from 'react'
-import { AlertTriangle, CheckCircle2, Clock, FileCheck2, FileText, Upload, X } from 'lucide-react'
+import { AlertTriangle, CheckCircle2, Clock, FileText, Upload, X } from 'lucide-react'
 import { api, apiResponse } from '../lib/api'
-import type { ReceiptImport, ReceiptItem, User } from '../types'
+import type { ReceiptItem, User } from '../types'
+import type { PageKey } from '../components/Layout'
 import LoadingState from '../components/LoadingState'
 import ReceiptHistoryTable from '../components/receipts/ReceiptHistoryTable'
 import ReceiptReviewPanel from '../components/receipts/ReceiptReviewPanel'
@@ -10,17 +11,26 @@ import ReceiptUploadPanel from '../components/receipts/ReceiptUploadPanel'
 import {
   type EditableReceiptItem,
   type ReceiptImportDetail,
+  type ReceiptImportRow,
+  type ReceiptPaymentStatus,
   type ReceiptViewMode,
   validateSelectedFile
 } from '../components/receipts/types'
 
-export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
-  const [imports, setImports] = useState<ReceiptImport[]>([])
+export default function ReceiptsPage({
+  currentUser,
+  onNavigate
+}: {
+  currentUser: User
+  onNavigate?: (page: PageKey) => void
+}) {
+  const [imports, setImports] = useState<ReceiptImportRow[]>([])
   const [activeImport, setActiveImport] = useState<ReceiptImportDetail | null>(null)
   const [loading, setLoading] = useState(true)
   const [uploading, setUploading] = useState(false)
   const [uploadStage, setUploadStage] = useState<'idle' | 'uploading' | 'processing'>('idle')
   const [confirming, setConfirming] = useState(false)
+  const [markingPaid, setMarkingPaid] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [successMsg, setSuccessMsg] = useState<string | null>(null)
   const [activeView, setActiveView] = useState<ReceiptViewMode>('upload')
@@ -30,6 +40,7 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
   const [supplierGstin, setSupplierGstin] = useState('')
   const [invoiceNumber, setInvoiceNumber] = useState('')
   const [invoiceDate, setInvoiceDate] = useState('')
+  const [paymentStatus, setPaymentStatus] = useState<ReceiptPaymentStatus>('PAID')
   const [items, setItems] = useState<EditableReceiptItem[]>([])
 
   const activeImportRef = useRef<ReceiptImportDetail | null>(null)
@@ -56,6 +67,7 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
     setSupplierGstin('')
     setInvoiceNumber('')
     setInvoiceDate('')
+    setPaymentStatus('PAID')
     setItems([])
   }
 
@@ -63,7 +75,7 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
     setLoading(true)
     setError(null)
     try {
-      const res = await api<ReceiptImport[]>('/api/receipts')
+      const res = await api<ReceiptImportRow[]>('/api/receipts')
       setImports(res)
       if (autoLoadPending && !activeImportRef.current) {
         const pending = res.find((r) => r.processing_status === 'review_required')
@@ -78,18 +90,32 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
     }
   }
 
-  async function loadReceiptDetail(id: number) {
+  async function loadReceiptDetail(
+    id: number,
+    fallbackFields?: Partial<Pick<ReceiptImportDetail, 'purchase_id' | 'payment_status' | 'batch_summary' | 'earliest_expiry' | 'items_count'>>
+  ) {
     setLoading(true)
     setError(null)
     try {
       const res = await api<ReceiptImportDetail>(`/api/receipts/${id}`)
-      activeImportRef.current = res
-      setActiveImport(res)
-      setSupplierName(res.supplier_name || '')
-      setSupplierGstin(res.supplier_gstin || '')
-      setInvoiceNumber(res.invoice_number || '')
-      setInvoiceDate(res.invoice_date || '')
-      setItems(withLocalKeys(res.items || []))
+      const merged: ReceiptImportDetail = {
+        ...res,
+        purchase_id: res.purchase_id ?? fallbackFields?.purchase_id ?? null,
+        payment_status: res.payment_status ?? fallbackFields?.payment_status ?? null,
+        batch_summary: res.batch_summary ?? fallbackFields?.batch_summary ?? null,
+        earliest_expiry: res.earliest_expiry ?? fallbackFields?.earliest_expiry ?? null,
+        items_count: res.items_count ?? fallbackFields?.items_count
+      }
+      activeImportRef.current = merged
+      setActiveImport(merged)
+      setSupplierName(merged.supplier_name || '')
+      setSupplierGstin(merged.supplier_gstin || '')
+      setInvoiceNumber(merged.invoice_number || '')
+      setInvoiceDate(merged.invoice_date || '')
+      setPaymentStatus(
+        merged.payment_status && merged.payment_status.toUpperCase() === 'PENDING' ? 'PENDING' : 'PAID'
+      )
+      setItems(withLocalKeys(merged.items || []))
       setActiveView('review')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load receipt details')
@@ -270,6 +296,7 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
 
     setConfirming(true)
     setError(null)
+    const confirmedId = activeImport.id
 
     try {
       const payload = {
@@ -277,20 +304,32 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
         supplier_gstin: supplierGstin.trim() || null,
         invoice_number: invoiceNumber.trim(),
         invoice_date: invoiceDate,
-        items: items.map(({ _localKey: _ignored, ...rest }) => rest)
+        payment_status: paymentStatus,
+        items: items.map(({ _localKey: _ignored, candidates: _cands, error_message: _err, ...rest }) => rest)
       }
 
-      const res = await api<{ message: string; items_imported: number }>(
-        `/api/receipts/${activeImport.id}/confirm`,
-        {
-          method: 'POST',
-          body: JSON.stringify(payload)
-        }
-      )
+      const res = await api<{
+        message: string
+        items_imported: number
+        purchase_id?: string | number | null
+        payment_status?: string | null
+        batch_summary?: string | null
+        earliest_expiry?: string | null
+      }>(`/api/receipts/${confirmedId}/confirm`, {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      })
 
-      setSuccessMsg(`Success! ${res.message} Local inventory updated atomically.`)
-      clearActiveImport()
-      setActiveView('history')
+      setSuccessMsg(
+        `Success! ${res.message} Stock added to inventory. Review tracking details below or proceed to Checkout (POS).`
+      )
+      await loadReceiptDetail(confirmedId, {
+        purchase_id: res.purchase_id ?? null,
+        payment_status: res.payment_status ?? paymentStatus,
+        batch_summary: res.batch_summary ?? null,
+        earliest_expiry: res.earliest_expiry ?? null,
+        items_count: res.items_imported
+      })
       await fetchReceipts(false)
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to confirm receipt import')
@@ -299,38 +338,66 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
     }
   }
 
+  async function handleMarkPaid() {
+    if (!activeImport || markingPaid) return
+    setMarkingPaid(true)
+    setError(null)
+    try {
+      await api(`/api/receipts/${activeImport.id}/mark-paid`, { method: 'POST' })
+      setSuccessMsg('Payment marked as done (PAID).')
+      await loadReceiptDetail(activeImport.id, { payment_status: 'PAID' })
+      await fetchReceipts(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to mark payment as done.')
+    } finally {
+      setMarkingPaid(false)
+    }
+  }
+
+  function handleGoToCheckout() {
+    if (onNavigate) {
+      onNavigate('checkout')
+    } else {
+      window.location.hash = 'checkout'
+    }
+  }
+
+  function handleUploadAnother() {
+    clearActiveImport()
+    setError(null)
+    setSuccessMsg(null)
+    setActiveView('upload')
+  }
+
   if (loading && !imports.length && !activeImport) {
     return <LoadingState label="Loading receipt workspace…" />
   }
 
   return (
-    <div className="receipts-page theme-workspace space-y-6">
-      <div className="flex flex-col justify-between gap-4 border-b border-[#e5ece8] pb-5 md:flex-row md:items-center">
+    <div style={{ display: 'grid', gap: 16 }}>
+      <header className="page-header" style={{ marginBottom: 0 }}>
         <div>
-          <div className="flex items-center gap-2">
-            <span className="rounded-lg border border-[#cce8d8] bg-[#eaf7f0] p-2 text-[#147252]">
-              <FileCheck2 size={22} />
-            </span>
-            <h1 className="text-2xl font-bold tracking-tight text-[#17382e]">
-              Receipt &amp; Invoice Intake Studio
-            </h1>
-          </div>
-          <p className="mt-1 text-sm text-[#52645c]">
-            Invoice text extraction, catalog matching, human review, and atomic inventory update · Signed in as {currentUser.full_name}.
+          <p className="eyebrow">RECEIPT &amp; INVOICE INTAKE</p>
+          <h1>Receipt &amp; Invoice Intake Studio</h1>
+          <p>
+            Invoice text extraction, catalog matching, payment tracking, and atomic inventory updates ·
+            Signed in as {currentUser.full_name}.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2" role="tablist" onKeyDown={handleTabNavigation} aria-label="Receipt intake views">
+        <div
+          className="header-actions"
+          role="tablist"
+          onKeyDown={handleTabNavigation}
+          aria-label="Receipt intake views"
+          style={{ flexWrap: 'wrap' }}
+        >
           <button
             type="button"
             role="tab"
             aria-selected={activeView === 'upload'}
             onClick={() => setActiveView('upload')}
-            className={`flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-              activeView === 'upload'
-                ? 'bg-[#0b392f] text-white shadow-sm'
-                : 'border border-[#d9e3de] bg-white text-[#30443d] hover:bg-[#f4f8f6]'
-            }`}
+            className={activeView === 'upload' ? 'primary-button' : 'secondary-button'}
           >
             <Upload size={16} />
             <span>Upload Receipt</span>
@@ -342,14 +409,10 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
               role="tab"
               aria-selected={activeView === 'review'}
               onClick={() => setActiveView('review')}
-              className={`flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-                activeView === 'review'
-                  ? 'bg-[#8a560b] text-white shadow-sm'
-                  : 'border border-[#d9e3de] bg-white text-[#30443d] hover:bg-[#f4f8f6]'
-              }`}
+              className={activeView === 'review' ? 'primary-button' : 'secondary-button'}
             >
               <FileText size={16} />
-              <span>{isEditable ? 'Review Screen' : 'Receipt Details'}</span>
+              <span>{isEditable ? 'Review Screen' : 'Receipt Tracking'}</span>
             </button>
           )}
 
@@ -358,35 +421,31 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
             role="tab"
             aria-selected={activeView === 'history'}
             onClick={() => setActiveView('history')}
-            className={`flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-sm font-medium transition ${
-              activeView === 'history'
-                ? 'bg-[#0b392f] text-white shadow-sm'
-                : 'border border-[#d9e3de] bg-white text-[#30443d] hover:bg-[#f4f8f6]'
-            }`}
+            className={activeView === 'history' ? 'primary-button' : 'secondary-button'}
           >
             <Clock size={16} />
             <span>Receipt History</span>
           </button>
         </div>
-      </div>
+      </header>
 
       {successMsg && (
         <div
           role="status"
-          className="flex items-center justify-between gap-2 rounded-xl border border-[#cce8d8] bg-[#eaf7f0] p-4 text-sm text-[#147252]"
+          className="insight-strip"
+          style={{ margin: 0, justifyContent: 'space-between', alignItems: 'center' }}
         >
-          <div className="flex items-center gap-2">
-            <CheckCircle2 size={18} className="shrink-0" />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <CheckCircle2 size={17} style={{ color: '#147252', flexShrink: 0 }} />
             <span>{successMsg}</span>
           </div>
           <button
             type="button"
+            className="icon-button"
             aria-label="Dismiss success message"
             onClick={() => setSuccessMsg(null)}
-            className="flex items-center gap-1 text-xs font-medium text-[#147252] hover:underline"
           >
             <X size={14} />
-            <span>Dismiss</span>
           </button>
         </div>
       )}
@@ -394,20 +453,28 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
       {error && (
         <div
           role="alert"
-          className="flex items-center justify-between gap-2 rounded-xl border border-[#fedbd6] bg-[#fff0ee] p-4 text-sm text-[#b84737]"
+          className="error-state"
+          style={{
+            padding: '12px 16px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            textAlign: 'left',
+            border: '1px solid #f2c6c2',
+            fontSize: 13
+          }}
         >
-          <div className="flex items-center gap-2">
-            <AlertTriangle size={18} className="shrink-0" />
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <AlertTriangle size={17} style={{ flexShrink: 0 }} />
             <span>{error}</span>
           </div>
           <button
             type="button"
+            className="icon-button"
             aria-label="Dismiss error message"
             onClick={() => setError(null)}
-            className="flex items-center gap-1 text-xs font-medium text-[#b84737] hover:underline"
           >
             <X size={14} />
-            <span>Dismiss</span>
           </button>
         </div>
       )}
@@ -426,11 +493,14 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
           activeImport={activeImport}
           isEditable={isEditable}
           confirming={confirming}
+          markingPaid={markingPaid}
+          paymentStatus={paymentStatus}
           supplierName={supplierName}
           supplierGstin={supplierGstin}
           invoiceNumber={invoiceNumber}
           invoiceDate={invoiceDate}
           items={items}
+          onPaymentStatusChange={setPaymentStatus}
           onSupplierNameChange={setSupplierName}
           onSupplierGstinChange={setSupplierGstin}
           onInvoiceNumberChange={setInvoiceNumber}
@@ -439,6 +509,9 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
           onRemoveItem={removeItem}
           onAddItem={addNewItem}
           onConfirmImport={handleConfirmImport}
+          onMarkPaid={handleMarkPaid}
+          onGoToCheckout={handleGoToCheckout}
+          onUploadAnother={handleUploadAnother}
           onBackToHistory={() => setActiveView('history')}
         />
       )}
@@ -448,7 +521,7 @@ export default function ReceiptsPage({ currentUser }: { currentUser: User }) {
           imports={imports}
           loading={loading}
           onRefresh={() => fetchReceipts(false)}
-          onOpenReceipt={loadReceiptDetail}
+          onOpenReceipt={(id) => loadReceiptDetail(id)}
         />
       )}
     </div>

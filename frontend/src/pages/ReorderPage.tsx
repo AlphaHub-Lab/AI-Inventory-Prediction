@@ -6,6 +6,7 @@ import {
   CheckCircle2,
   Clock,
   Download,
+  ExternalLink,
   FileCheck2,
   History,
   Layers,
@@ -14,11 +15,13 @@ import {
   ShoppingCart,
   TrendingUp,
   Truck,
-  UploadCloud
+  UploadCloud,
+  X
 } from 'lucide-react'
 import { api, apiResponse } from '../lib/api'
 import { formatINR, localDate } from '../lib/format'
 import LoadingState from '../components/LoadingState'
+import type { PageKey } from '../components/Layout'
 import PendingReordersTable from '../components/reorders/PendingReordersTable'
 import LowStockTab from '../components/reorders/LowStockTab'
 import { ExpiredStockTab, ExpiringSoonTab } from '../components/reorders/ExpiryTabs'
@@ -33,13 +36,14 @@ import {
   ALLOWED_WHOLESALER_EXTENSIONS,
   MAX_WHOLESALER_FILE_BYTES,
   getFileExtension,
+  type PendingFilterMode,
+  type PendingReorderRow,
   type ReceiveModalItem,
   type ReorderTabId,
   type StoreCapabilityFlags,
   type WholesalerDocState
 } from '../components/reorders/types'
 import type {
-  PendingReorderItem,
   ReorderItem,
   ReorderOverview,
   StoreCapability,
@@ -47,16 +51,29 @@ import type {
   WholesalerCandidate
 } from '../types'
 
-export default function ReorderPage({ currentUser }: { currentUser: User }) {
+interface NoticeAction {
+  label: string
+  onClick: () => void
+}
+
+export default function ReorderPage({
+  currentUser,
+  onNavigate
+}: {
+  currentUser: User
+  onNavigate?: (page: PageKey) => void
+}) {
   const [data, setData] = useState<ReorderOverview | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<ReorderTabId>('pending')
+  const [pendingFilter, setPendingFilter] = useState<PendingFilterMode>('all')
   const [busyItem, setBusyItem] = useState<number | null>(null)
   const [syncing, setSyncing] = useState(false)
   const [creatingPO, setCreatingPO] = useState(false)
   const [selectedSupplierId, setSelectedSupplierId] = useState<string>('')
   const [successNotice, setSuccessNotice] = useState<string | null>(null)
+  const [noticeAction, setNoticeAction] = useState<NoticeAction | null>(null)
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0)
 
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -88,12 +105,31 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
   const [wholesalerConfirming, setWholesalerConfirming] = useState(false)
   const [wholesalerError, setWholesalerError] = useState<string | null>(null)
 
-  const showNotice = useCallback((msg: string, ms = 5000) => {
+  const openPurchaseOrders = useCallback(() => {
+    if (onNavigate) {
+      onNavigate('orders')
+    } else {
+      window.location.hash = 'orders'
+    }
+  }, [onNavigate])
+
+  const dismissNotice = useCallback(() => {
+    if (noticeTimerRef.current) {
+      clearTimeout(noticeTimerRef.current)
+      noticeTimerRef.current = null
+    }
+    setSuccessNotice(null)
+    setNoticeAction(null)
+  }, [])
+
+  const showNotice = useCallback((msg: string, ms = 5000, action: NoticeAction | null = null) => {
     if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current)
     setError(null)
     setSuccessNotice(msg)
+    setNoticeAction(action)
     noticeTimerRef.current = setTimeout(() => {
       setSuccessNotice(null)
+      setNoticeAction(null)
       noticeTimerRef.current = null
     }, ms)
   }, [])
@@ -202,7 +238,7 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
       a.click()
       a.remove()
       setTimeout(() => window.URL.revokeObjectURL(url), 1000)
-      showNotice('CSV sheet exported successfully with preserved barcodes and formatted columns!', 4000)
+      showNotice('CSV sheet exported successfully with preserved barcodes and formatted columns.', 4000)
     } catch (err) {
       showError(err instanceof Error ? err.message : 'Failed to export CSV')
     }
@@ -212,7 +248,11 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
     if (busyItem === item.product_id) return
     setBusyItem(item.product_id)
     try {
-      const selectedQty = qty || item.suggested_quantity || 10
+      const rawQty = Number(qty ?? item.suggested_quantity ?? 10)
+      const baseQty = Number.isFinite(rawQty) && rawQty > 0 ? rawQty : 10
+      const selectedQty = !flags.allowDecimals && !Number.isInteger(baseQty)
+        ? Math.max(1, Math.ceil(baseQty))
+        : baseQty
       await api('/api/reorders/item', {
         method: 'POST',
         body: JSON.stringify({
@@ -279,12 +319,12 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
     }
   }
 
-  function openReceiveModalForItems(itemsToReceive: PendingReorderItem[]) {
+  function openReceiveModalForItems(itemsToReceive: PendingReorderRow[]) {
     if (!itemsToReceive.length) return
     const batchDate = localDate().replace(/-/g, '')
     setReceiveItemsList(
       itemsToReceive.map((item) => {
-        const remaining = Math.max((item.selected_quantity || 0) - (item.received_quantity || 0), 0)
+        const remaining = Math.max(Number(((item.selected_quantity || 0) - (item.received_quantity || 0)).toFixed(3)), 0)
         return {
           reorder_id: item.id,
           product_id: item.product_id,
@@ -316,15 +356,20 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
     const parsedLines = receiveItemsList.map((item) => ({
       item,
       qty: Number(item.received_quantity),
-      price: item.purchase_price.trim() === '' ? 0 : Number(item.purchase_price)
+      price: item.purchase_price.trim() === '' ? 0 : Number(item.purchase_price),
+      remaining: Math.max(Number(((item.requested_quantity || 0) - (item.already_received || 0)).toFixed(3)), 0)
     }))
-    for (const { item, qty, price } of parsedLines) {
+    for (const { item, qty, price, remaining } of parsedLines) {
       if (!Number.isFinite(qty) || qty <= 0) {
         setReceiveError(`Enter a valid received quantity greater than zero for "${item.product_name}".`)
         return
       }
       if (!flags.allowDecimals && !Number.isInteger(qty)) {
         setReceiveError(`Received quantity for "${item.product_name}" must be a whole number.`)
+        return
+      }
+      if (item.reorder_id != null && remaining > 0 && qty > remaining + 1e-9) {
+        setReceiveError(`Received quantity for "${item.product_name}" cannot exceed the remaining ${remaining} ${item.unit}.`)
         return
       }
       if (!Number.isFinite(price) || price < 0) {
@@ -451,12 +496,30 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
     })
   }
 
+  function handleUpdateWholesalerPrice(rowIndex: number, price: number | undefined) {
+    setWholesalerData((prev) => {
+      if (!prev) return null
+      const updatedItems = [...prev.items]
+      updatedItems[rowIndex] = {
+        ...updatedItems[rowIndex],
+        purchase_price: price
+      }
+      return { ...prev, items: updatedItems }
+    })
+  }
+
   async function handleConfirmWholesalerIntoStock() {
     if (!wholesalerData || wholesalerData.items.length === 0 || wholesalerConfirming) return
     const readyItems = wholesalerData.items.filter((i) => i.status === 'matched' && i.quantity > 0)
     if (readyItems.length === 0) {
       setWholesalerError('No matched items are ready to import. Please review ambiguous items first.')
       return
+    }
+    for (const item of readyItems) {
+      if (item.purchase_price !== undefined && (!Number.isFinite(item.purchase_price) || item.purchase_price < 0)) {
+        setWholesalerError(`Unit cost for "${item.matched_product_name || item.raw_product_name}" must be zero or greater.`)
+        return
+      }
     }
     setWholesalerError(null)
     setWholesalerConfirming(true)
@@ -518,12 +581,39 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
     return Array.from(map.entries()).map(([id, name]) => ({ id, name }))
   }, [data])
 
+  const expiryByProductId = useMemo(() => {
+    const map = new Map<number, string>()
+    const collect = (rows?: ReorderItem[]) => {
+      for (const row of rows || []) {
+        if (!row.earliest_expiry) continue
+        const existing = map.get(row.product_id)
+        if (!existing || row.earliest_expiry < existing) {
+          map.set(row.product_id, row.earliest_expiry)
+        }
+      }
+    }
+    collect(data?.expired_stock)
+    collect(data?.expiring_soon_stock)
+    return map
+  }, [data])
+
+  const pendingItems: PendingReorderRow[] = useMemo(() => data?.pending_reorders || [], [data])
+
+  const visiblePendingItems = useMemo(() => {
+    if (pendingFilter === 'manual') {
+      return pendingItems.filter((item) => item.source === 'manual')
+    }
+    if (pendingFilter === 'partially_received') {
+      return pendingItems.filter((item) => item.status === 'partially_received')
+    }
+    return pendingItems
+  }, [pendingItems, pendingFilter])
+
   const targetPOItems = useMemo(() => {
-    if (!data) return []
     return selectedItemIds.length > 0
-      ? data.pending_reorders.filter((i) => selectedItemIds.includes(i.id))
-      : data.pending_reorders
-  }, [data, selectedItemIds])
+      ? pendingItems.filter((i) => selectedItemIds.includes(i.id))
+      : visiblePendingItems
+  }, [pendingItems, visiblePendingItems, selectedItemIds])
 
   const unassignedTargetItems = useMemo(() => targetPOItems.filter((i) => !i.supplier_id), [targetPOItems])
   const distinctTargetSuppliers = useMemo(() => new Set(targetPOItems.map((i) => i.supplier_id).filter(Boolean)), [targetPOItems])
@@ -545,9 +635,14 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
         method: 'POST',
         body: JSON.stringify({ supplier_id: supId, reorder_item_ids: targetPOItems.map((i) => i.id) })
       })
-      showNotice(`Official Purchase Order created: ${res.po_number}!`, 6000)
+      showNotice(
+        `Draft Purchase Order created: ${res.po_number}`,
+        8000,
+        { label: 'View Purchase Orders', onClick: openPurchaseOrders }
+      )
       setSelectedItemIds([])
       setSelectedSupplierId('')
+      setPendingFilter('all')
       setActiveTab('completed')
       await loadOverview()
     } catch (err) {
@@ -557,14 +652,20 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
     }
   }
 
+  function applyPendingFilter(mode: PendingFilterMode) {
+    setActiveTab('pending')
+    setPendingFilter(mode)
+    setSelectedItemIds([])
+  }
+
   if (loading && !data) {
     return <LoadingState label="Loading reorder data…" />
   }
 
-  const pendingItems = data?.pending_reorders || []
-  const allPendingIds = pendingItems.map((i) => i.id)
-  const isAllSelected = allPendingIds.length > 0 && allPendingIds.every((id) => selectedItemIds.includes(id))
-  const pendingTotal = pendingItems.reduce((sum, item) => sum + (item.estimated_cost || 0), 0)
+  const visiblePendingIds = visiblePendingItems.map((i) => i.id)
+  const isAllSelected = visiblePendingIds.length > 0 && visiblePendingIds.every((id) => selectedItemIds.includes(id))
+  const totalPendingCost = pendingItems.reduce((sum, item) => sum + (item.estimated_cost || 0), 0)
+  const visiblePendingTotal = visiblePendingItems.reduce((sum, item) => sum + (item.estimated_cost || 0), 0)
   const summary = data?.summary || {
     total_reorders: pendingItems.length,
     low_stock_count: data?.low_stock.length || 0,
@@ -574,135 +675,304 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
     partially_received_count: pendingItems.filter((i) => i.status === 'partially_received').length
   }
 
-  const tabClass = (tab: ReorderTabId, activeBorder: string) =>
-    `px-4 py-2.5 text-sm font-medium border-b-2 whitespace-nowrap transition flex items-center gap-2 ${
-      activeTab === tab ? `${activeBorder} font-semibold` : 'border-transparent text-slate-600 hover:text-slate-900'
-    }`
-
   return (
-    <div className="reorder-page theme-workspace space-y-6 p-4 md:p-6 max-w-7xl mx-auto">
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-200 pb-5">
-        <div className="flex items-center gap-3">
-          <span className="p-2.5 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200 shadow-sm">
-            <ShoppingCart size={24} />
-          </span>
-          <div>
-            <div className="flex items-center gap-2">
-              <h1 className="text-2xl font-bold tracking-tight text-slate-900">Universal Reorder &amp; Stock Engine</h1>
-              <span className="px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 capitalize">
-                {capability.name}
-              </span>
-            </div>
-            <p className="text-sm text-slate-600 mt-0.5">
-              Low stock &amp; expiry detection, decimal weight/count handling, CSV export, physical stock receiving, and supplier file import.
-            </p>
+    <div className="space-y-4">
+      <header className="page-header mb-1">
+        <div>
+          <p className="eyebrow">REPLENISHMENT ENGINE</p>
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1>Reorder Replenishment</h1>
+            <span className="badge active">{capability.name}</span>
           </div>
+          <p>
+            Low stock &amp; expiry detection, quantity controls, CSV export, physical stock receiving, and supplier file import.
+          </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          <button type="button" onClick={() => void handleExportCSV()} className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-emerald-50 hover:bg-emerald-500 text-white font-medium text-xs md:text-sm transition shadow-sm">
-            <Download size={16} /><span>Export CSV</span>
+        <div className="header-actions flex-wrap">
+          <button type="button" onClick={() => void handleExportCSV()} className="secondary-button">
+            <Download size={15} />
+            <span>Export CSV</span>
           </button>
-          <button type="button" onClick={() => { setWholesalerError(null); setShowWholesalerModal(true) }} className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium text-xs md:text-sm transition shadow-sm">
-            <UploadCloud size={16} /><span>Import Delivery File</span>
+          <button
+            type="button"
+            onClick={() => { setWholesalerError(null); setShowWholesalerModal(true) }}
+            className="secondary-button"
+          >
+            <UploadCloud size={15} />
+            <span>Import Delivery File</span>
           </button>
-          <button type="button" onClick={() => setShowAddModal(true)} className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 font-medium text-xs md:text-sm transition shadow-sm">
-            <Plus size={16} /><span>Add Item</span>
+          <button type="button" onClick={() => setShowAddModal(true)} className="secondary-button">
+            <Plus size={15} />
+            <span>Add Item</span>
           </button>
-          <button type="button" onClick={() => setActiveTab('pending')} className="flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs md:text-sm transition shadow-lg shadow-indigo-600/20">
-            <ShoppingCart size={16} /><span>Reorder List ({summary.total_reorders})</span>
+          <button
+            type="button"
+            onClick={() => applyPendingFilter('all')}
+            className="primary-button"
+          >
+            <ShoppingCart size={15} />
+            <span>Reorder List ({summary.total_reorders})</span>
           </button>
-          <button type="button" aria-label="Auto-sync low and expired stock" onClick={() => void triggerAutoSync()} disabled={syncing} className="p-2 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 transition disabled:opacity-50" title="Auto-scan expired and low stock according to store rules">
-            <RefreshCw size={17} className={syncing ? 'animate-spin' : ''} />
+          <button
+            type="button"
+            aria-label="Auto-sync low and expired stock"
+            onClick={() => void triggerAutoSync()}
+            disabled={syncing}
+            className="secondary-button"
+            style={{ width: 39, padding: 0 }}
+            title="Auto-scan expired and low stock according to store rules"
+          >
+            <RefreshCw size={15} className={syncing ? 'animate-spin' : ''} />
           </button>
         </div>
-      </div>
+      </header>
 
       {successNotice && (
-        <div role="status" className="p-4 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-sm flex items-center justify-between transition-opacity duration-200">
-          <div className="flex items-center gap-2"><CheckCircle2 size={18} className="text-emerald-700" /><span>{successNotice}</span></div>
-          <button type="button" aria-label="Dismiss notice" onClick={() => setSuccessNotice(null)} className="text-xs text-emerald-700 hover:underline">Dismiss</button>
+        <div role="status" className="insight-strip m-0 flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2">
+            <CheckCircle2 size={17} className="text-[#147252] shrink-0" />
+            <span>{successNotice}</span>
+          </div>
+          <div className="flex items-center gap-2">
+            {noticeAction && (
+              <button
+                type="button"
+                onClick={noticeAction.onClick}
+                className="btn-sm btn-action"
+              >
+                <ExternalLink size={13} />
+                <span>{noticeAction.label}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              aria-label="Dismiss notice"
+              onClick={dismissNotice}
+              className="text-action inline-flex items-center gap-1"
+            >
+              <X size={13} />
+              <span>Dismiss</span>
+            </button>
+          </div>
         </div>
       )}
+
       {error && (
-        <div role="alert" className="p-4 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-sm flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2"><AlertTriangle size={18} /><span>{error}</span></div>
-          <button type="button" aria-label="Dismiss error message" onClick={() => setError(null)} className="text-xs text-rose-700 hover:underline">Dismiss</button>
+        <div
+          role="alert"
+          className="error-state flex items-center justify-between gap-3 text-left text-[13px]"
+          style={{ padding: '12px 16px', border: '1px solid #f2c6c2' }}
+        >
+          <div className="flex items-center gap-2">
+            <AlertTriangle size={17} className="shrink-0" />
+            <span>{error}</span>
+          </div>
+          <button
+            type="button"
+            aria-label="Dismiss error message"
+            onClick={() => setError(null)}
+            className="text-[12px] font-semibold text-[#b84232] hover:underline shrink-0"
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
-      <div className={`grid grid-cols-2 ${flags.supportsExpiry ? 'md:grid-cols-3 xl:grid-cols-6' : 'md:grid-cols-2 xl:grid-cols-4'} gap-3`}>
-        <button type="button" onClick={() => setActiveTab('pending')} className={`text-left p-3.5 rounded-xl bg-white border cursor-pointer transition hover:border-indigo-500/40 ${activeTab === 'pending' ? 'border-indigo-500 ring-1 ring-indigo-500/30' : 'border-slate-200'}`}>
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-indigo-700 flex items-center gap-1.5"><ShoppingCart size={14} /> Total Reorder Items</div>
-          <div className="text-2xl font-bold text-slate-900 mt-1">{summary.total_reorders}</div>
-          <div className="text-[11px] text-slate-600 mt-0.5">Est: {formatINR(pendingTotal)}</div>
+      <section
+        aria-label="Reorder summary metrics"
+        className={`grid grid-cols-1 sm:grid-cols-2 ${flags.supportsExpiry ? 'lg:grid-cols-3 xl:grid-cols-6' : 'xl:grid-cols-4'} gap-3.5`}
+      >
+        <button
+          type="button"
+          onClick={() => applyPendingFilter('all')}
+          className="kpi-card text-left w-full transition"
+          style={activeTab === 'pending' && pendingFilter === 'all' ? { borderColor: '#23a975', boxShadow: '0 0 0 2px rgba(35,169,117,0.16)' } : undefined}
+        >
+          <span className="kpi-icon"><ShoppingCart size={16} /></span>
+          <p>Total Reorder Items</p>
+          <h2>{summary.total_reorders}</h2>
+          <small>Est: {formatINR(totalPendingCost)}</small>
         </button>
-        <button type="button" onClick={() => setActiveTab('low_stock')} className={`text-left p-3.5 rounded-xl bg-white border cursor-pointer transition hover:border-rose-500/40 ${activeTab === 'low_stock' ? 'border-rose-500 ring-1 ring-rose-500/30' : 'border-slate-200'}`}>
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-rose-700 flex items-center gap-1.5"><AlertTriangle size={14} /> Low Stock</div>
-          <div className="text-2xl font-bold text-slate-900 mt-1">{summary.low_stock_count}</div>
-          <div className="text-[11px] text-slate-600 mt-0.5">Below reorder level</div>
-        </button>
-        {flags.supportsExpiry && (
-          <button type="button" onClick={() => setActiveTab('expired_stock')} className={`text-left p-3.5 rounded-xl bg-white border cursor-pointer transition hover:border-amber-500/40 ${activeTab === 'expired_stock' ? 'border-amber-500 ring-1 ring-amber-500/30' : 'border-slate-200'}`}>
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-amber-700 flex items-center gap-1.5"><Clock size={14} /> Expired Stock</div>
-            <div className="text-2xl font-bold text-slate-900 mt-1">{summary.expired_count}</div>
-            <div className="text-[11px] text-slate-600 mt-0.5">Replacement candidate</div>
-          </button>
-        )}
-        {flags.supportsExpiry && (
-          <button type="button" onClick={() => setActiveTab('expiring_soon')} className={`text-left p-3.5 rounded-xl bg-white border cursor-pointer transition hover:border-yellow-500/40 ${activeTab === 'expiring_soon' ? 'border-yellow-500 ring-1 ring-yellow-500/30' : 'border-slate-200'}`}>
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-yellow-700 flex items-center gap-1.5"><Calendar size={14} /> Expiring Soon</div>
-            <div className="text-2xl font-bold text-slate-900 mt-1">{summary.expiring_soon_count}</div>
-            <div className="text-[11px] text-slate-600 mt-0.5">Within {capability.expiry_warning_days} days</div>
-          </button>
-        )}
-        <button type="button" onClick={() => setActiveTab('pending')} className="text-left p-3.5 rounded-xl bg-white border border-slate-200 hover:border-purple-500/40 cursor-pointer transition">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-purple-700 flex items-center gap-1.5"><Plus size={14} /> Manual Reorders</div>
-          <div className="text-2xl font-bold text-slate-900 mt-1">{summary.manual_reorders_count}</div>
-          <div className="text-[11px] text-slate-600 mt-0.5">Manager additions</div>
-        </button>
-        <button type="button" onClick={() => setActiveTab('pending')} className="text-left p-3.5 rounded-xl bg-white border border-slate-200 hover:border-cyan-500/40 cursor-pointer transition">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-cyan-700 flex items-center gap-1.5"><Truck size={14} /> Partially Received</div>
-          <div className="text-2xl font-bold text-slate-900 mt-1">{summary.partially_received_count}</div>
-          <div className="text-[11px] text-slate-600 mt-0.5">Partial shipments</div>
-        </button>
-      </div>
 
-      <div className="flex border-b border-slate-200 overflow-x-auto space-x-2 [scrollbar-width:none]" role="tablist" onKeyDown={handleTabNavigation} aria-label="Reorder sections">
-        <button type="button" role="tab" id="tab-pending" aria-controls="panel-pending" aria-selected={activeTab === 'pending'} onClick={() => setActiveTab('pending')} className={tabClass('pending', 'border-indigo-500 text-indigo-700')}>
-          <ShoppingCart size={15} /><span>Reorder Stock Table ({summary.total_reorders})</span>
+        <button
+          type="button"
+          onClick={() => setActiveTab('low_stock')}
+          className="kpi-card text-left w-full transition"
+          style={activeTab === 'low_stock' ? { borderColor: '#b84737', boxShadow: '0 0 0 2px rgba(184,71,55,0.14)' } : undefined}
+        >
+          <span className="kpi-icon" style={{ background: '#fff0ee', color: '#b84737' }}><AlertTriangle size={16} /></span>
+          <p>Low Stock</p>
+          <h2>{summary.low_stock_count}</h2>
+          <small>Below 20% of reorder threshold</small>
         </button>
-        <button type="button" role="tab" id="tab-low-stock" aria-controls="panel-low-stock" aria-selected={activeTab === 'low_stock'} onClick={() => setActiveTab('low_stock')} className={tabClass('low_stock', 'border-rose-500 text-rose-700')}>
-          <AlertTriangle size={15} /><span>Low Stock ({summary.low_stock_count})</span>
-        </button>
+
         {flags.supportsExpiry && (
-          <button type="button" role="tab" id="tab-expired-stock" aria-controls="panel-expired-stock" aria-selected={activeTab === 'expired_stock'} onClick={() => setActiveTab('expired_stock')} className={tabClass('expired_stock', 'border-amber-500 text-amber-700')}>
-            <Clock size={15} /><span>Expired Stock ({summary.expired_count})</span>
+          <button
+            type="button"
+            onClick={() => setActiveTab('expired_stock')}
+            className="kpi-card text-left w-full transition"
+            style={activeTab === 'expired_stock' ? { borderColor: '#b84737', boxShadow: '0 0 0 2px rgba(184,71,55,0.14)' } : undefined}
+          >
+            <span className="kpi-icon" style={{ background: '#fff0ee', color: '#b84737' }}><Clock size={16} /></span>
+            <p>Expired Stock</p>
+            <h2>{summary.expired_count}</h2>
+            <small>Replacement candidate</small>
           </button>
         )}
+
         {flags.supportsExpiry && (
-          <button type="button" role="tab" id="tab-expiring-soon" aria-controls="panel-expiring-soon" aria-selected={activeTab === 'expiring_soon'} onClick={() => setActiveTab('expiring_soon')} className={tabClass('expiring_soon', 'border-yellow-500 text-yellow-800')}>
-            <Calendar size={15} /><span>Expiring Soon ({summary.expiring_soon_count})</span>
+          <button
+            type="button"
+            onClick={() => setActiveTab('expiring_soon')}
+            className="kpi-card text-left w-full transition"
+            style={activeTab === 'expiring_soon' ? { borderColor: '#8a560b', boxShadow: '0 0 0 2px rgba(138,86,11,0.14)' } : undefined}
+          >
+            <span className="kpi-icon" style={{ background: '#fff7e4', color: '#8a560b' }}><Calendar size={16} /></span>
+            <p>Expiring Soon</p>
+            <h2>{summary.expiring_soon_count}</h2>
+            <small>Within {capability.expiry_warning_days} days</small>
           </button>
         )}
-        <button type="button" role="tab" id="tab-suggested" aria-controls="panel-suggested" aria-selected={activeTab === 'suggested'} onClick={() => setActiveTab('suggested')} className={tabClass('suggested', 'border-purple-500 text-purple-700')}>
-          <TrendingUp size={15} /><span>Suggested</span>
+
+        <button
+          type="button"
+          onClick={() => applyPendingFilter('manual')}
+          className="kpi-card text-left w-full transition"
+          style={activeTab === 'pending' && pendingFilter === 'manual' ? { borderColor: '#23a975', boxShadow: '0 0 0 2px rgba(35,169,117,0.16)' } : undefined}
+        >
+          <span className="kpi-icon" style={{ background: '#e4f3f1', color: '#0f766e' }}><Plus size={16} /></span>
+          <p>Manual Reorders</p>
+          <h2>{summary.manual_reorders_count}</h2>
+          <small>Filter manager additions</small>
         </button>
-        <button type="button" role="tab" id="tab-previously-ordered" aria-controls="panel-previously-ordered" aria-selected={activeTab === 'previously_ordered'} onClick={() => setActiveTab('previously_ordered')} className={tabClass('previously_ordered', 'border-blue-500 text-blue-700')}>
-          <History size={15} /><span>Past Orders</span>
+
+        <button
+          type="button"
+          onClick={() => applyPendingFilter('partially_received')}
+          className="kpi-card text-left w-full transition"
+          style={activeTab === 'pending' && pendingFilter === 'partially_received' ? { borderColor: '#a45c21', boxShadow: '0 0 0 2px rgba(164,92,33,0.15)' } : undefined}
+        >
+          <span className="kpi-icon" style={{ background: '#fff3e9', color: '#a45c21' }}><Truck size={16} /></span>
+          <p>Partially Received</p>
+          <h2>{summary.partially_received_count}</h2>
+          <small>Filter partial shipments</small>
         </button>
-        <button type="button" role="tab" id="tab-completed" aria-controls="panel-completed" aria-selected={activeTab === 'completed'} onClick={() => setActiveTab('completed')} className={tabClass('completed', 'border-emerald-500 text-emerald-700')}>
-          <FileCheck2 size={15} /><span>Purchase Orders ({data?.completed_reorders.length || 0})</span>
-        </button>
-        <button type="button" role="tab" id="tab-history" aria-controls="panel-history" aria-selected={activeTab === 'history'} onClick={() => setActiveTab('history')} className={tabClass('history', 'border-cyan-500 text-cyan-700')}>
-          <Layers size={15} /><span>Reorder &amp; Receipt History</span>
-        </button>
+      </section>
+
+      <div className="panel" style={{ padding: 0, overflow: 'hidden' }}>
+        <div className="studio-tabs" role="tablist" onKeyDown={handleTabNavigation} aria-label="Reorder sections">
+          <button
+            type="button"
+            role="tab"
+            id="tab-pending"
+            aria-controls="panel-pending"
+            aria-selected={activeTab === 'pending'}
+            onClick={() => setActiveTab('pending')}
+            className={`studio-tab ${activeTab === 'pending' ? 'active' : ''}`}
+          >
+            <ShoppingCart size={15} />
+            <span>Reorder Stock Table ({summary.total_reorders})</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-low-stock"
+            aria-controls="panel-low-stock"
+            aria-selected={activeTab === 'low_stock'}
+            onClick={() => setActiveTab('low_stock')}
+            className={`studio-tab ${activeTab === 'low_stock' ? 'active' : ''}`}
+          >
+            <AlertTriangle size={15} />
+            <span>Low Stock ({summary.low_stock_count})</span>
+          </button>
+          {flags.supportsExpiry && (
+            <button
+              type="button"
+              role="tab"
+              id="tab-expired-stock"
+              aria-controls="panel-expired-stock"
+              aria-selected={activeTab === 'expired_stock'}
+              onClick={() => setActiveTab('expired_stock')}
+              className={`studio-tab ${activeTab === 'expired_stock' ? 'active' : ''}`}
+            >
+              <Clock size={15} />
+              <span>Expired Stock ({summary.expired_count})</span>
+            </button>
+          )}
+          {flags.supportsExpiry && (
+            <button
+              type="button"
+              role="tab"
+              id="tab-expiring-soon"
+              aria-controls="panel-expiring-soon"
+              aria-selected={activeTab === 'expiring_soon'}
+              onClick={() => setActiveTab('expiring_soon')}
+              className={`studio-tab ${activeTab === 'expiring_soon' ? 'active' : ''}`}
+            >
+              <Calendar size={15} />
+              <span>Expiring Soon ({summary.expiring_soon_count})</span>
+            </button>
+          )}
+          <button
+            type="button"
+            role="tab"
+            id="tab-suggested"
+            aria-controls="panel-suggested"
+            aria-selected={activeTab === 'suggested'}
+            onClick={() => setActiveTab('suggested')}
+            className={`studio-tab ${activeTab === 'suggested' ? 'active' : ''}`}
+          >
+            <TrendingUp size={15} />
+            <span>Suggested</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-previously-ordered"
+            aria-controls="panel-previously-ordered"
+            aria-selected={activeTab === 'previously_ordered'}
+            onClick={() => setActiveTab('previously_ordered')}
+            className={`studio-tab ${activeTab === 'previously_ordered' ? 'active' : ''}`}
+          >
+            <History size={15} />
+            <span>Past Orders</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-completed"
+            aria-controls="panel-completed"
+            aria-selected={activeTab === 'completed'}
+            onClick={() => setActiveTab('completed')}
+            className={`studio-tab ${activeTab === 'completed' ? 'active' : ''}`}
+          >
+            <FileCheck2 size={15} />
+            <span>Purchase Orders ({data?.completed_reorders.length || 0})</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-history"
+            aria-controls="panel-history"
+            aria-selected={activeTab === 'history'}
+            onClick={() => setActiveTab('history')}
+            className={`studio-tab ${activeTab === 'history' ? 'active' : ''}`}
+          >
+            <Layers size={15} />
+            <span>Reorder &amp; Receipt History</span>
+          </button>
+        </div>
       </div>
 
       {activeTab === 'pending' && (
         <PendingReordersTable
-          items={pendingItems}
-          pendingTotal={pendingTotal}
+          items={visiblePendingItems}
+          totalItemsCount={pendingItems.length}
+          pendingFilter={pendingFilter}
+          onClearFilter={() => { setPendingFilter('all'); setSelectedItemIds([]) }}
+          pendingTotal={visiblePendingTotal}
+          expiryByProductId={expiryByProductId}
           selectedItemIds={selectedItemIds}
           isAllSelected={isAllSelected}
           flags={flags}
@@ -714,7 +984,7 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
           setEditQty={setEditQty}
           onUpdateQty={(id) => void updatePendingItemQty(id)}
           onRemoveItem={(id, name) => void removePendingItem(id, name)}
-          onToggleSelectAll={() => setSelectedItemIds(isAllSelected ? [] : allPendingIds)}
+          onToggleSelectAll={() => setSelectedItemIds(isAllSelected ? [] : visiblePendingIds)}
           onToggleSelectItem={(id) => setSelectedItemIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]))}
           onClearSelection={() => setSelectedItemIds([])}
           onExportCSV={() => void handleExportCSV()}
@@ -752,10 +1022,18 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
         <SuggestedReordersTab items={data?.suggested_reorders || []} busyItem={busyItem} onAddToReorder={(item, qty, reason) => void addToReorder(item, qty, reason)} />
       )}
       {activeTab === 'previously_ordered' && (
-        <PreviouslyOrderedTab items={data?.previously_ordered || []} busyItem={busyItem} onAddToReorder={(item, qty, reason) => void addToReorder(item, qty, reason)} />
+        <PreviouslyOrderedTab
+          items={data?.previously_ordered || []}
+          allowDecimals={flags.allowDecimals}
+          busyItem={busyItem}
+          onAddToReorder={(item, qty, reason) => void addToReorder(item, qty, reason)}
+        />
       )}
       {activeTab === 'completed' && (
-        <CompletedReordersTab items={data?.completed_reorders || []} />
+        <CompletedReordersTab
+          items={data?.completed_reorders || []}
+          onOpenPurchaseOrders={openPurchaseOrders}
+        />
       )}
       {activeTab === 'history' && (
         <HistoryTab overviewReceipts={data?.receiving_history} refreshKey={historyRefreshKey} />
@@ -818,6 +1096,7 @@ export default function ReorderPage({ currentUser }: { currentUser: User }) {
             }}
             onSelectCandidate={handleSelectCandidate}
             onClearCandidate={handleClearCandidate}
+            onUpdatePrice={handleUpdateWholesalerPrice}
             onConfirm={() => void handleConfirmWholesalerIntoStock()}
           />
         </Suspense>

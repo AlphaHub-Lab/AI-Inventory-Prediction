@@ -11,13 +11,13 @@ import weakref
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import inspect, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload, selectinload
 from starlette.concurrency import run_in_threadpool
 
 from ..database_manager import get_master_session
 from ..db import get_db
-from ..dependencies import require_receipt_ai
-from ..models import ReceiptImport, Supplier, User
+from ..dependencies import require_permission, require_receipt_ai
+from ..models import AuditLog, Purchase, ReceiptImport, ReceiptImportItem, Supplier, User
 from ..rate_limit import limiter
 from ..services.receipt_service import (
     compute_file_hash,
@@ -104,6 +104,7 @@ class ReceiptConfirmPayload(BaseModel):
     supplier_gstin: Optional[str] = None
     invoice_number: str = Field(min_length=1, max_length=100)
     invoice_date: str = Field(min_length=10, max_length=10)
+    payment_status: str = Field(default="PAID", pattern="^(PAID|PENDING)$")
     items: List[ReceiptItemUpdate]
 
 
@@ -194,6 +195,45 @@ def list_receipt_imports(
     if supplier_ids:
         supplier_rows = shared_db.execute(select(Supplier.id, Supplier.gstin).where(Supplier.id.in_(supplier_ids))).all()
         gstin_map = {str(sid): gstin for sid, gstin in supplier_rows}
+    invoice_numbers = {row.invoice_number for row in receipts if row.invoice_number}
+    purchase_map: dict[tuple[str, str], Purchase] = {}
+    if supplier_ids and invoice_numbers:
+        purchases = shared_db.scalars(
+            select(Purchase).where(
+                Purchase.supplier_id.in_(supplier_ids),
+                Purchase.invoice_number.in_(invoice_numbers),
+            )
+        ).all()
+        purchase_map = {(str(p.supplier_id), p.invoice_number): p for p in purchases}
+    receipt_ids = [row.id for row in receipts]
+    summary_map: dict[int, dict[str, object]] = {
+        rid: {"item_count": 0, "earliest_expiry": None, "batch_summary": None}
+        for rid in receipt_ids
+    }
+    if receipt_ids:
+        item_rows = shared_db.execute(
+            select(
+                ReceiptImportItem.receipt_import_id,
+                ReceiptImportItem.expiry_date,
+                ReceiptImportItem.batch_number,
+            ).where(ReceiptImportItem.receipt_import_id.in_(receipt_ids))
+        ).all()
+        grouped_expiries: dict[int, list] = {}
+        grouped_batches: dict[int, set[str]] = {}
+        for rid, expiry_date, batch_number in item_rows:
+            summary_map[rid]["item_count"] = int(summary_map[rid]["item_count"]) + 1
+            if expiry_date is not None:
+                grouped_expiries.setdefault(rid, []).append(expiry_date)
+            if batch_number and batch_number.strip():
+                grouped_batches.setdefault(rid, set()).add(batch_number.strip())
+        for rid, expiries in grouped_expiries.items():
+            summary_map[rid]["earliest_expiry"] = min(expiries).isoformat()
+        for rid, batch_set in grouped_batches.items():
+            batches = sorted(batch_set)
+            if len(batches) > 3:
+                summary_map[rid]["batch_summary"] = f"{', '.join(batches[:3])} (+{len(batches) - 3} more)"
+            else:
+                summary_map[rid]["batch_summary"] = ", ".join(batches)
     return [
         {
             key: value
@@ -201,6 +241,12 @@ def list_receipt_imports(
                 row,
                 supplier_gstin=gstin_map.get(str(row.supplier_id)) if row.supplier_id is not None else None,
                 include_items=False,
+                purchase=(
+                    purchase_map.get((str(row.supplier_id), row.invoice_number))
+                    if row.supplier_id is not None and row.invoice_number
+                    else None
+                ),
+                item_summary=summary_map.get(row.id),
             ).items()
             if key != "items"
         }
@@ -216,7 +262,11 @@ def get_receipt_import_detail(
 ):
     """Retrieve detailed receipt extraction with line items and confidence scores for human verification."""
     _set_receipt_tenant(shared_db, user)
-    receipt = shared_db.scalar(select(ReceiptImport).where(ReceiptImport.id == import_id))
+    receipt = shared_db.scalar(
+        select(ReceiptImport)
+        .options(selectinload(ReceiptImport.items).joinedload(ReceiptImportItem.matched_product))
+        .where(ReceiptImport.id == import_id)
+    )
     if not receipt:
         raise HTTPException(404, "Receipt import not found")
     supplier_gstin = (
@@ -224,7 +274,68 @@ def get_receipt_import_detail(
         if receipt.supplier_id is not None
         else None
     )
-    return serialize_receipt(receipt, supplier_gstin=supplier_gstin)
+    purchase = (
+        shared_db.scalar(
+            select(Purchase)
+            .where(
+                Purchase.supplier_id == receipt.supplier_id,
+                Purchase.invoice_number == receipt.invoice_number,
+            )
+            .limit(1)
+        )
+        if receipt.supplier_id is not None and receipt.invoice_number
+        else None
+    )
+    return serialize_receipt(receipt, supplier_gstin=supplier_gstin, purchase=purchase)
+
+
+@router.post("/{import_id}/mark-paid")
+@limiter.limit("20/minute")
+def mark_receipt_paid(
+    request: Request,
+    import_id: int,
+    user: User = Depends(require_permission("receipt.import")),
+    shared_db: Session = Depends(get_db),
+):
+    """Mark an imported receipt's linked supplier purchase as PAID."""
+    _set_receipt_tenant(shared_db, user)
+    receipt = shared_db.scalar(
+        select(ReceiptImport)
+        .options(selectinload(ReceiptImport.items).joinedload(ReceiptImportItem.matched_product))
+        .where(ReceiptImport.id == import_id)
+    )
+    if not receipt:
+        raise HTTPException(404, "Receipt import not found")
+    if receipt.processing_status != "imported" or receipt.supplier_id is None or not receipt.invoice_number:
+        raise HTTPException(409, "Receipt must be imported before marking payment as paid.")
+    purchase = shared_db.scalar(
+        select(Purchase)
+        .where(
+            Purchase.supplier_id == receipt.supplier_id,
+            Purchase.invoice_number == receipt.invoice_number,
+        )
+        .with_for_update()
+        .limit(1)
+    )
+    if not purchase:
+        raise HTTPException(409, "No linked purchase record found for this receipt.")
+    if purchase.payment_status != "PAID":
+        purchase.payment_status = "PAID"
+        shared_db.add(AuditLog(
+            business_id=user.business_id,
+            user_id=user.id,
+            action="RECEIPT_PAYMENT_CONFIRMED",
+            entity="receipt_imports",
+            entity_id=str(import_id),
+            payload={
+                "purchase_id": purchase.id,
+                "invoice_number": receipt.invoice_number,
+                "payment_status": "PAID",
+            },
+        ))
+        shared_db.commit()
+    supplier_gstin = shared_db.scalar(select(Supplier.gstin).where(Supplier.id == receipt.supplier_id).limit(1))
+    return serialize_receipt(receipt, supplier_gstin=supplier_gstin, purchase=purchase)
 
 
 @router.post("/{import_id}/confirm")

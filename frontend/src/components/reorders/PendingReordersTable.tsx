@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react'
 import {
   Barcode,
   CheckCircle2,
@@ -9,11 +10,11 @@ import {
   ShoppingCart,
   Square,
   Trash2,
-  Truck
+  Truck,
+  X
 } from 'lucide-react'
-import { formatINR } from '../../lib/format'
-import type { PendingReorderItem } from '../../types'
-import type { StoreCapabilityFlags } from './types'
+import { formatINR, safeDateLabel } from '../../lib/format'
+import type { PendingFilterMode, PendingReorderRow, StoreCapabilityFlags } from './types'
 
 interface SupplierOption {
   id: string
@@ -21,8 +22,12 @@ interface SupplierOption {
 }
 
 interface PendingReordersTableProps {
-  items: PendingReorderItem[]
+  items: PendingReorderRow[]
+  totalItemsCount: number
+  pendingFilter: PendingFilterMode
+  onClearFilter: () => void
   pendingTotal: number
+  expiryByProductId: Map<number, string>
   selectedItemIds: number[]
   isAllSelected: boolean
   flags: StoreCapabilityFlags
@@ -39,7 +44,7 @@ interface PendingReordersTableProps {
   onClearSelection: () => void
   onExportCSV: () => void
   onReceiveSelected: () => void
-  onReceiveSingle: (item: PendingReorderItem) => void
+  onReceiveSingle: (item: PendingReorderRow) => void
   onOpenAddModal: () => void
   onCreatePO: () => void
   creatingPO: boolean
@@ -51,9 +56,41 @@ interface PendingReordersTableProps {
   onSelectSupplierId: (id: string) => void
 }
 
+function pendingStatusStyle(status: string): CSSProperties {
+  switch (status.toLowerCase()) {
+    case 'received':
+      return { background: '#d7f2e5', color: '#0b392f', border: '1px solid #9fd8bc' }
+    case 'partially_received':
+      return { background: '#fff3e9', color: '#a45c21', border: '1px solid #f0d3b8' }
+    case 'ordered':
+      return { background: '#e4f3f1', color: '#0f766e', border: '1px solid #b5ded9' }
+    default:
+      return { background: '#e7f7ef', color: '#147252', border: '1px solid #bde6cf' }
+  }
+}
+
+function reasonBadgeStyle(source?: string): CSSProperties {
+  if (source === 'expired_stock' || source === 'expired_and_low') {
+    return { background: '#fff7e4', color: '#8a560b', border: '1px solid #f0dcaa' }
+  }
+  if (source === 'manual') {
+    return { background: '#e4f3f1', color: '#0f766e', border: '1px solid #b5ded9' }
+  }
+  return { background: '#fff0ee', color: '#b84737', border: '1px solid #f5c6c0' }
+}
+
+const FILTER_LABELS: Record<Exclude<PendingFilterMode, 'all'>, string> = {
+  manual: 'Manual Reorders',
+  partially_received: 'Partially Received'
+}
+
 export default function PendingReordersTable({
   items,
+  totalItemsCount,
+  pendingFilter,
+  onClearFilter,
   pendingTotal,
+  expiryByProductId,
   selectedItemIds,
   isAllSelected,
   flags,
@@ -84,26 +121,42 @@ export default function PendingReordersTable({
   const { capability, isClothing, supportsPackSize, allowDecimals } = flags
 
   return (
-    <div className="space-y-4" role="tabpanel" id="panel-pending" aria-labelledby="tab-pending">
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 p-4 rounded-xl bg-white border border-slate-200 shadow-sm">
-        <div>
-          <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
-            <ShoppingCart size={20} className="text-indigo-700" />
-            <span>Active Reorder List ({items.length})</span>
-          </h2>
-          <p className="text-xs text-slate-600 mt-0.5">
-            Stores replenishment requests. Edit requested quantities, export clean CSV sheets, or receive arriving stock directly into local inventory.
+    <section className="panel table-panel" role="tabpanel" id="panel-pending" aria-labelledby="tab-pending">
+      <div className="table-toolbar flex-wrap gap-3">
+        <div className="min-w-[220px] max-w-[600px]">
+          <div className="flex flex-wrap items-center gap-2">
+            <strong className="text-[14px] text-[#17382e] inline-flex items-center gap-2">
+              <ShoppingCart size={16} className="text-[#0f766e]" />
+              <span>
+                Active Reorder List ({items.length}{pendingFilter !== 'all' ? ` of ${totalItemsCount}` : ''})
+              </span>
+            </strong>
+            {pendingFilter !== 'all' && (
+              <button
+                type="button"
+                onClick={onClearFilter}
+                className="badge inline-flex items-center gap-1 cursor-pointer hover:opacity-85"
+                style={{ background: '#e4f3f1', color: '#0f766e', border: '1px solid #b5ded9' }}
+              >
+                <span>{FILTER_LABELS[pendingFilter]}</span>
+                <X size={11} />
+                <span className="underline ml-0.5">Clear filter</span>
+              </button>
+            )}
+          </div>
+          <small className="text-[12px] text-[#52645c] block mt-1 whitespace-normal">
+            Edit requested quantities, export clean CSV sheets, or receive arriving stock directly into local inventory.
             {distinctTargetSuppliersCount > 1 && ' Selected items span multiple suppliers and will create separate POs per assigned supplier.'}
-          </p>
+          </small>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={onExportCSV}
-            className="flex items-center gap-1.5 px-3 py-2 rounded-lg bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 font-medium text-xs transition shadow-sm"
+            className="secondary-button"
           >
-            <Download size={15} />
+            <Download size={14} />
             <span>Export CSV ({selectedItemIds.length > 0 ? `${selectedItemIds.length} Selected` : 'All'})</span>
           </button>
 
@@ -111,15 +164,11 @@ export default function PendingReordersTable({
             type="button"
             onClick={onReceiveSelected}
             disabled={selectedItemIds.length === 0}
-            className={`flex items-center gap-1.5 px-4 py-2 rounded-lg font-semibold text-xs md:text-sm transition shadow-sm ${
-              selectedItemIds.length > 0
-                ? 'bg-emerald-600 hover:bg-emerald-500 text-white shadow-emerald-600/20'
-                : 'bg-slate-50 text-slate-600 cursor-not-allowed border border-slate-200'
-            }`}
+            className={selectedItemIds.length > 0 ? 'btn-sm btn-approve min-h-[39px] px-3.5 text-[13px]' : 'secondary-button opacity-60 cursor-not-allowed'}
             title="Directly receive real-life arrived stock into local inventory"
           >
-            <Truck size={16} />
-            <span>Receive Selected into Stock ({selectedItemIds.length})</span>
+            <Truck size={15} />
+            <span>Receive Selected ({selectedItemIds.length})</span>
           </button>
 
           {unassignedTargetCount > 0 && (
@@ -127,7 +176,7 @@ export default function PendingReordersTable({
               aria-label="Supplier for unassigned reorder items"
               value={selectedSupplierId}
               onChange={(e) => onSelectSupplierId(e.target.value)}
-              className="px-3 py-2 rounded-lg bg-white border border-slate-300 text-xs text-slate-800"
+              className="min-h-[39px] px-3 rounded-[7px] bg-white border border-[#d9e3de] text-[12px] text-[#18352d]"
             >
               <option value="">
                 Select supplier for {unassignedTargetCount} unassigned…
@@ -144,252 +193,262 @@ export default function PendingReordersTable({
             type="button"
             onClick={onCreatePO}
             disabled={creatingPO || targetPOItemsCount === 0 || (unassignedTargetCount > 0 && !selectedSupplierId)}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold text-xs md:text-sm transition shadow-lg shadow-indigo-600/20"
+            className="primary-button"
           >
-            <FileCheck2 size={16} />
+            <FileCheck2 size={15} />
             <span>{creatingPO ? 'Creating PO…' : 'Create PO'}</span>
           </button>
         </div>
       </div>
 
       {items.length === 0 ? (
-        <div className="p-12 text-center rounded-xl bg-white border border-slate-200 text-slate-600">
-          <CheckCircle2 size={40} className="mx-auto text-emerald-700 mb-2 opacity-80" />
-          <p className="font-semibold text-slate-900 text-base">No items currently require reordering.</p>
-          <p className="text-sm mt-1">Your current stock levels do not require replenishment.</p>
-          <button
-            type="button"
-            onClick={onOpenAddModal}
-            className="mt-4 inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs transition"
-          >
-            <Plus size={14} />
-            <span>Add Manual Reorder</span>
-          </button>
+        <div className="empty-state">
+          <CheckCircle2 size={38} className="mx-auto text-[#147252] mb-2 opacity-80" />
+          <p className="font-semibold text-[#17382e] text-[15px] m-0">
+            {pendingFilter !== 'all'
+              ? `No ${FILTER_LABELS[pendingFilter].toLowerCase()} items in the reorder basket.`
+              : 'No items currently require reordering.'}
+          </p>
+          <p className="text-[13px] mt-1 mb-0">
+            {pendingFilter !== 'all'
+              ? 'Clear the active filter to view all pending reorder requests.'
+              : 'Your current stock levels do not require replenishment.'}
+          </p>
+          <div className="mt-4 flex items-center justify-center gap-2">
+            {pendingFilter !== 'all' && (
+              <button type="button" onClick={onClearFilter} className="secondary-button">
+                Clear filter
+              </button>
+            )}
+            <button type="button" onClick={onOpenAddModal} className="primary-button">
+              <Plus size={14} />
+              <span>Add Manual Reorder</span>
+            </button>
+          </div>
         </div>
       ) : (
-        <div className="overflow-x-auto rounded-xl border border-slate-200 bg-white">
-          <table className="w-full text-left text-sm text-slate-700">
-            <thead className="bg-slate-50 text-xs uppercase text-slate-600 border-b border-slate-200">
-              <tr>
-                <th className="py-3 px-3 w-10 text-center">
-                  <button
-                    type="button"
-                    aria-label={isAllSelected ? 'Deselect all reorder items' : 'Select all reorder items'}
-                    onClick={onToggleSelectAll}
-                    className="text-slate-600 hover:text-slate-900 transition"
-                    title={isAllSelected ? 'Deselect all' : 'Select all'}
-                  >
-                    {isAllSelected ? <CheckSquare size={17} className="text-indigo-700" /> : <Square size={17} />}
-                  </button>
-                </th>
-                <th className="py-3 px-4">Product Details</th>
-                <th className="py-3 px-4">Current Stock</th>
-                <th className="py-3 px-4">Reorder Level</th>
-                <th className="py-3 px-4">Requested Qty</th>
-                <th className="py-3 px-4">Received / Remaining</th>
-                <th className="py-3 px-4">Unit</th>
-                <th className="py-3 px-4">Supplier</th>
-                <th className="py-3 px-4">Reason</th>
-                <th className="py-3 px-4">Status</th>
-                <th className="py-3 px-4 text-right">Actions</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-slate-200">
-              {items.map((item) => {
-                const isSelected = selectedItemIds.includes(item.id)
-                const isPartiallyReceived = item.status === 'partially_received'
-                const remainingQty = item.remaining_quantity ?? Math.max(item.selected_quantity - item.received_quantity, 0)
+        <>
+          <div className="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th className="w-10 text-center">
+                    <button
+                      type="button"
+                      aria-label={isAllSelected ? 'Deselect all reorder items' : 'Select all reorder items'}
+                      onClick={onToggleSelectAll}
+                      className="text-[#52645c] hover:text-[#17382e] transition inline-flex"
+                      title={isAllSelected ? 'Deselect all' : 'Select all'}
+                    >
+                      {isAllSelected ? <CheckSquare size={17} className="text-[#0f766e]" /> : <Square size={17} />}
+                    </button>
+                  </th>
+                  <th>Product Details</th>
+                  <th>Current Stock</th>
+                  <th>Reorder Level</th>
+                  <th>Requested Qty</th>
+                  <th>Received / Remaining</th>
+                  <th>Unit</th>
+                  <th>Expiry Date</th>
+                  <th>Unit Price (₹)</th>
+                  <th>Est. Cost (₹)</th>
+                  <th>Supplier</th>
+                  <th>Reason</th>
+                  <th>Status</th>
+                  <th className="text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {items.map((item) => {
+                  const isSelected = selectedItemIds.includes(item.id)
+                  const isPartiallyReceived = item.status === 'partially_received'
+                  const remainingQty = item.remaining_quantity ?? Math.max(item.selected_quantity - item.received_quantity, 0)
+                  const expiryRaw = item.expiry_date ?? item.earliest_expiry ?? expiryByProductId.get(item.product_id)
+                  const expiryLabel = safeDateLabel(expiryRaw)
+                  const unitPrice = item.purchase_price ?? 0
+                  const estCost = item.estimated_cost ?? unitPrice * remainingQty
+                  const isCriticallyLow = item.reorder_level > 0 && item.current_stock * 5 < item.reorder_level
 
-                return (
-                  <tr
-                    key={item.id}
-                    className={`transition ${isSelected ? 'bg-indigo-50' : 'hover:bg-slate-50'}`}
-                  >
-                    <td className="py-3 px-3 text-center">
-                      <button
-                        type="button"
-                        aria-label={`${isSelected ? 'Deselect' : 'Select'} ${item.product_name}`}
-                        onClick={() => onToggleSelectItem(item.id)}
-                        className="text-slate-600 hover:text-slate-900 transition"
-                      >
-                        {isSelected ? <CheckSquare size={17} className="text-indigo-700" /> : <Square size={17} />}
-                      </button>
-                    </td>
-                    <td className="py-3 px-4">
-                      <div className="font-semibold text-slate-900">{item.product_name}</div>
-                      <div className="text-xs text-slate-600 font-mono flex flex-wrap items-center gap-2 mt-0.5">
-                        <span>SKU: {item.sku}</span>
-                        {item.barcode && (
-                          <span className="text-indigo-700 flex items-center gap-0.5">
-                            <Barcode size={12} /> {item.barcode}
-                          </span>
+                  return (
+                    <tr
+                      key={item.id}
+                      style={isSelected ? { background: '#eef7f2' } : undefined}
+                    >
+                      <td className="text-center">
+                        <button
+                          type="button"
+                          aria-label={`${isSelected ? 'Deselect' : 'Select'} ${item.product_name}`}
+                          onClick={() => onToggleSelectItem(item.id)}
+                          className="text-[#52645c] hover:text-[#17382e] transition inline-flex"
+                        >
+                          {isSelected ? <CheckSquare size={17} className="text-[#0f766e]" /> : <Square size={17} />}
+                        </button>
+                      </td>
+                      <td style={{ maxWidth: 260, whiteSpace: 'normal' }}>
+                        <strong>{item.product_name}</strong>
+                        <small className="sku-cell flex flex-wrap items-center gap-2">
+                          <span>SKU: {item.sku}</span>
+                          {item.barcode && (
+                            <span className="text-[#0f766e] inline-flex items-center gap-0.5">
+                              <Barcode size={12} /> {item.barcode}
+                            </span>
+                          )}
+                          {isClothing && (item.size || item.color) && (
+                            <span className="badge medium">
+                              {item.color ? `${item.color} / ` : ''}{item.size || ''}
+                            </span>
+                          )}
+                          {supportsPackSize && item.pack_size && (
+                            <span className="text-[#52645c]">Pack: {item.pack_size}</span>
+                          )}
+                        </small>
+                      </td>
+                      <td className="font-mono font-medium">
+                        {isCriticallyLow ? (
+                          <span className="badge low">{item.current_stock}</span>
+                        ) : (
+                          <span>{item.current_stock}</span>
                         )}
-                        {isClothing && (item.size || item.color) && (
-                          <span className="px-1.5 py-0.5 rounded bg-purple-50 text-purple-700 border border-purple-200 text-[10px] font-sans">
-                            {item.color ? `${item.color} / ` : ''}{item.size || ''}
-                          </span>
-                        )}
-                        {supportsPackSize && item.pack_size && (
-                          <span className="text-slate-600">Pack: {item.pack_size}</span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="py-3 px-4 font-mono font-medium">
-                      <span
-                        className={`px-2 py-0.5 rounded text-xs ${
-                          item.reorder_level > 0 && item.current_stock * 5 < item.reorder_level
-                            ? 'bg-rose-50 text-rose-700 font-semibold'
-                            : 'text-slate-700'
-                        }`}
-                      >
-                        {item.current_stock}
-                      </span>
-                    </td>
-                    <td className="py-3 px-4 font-mono text-slate-600 text-xs">{item.reorder_level}</td>
-                    <td className="py-3 px-4">
-                      {editingItemId === item.id ? (
-                        <div className="flex items-center gap-1.5">
-                          <input
-                            type="number"
-                            aria-label={`Requested quantity for ${item.product_name}`}
-                            step={allowDecimals ? 'any' : '1'}
-                            min={allowDecimals ? '0.001' : '1'}
-                            value={editQty}
-                            onChange={(e) => setEditQty(e.target.value)}
-                            className="w-20 px-2 py-1 rounded bg-white border border-indigo-500 text-slate-900 text-xs font-mono"
-                          />
-                          <button
-                            type="button"
-                            disabled={savingItemId === item.id || deletingItemId === item.id}
-                            onClick={() => onUpdateQty(item.id)}
-                            className="px-2 py-1 rounded bg-indigo-600 text-white text-xs font-semibold disabled:opacity-50"
-                          >
-                            {savingItemId === item.id ? 'Saving…' : 'Save'}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={savingItemId === item.id}
-                            onClick={() => setEditingItemId(null)}
-                            className="text-xs text-slate-600 hover:text-slate-900 disabled:opacity-50"
-                          >
-                            Cancel
-                          </button>
-                        </div>
-                      ) : (
-                        <div className="flex items-center gap-2">
-                          <span className="font-bold text-slate-900 text-sm font-mono">{item.selected_quantity}</span>
-                          <button
-                            type="button"
-                            aria-label={`Edit requested quantity for ${item.product_name}`}
-                            onClick={() => {
-                              setEditingItemId(item.id)
-                              setEditQty(String(item.selected_quantity))
-                            }}
-                            className="p-1 text-slate-600 hover:text-indigo-700 transition"
-                            title="Edit requested quantity"
-                          >
-                            <Edit2 size={13} />
-                          </button>
-                        </div>
-                      )}
-                    </td>
-                    <td className="py-3 px-4">
-                      {isPartiallyReceived ? (
-                        <div>
-                          <span className="font-mono text-xs font-bold text-amber-700">
-                            {item.received_quantity} received
-                          </span>
-                          <div className="text-[11px] text-slate-600 font-mono">
-                            ({remainingQty} remaining)
+                      </td>
+                      <td className="font-mono text-[#52645c]">{item.reorder_level}</td>
+                      <td>
+                        {editingItemId === item.id ? (
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="number"
+                              aria-label={`Requested quantity for ${item.product_name}`}
+                              step={allowDecimals ? 'any' : '1'}
+                              min={allowDecimals ? '0.001' : '1'}
+                              value={editQty}
+                              onChange={(e) => setEditQty(e.target.value)}
+                              className="w-20 min-h-[29px] px-2 rounded-[6px] bg-white border border-[#0f766e] text-[#18352d] text-[12px] font-mono"
+                            />
+                            <button
+                              type="button"
+                              disabled={savingItemId === item.id || deletingItemId === item.id}
+                              onClick={() => onUpdateQty(item.id)}
+                              className="btn-sm btn-action disabled:opacity-50"
+                            >
+                              {savingItemId === item.id ? 'Saving…' : 'Save'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingItemId === item.id}
+                              onClick={() => setEditingItemId(null)}
+                              className="text-action disabled:opacity-50"
+                            >
+                              Cancel
+                            </button>
                           </div>
+                        ) : (
+                          <div className="flex items-center gap-2">
+                            <strong className="font-mono text-[13px]">{item.selected_quantity}</strong>
+                            <button
+                              type="button"
+                              aria-label={`Edit requested quantity for ${item.product_name}`}
+                              onClick={() => {
+                                setEditingItemId(item.id)
+                                setEditQty(String(item.selected_quantity))
+                              }}
+                              className="p-1 text-[#52645c] hover:text-[#0f766e] transition"
+                              title="Edit requested quantity"
+                            >
+                              <Edit2 size={13} />
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                      <td>
+                        {isPartiallyReceived ? (
+                          <div>
+                            <strong className="font-mono text-[12px] text-[#a45c21]">
+                              {item.received_quantity} received
+                            </strong>
+                            <small className="font-mono">{remainingQty} remaining</small>
+                          </div>
+                        ) : (
+                          <span className="text-[#62736b]">—</span>
+                        )}
+                      </td>
+                      <td className="font-mono text-[12px]">
+                        {item.unit || capability.default_unit}
+                      </td>
+                      <td className="font-mono text-[12px]" style={expiryLabel !== '—' && (item.source === 'expired_stock' || item.source === 'expired_and_low') ? { color: '#b84737', fontWeight: 600 } : undefined}>
+                        {expiryLabel}
+                      </td>
+                      <td className="font-mono text-[12px]">
+                        {formatINR(unitPrice)}
+                      </td>
+                      <td className="font-mono text-[12px] font-semibold text-[#147252]">
+                        {formatINR(estCost)}
+                      </td>
+                      <td>{item.supplier_name || 'Unassigned'}</td>
+                      <td>
+                        <span className="badge" style={reasonBadgeStyle(item.source)}>
+                          {item.reason || item.source}
+                        </span>
+                      </td>
+                      <td>
+                        <span className="badge" style={pendingStatusStyle(item.status)}>
+                          {item.status.replaceAll('_', ' ')}
+                        </span>
+                      </td>
+                      <td className="text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => onReceiveSingle(item)}
+                            className="btn-sm btn-approve"
+                            title="Directly receive physical delivery into local stock"
+                          >
+                            <Truck size={13} />
+                            <span>Add to Stock</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={deletingItemId === item.id || savingItemId === item.id}
+                            aria-label={`Remove ${item.product_name} from reorder list`}
+                            onClick={() => onRemoveItem(item.id, item.product_name)}
+                            className="btn-sm btn-reject disabled:opacity-50"
+                            title="Remove from reorder list (does not delete product)"
+                          >
+                            <Trash2 size={13} />
+                          </button>
                         </div>
-                      ) : (
-                        <span className="text-xs text-slate-600">—</span>
-                      )}
-                    </td>
-                    <td className="py-3 px-4 font-mono text-xs text-slate-700">
-                      {item.unit || capability.default_unit}
-                    </td>
-                    <td className="py-3 px-4 text-xs text-slate-700">{item.supplier_name}</td>
-                    <td className="py-3 px-4">
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-xs font-semibold ${
-                          item.source === 'expired_stock' || item.source === 'expired_and_low'
-                            ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                            : item.source === 'manual'
-                            ? 'bg-purple-50 text-purple-700 border border-purple-200'
-                            : 'bg-rose-50 text-rose-700 border border-rose-200'
-                        }`}
-                      >
-                        {item.reason || item.source}
-                      </span>
-                    </td>
-                    <td className="py-3 px-4">
-                      <span
-                        className={`px-2.5 py-0.5 rounded-full text-[11px] font-semibold uppercase ${
-                          item.status === 'received'
-                            ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                            : item.status === 'partially_received'
-                            ? 'bg-amber-50 text-amber-700 border border-amber-200'
-                            : item.status === 'ordered'
-                            ? 'bg-blue-50 text-blue-700 border border-blue-200'
-                            : 'bg-indigo-50 text-indigo-700 border border-indigo-200'
-                        }`}
-                      >
-                        {item.status.replaceAll('_', ' ')}
-                      </span>
-                    </td>
-                    <td className="py-3 px-4 text-right space-x-1.5 whitespace-nowrap">
-                      <button
-                        type="button"
-                        onClick={() => onReceiveSingle(item)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-emerald-50 hover:bg-emerald-600 text-emerald-700 hover:text-white border border-emerald-200 text-xs font-medium transition"
-                        title="Directly receive physical delivery into local stock"
-                      >
-                        <Truck size={13} />
-                        <span>Add to Stock</span>
-                      </button>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
 
-                      <button
-                        type="button"
-                        disabled={deletingItemId === item.id || savingItemId === item.id}
-                        aria-label={`Remove ${item.product_name} from reorder list`}
-                        onClick={() => onRemoveItem(item.id, item.product_name)}
-                        className="p-1.5 rounded-lg text-slate-600 hover:text-rose-700 hover:bg-rose-500/10 transition inline-flex items-center disabled:opacity-50"
-                        title="Remove from reorder list (does not delete product)"
-                      >
-                        <Trash2 size={15} />
-                      </button>
-                    </td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
-
-          <div className="p-4 bg-white border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-3">
-            <div className="text-xs text-slate-600">
-              <span>Selected: <strong>{selectedItemIds.length}</strong> of {items.length} items</span>
+          <div className="table-toolbar flex-wrap gap-3 border-t border-[#e6ece8] border-b-0">
+            <div className="text-[12px] text-[#52645c]">
+              <span>Selected: <strong className="text-[#17382e]">{selectedItemIds.length}</strong> of {items.length} items</span>
               {selectedItemIds.length > 0 && (
                 <button
                   type="button"
                   onClick={onClearSelection}
-                  className="ml-3 text-indigo-700 hover:underline"
+                  className="text-action ml-3"
                 >
                   Clear Selection
                 </button>
               )}
             </div>
 
-            <div className="flex items-center gap-4 text-xs">
-              <span className="text-slate-600">Total Estimated Basket Cost:</span>
-              <span className="text-base font-bold text-emerald-700 font-mono">
-                {formatINR(pendingTotal)}
+            <div className="flex items-center gap-3 text-[12px]">
+              <span className="text-[#52645c]">
+                {pendingFilter !== 'all' ? 'Filtered Estimated Cost:' : 'Total Estimated Basket Cost:'}
               </span>
+              <strong className="text-[15px] text-[#147252] font-mono">
+                {formatINR(pendingTotal)}
+              </strong>
             </div>
           </div>
-        </div>
+        </>
       )}
-    </div>
+    </section>
   )
 }

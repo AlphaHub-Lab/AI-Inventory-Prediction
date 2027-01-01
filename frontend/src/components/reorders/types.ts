@@ -54,10 +54,18 @@ export interface ReceiveModalItem {
   style?: string | null
 }
 
+export type PendingFilterMode = 'all' | 'manual' | 'partially_received'
+
+export type PendingReorderRow = PendingReorderItem & {
+  expiry_date?: string | null
+  earliest_expiry?: string | null
+}
+
 export type HistoryReorderItem = PendingReorderItem & {
   requested_quantity?: number
   created_at?: string | null
   updated_at?: string | null
+  reorder_date?: string | null
 }
 
 export type WholesalerDocState = WholesalerDocResponse & {

@@ -144,6 +144,7 @@ class SupplierInput(BaseModel):
     name: str = Field(min_length=2, max_length=150)
     email: str = ""
     phone: str = ""
+    gstin: Optional[str] = Field(default=None, max_length=20)
     lead_time_days: int = Field(default=3, ge=0, le=365)
     minimum_order_quantity: int = Field(default=1, ge=1)
     reliability_score: float = Field(default=.9, ge=0, le=1)
@@ -189,6 +190,10 @@ class ProductInput(BaseModel):
     unit: str = "unit"
     price: float = Field(gt=0)
     purchase_price: Optional[float] = Field(default=None, ge=0)
+    barcode: Optional[str] = Field(default=None, max_length=100)
+    mrp: Optional[float] = Field(default=None, ge=0)
+    brand: Optional[str] = Field(default=None, max_length=120)
+    gst_percentage: Optional[float] = Field(default=None, ge=0, le=100)
     supplier_id: str
     manufacturing_date: date | None = None
     expiry_date: date | None = None

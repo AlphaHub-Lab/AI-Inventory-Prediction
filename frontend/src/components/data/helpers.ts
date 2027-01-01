@@ -66,8 +66,10 @@ export type ProductOption = {
 
 export type ReceivingOrderState = {
   id: string
+  po_number?: string
   items: Array<{
     id: string
+    product_id: number
     product_name: string
     quantity: number
     received_quantity: number
@@ -118,8 +120,8 @@ export const titles: Record<string, { title: string; subtitle: string }> = {
     subtitle: 'Training results and live forecast accuracy against recorded sales.'
   },
   users: {
-    title: 'User & Role Management',
-    subtitle: 'Administrator and owner provisioned accounts with associate permissions enforced by the backend.'
+    title: 'User Enroll',
+    subtitle: 'Enroll store associates, toggle account access, and manage granular permissions.'
   },
   settings: {
     title: 'System Architecture & Configuration',

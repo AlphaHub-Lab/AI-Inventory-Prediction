@@ -1,7 +1,7 @@
 import { FormEvent, useCallback, useEffect, useRef, useState } from 'react'
-import { Boxes, PackagePlus, Plus, Search, X } from 'lucide-react'
+import { Boxes, PackagePlus, Plus, Search, Trash2, X } from 'lucide-react'
 import { api, cachedGet } from '../lib/api'
-import { formatINR, formatWeightGrams, localDate } from '../lib/format'
+import { formatINR, formatWeightGrams, parseApiDate, safeDateLabel } from '../lib/format'
 import type { InventoryBatch, Product, Supplier } from '../types'
 import { StatusBadge } from '../components/StatusBadge'
 import LoadingState from '../components/LoadingState'
@@ -12,8 +12,53 @@ import ProductDetailModal from '../components/products/ProductDetailModal'
 
 const PAGE_SIZE = 100
 
+type ProductRow = Product & {
+  barcode?: string | null
+  brand?: string | null
+  gst_percentage?: number | null
+  manufacturing_date?: string | null
+}
+
+type BatchLineState = {
+  key: number
+  productId: string
+  lotNumber: string
+  quantity: string
+  receivedDate: string
+  expiryDate: string
+}
+
+function todayIST(): string {
+  try {
+    const parts = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Kolkata',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit'
+    }).formatToParts(new Date())
+    const get = (t: Intl.DateTimeFormatPartTypes) => parts.find((p) => p.type === t)?.value ?? ''
+    return `${get('year')}-${get('month')}-${get('day')}`
+  } catch {
+    const now = new Date()
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`
+  }
+}
+
+function getExpiryStatus(expiry?: string | null): 'expired' | 'soon' | 'ok' | 'none' {
+  if (!expiry) return 'none'
+  const parsed = parseApiDate(expiry)
+  if (Number.isNaN(parsed.getTime())) return 'none'
+  const now = new Date()
+  const startToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+  const target = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate()).getTime()
+  const diffDays = Math.round((target - startToday) / 86_400_000)
+  if (diffDays < 0) return 'expired'
+  if (diffDays <= 30) return 'soon'
+  return 'ok'
+}
+
 export default function ProductsPage() {
-  const [products, setProducts] = useState<Product[]>([])
+  const [products, setProducts] = useState<ProductRow[]>([])
   const [page, setPage] = useState(1)
   const [totalProducts, setTotalProducts] = useState(0)
   const [categories, setCategories] = useState<Category[]>([])
@@ -24,9 +69,9 @@ export default function ProductsPage() {
   const [showProductForm, setShowProductForm] = useState(false)
   const [showBatchModal, setShowBatchModal] = useState(false)
   const [batchError, setBatchError] = useState('')
-  const [batchLineCount, setBatchLineCount] = useState(1)
-  const [batchReceivedDates, setBatchReceivedDates] = useState<Record<number, string>>({})
-  const [selectedProduct, setSelectedProduct] = useState<Product | null>(null)
+  const [batchLines, setBatchLines] = useState<BatchLineState[]>([])
+  const [preselectedBatchProduct, setPreselectedBatchProduct] = useState<ProductRow | null>(null)
+  const [selectedProduct, setSelectedProduct] = useState<ProductRow | null>(null)
   const [productBatches, setProductBatches] = useState<InventoryBatch[]>([])
   const [batchesError, setBatchesError] = useState('')
   const [loadingProducts, setLoadingProducts] = useState(true)
@@ -36,6 +81,7 @@ export default function ProductsPage() {
   const [success, setSuccess] = useState('')
   const detailReqRef = useRef(0)
   const detailAbortRef = useRef<AbortController | null>(null)
+  const batchKeyRef = useRef(1)
 
   useEffect(() => () => {
     detailAbortRef.current?.abort()
@@ -46,7 +92,7 @@ export default function ProductsPage() {
       setLoadingProducts(true)
       setError('')
       try {
-        const response = await api<{ items: Product[]; total?: number }>(
+        const response = await api<{ items: ProductRow[]; total?: number }>(
           `/api/products?page=${targetPage}&page_size=${PAGE_SIZE}&q=${encodeURIComponent(searchTerm)}`,
           { signal }
         )
@@ -103,7 +149,7 @@ export default function ProductsPage() {
     return () => controller.abort()
   }, [])
 
-  async function openProductDetail(p: Product) {
+  async function openProductDetail(p: ProductRow) {
     detailAbortRef.current?.abort()
     const controller = new AbortController()
     detailAbortRef.current = controller
@@ -113,7 +159,7 @@ export default function ProductsPage() {
     setBatchesError('')
     setLoadingBatches(true)
     try {
-      const full = await api<Product & { batches: InventoryBatch[] }>(`/api/products/${p.id}`, {
+      const full = await api<ProductRow & { batches: InventoryBatch[] }>(`/api/products/${p.id}`, {
         signal: controller.signal
       })
       if (reqId !== detailReqRef.current || controller.signal.aborted) return
@@ -138,37 +184,113 @@ export default function ProductsPage() {
     setLoadingBatches(false)
   }
 
+  const unitProducts = (() => {
+    const base = products.filter((p) => !p.is_weight_based)
+    if (
+      preselectedBatchProduct &&
+      !preselectedBatchProduct.is_weight_based &&
+      !base.some((p) => p.id === preselectedBatchProduct.id)
+    ) {
+      return [preselectedBatchProduct, ...base]
+    }
+    return base
+  })()
+
+  function createBatchLine(defaultProductId?: string): BatchLineState {
+    const fallbackId =
+      defaultProductId ??
+      (unitProducts[0] ? String(unitProducts[0].id) : '')
+    return {
+      key: batchKeyRef.current++,
+      productId: fallbackId,
+      lotNumber: '',
+      quantity: '',
+      receivedDate: todayIST(),
+      expiryDate: ''
+    }
+  }
+
+  function openBatchModal(targetProduct?: ProductRow | null) {
+    const chosen =
+      targetProduct && !targetProduct.is_weight_based ? targetProduct : null
+    setPreselectedBatchProduct(chosen)
+    setBatchError('')
+    const initialProductId = chosen
+      ? String(chosen.id)
+      : products.find((p) => !p.is_weight_based)?.id != null
+      ? String(products.find((p) => !p.is_weight_based)!.id)
+      : ''
+    setBatchLines([createBatchLine(initialProductId)])
+    setShowBatchModal(true)
+  }
+
   function closeBatchModal() {
     setShowBatchModal(false)
     setBatchError('')
-    setBatchLineCount(1)
-    setBatchReceivedDates({})
+    setBatchLines([])
+    setPreselectedBatchProduct(null)
+  }
+
+  function updateBatchLine<K extends keyof BatchLineState>(
+    key: number,
+    field: K,
+    value: BatchLineState[K]
+  ) {
+    setBatchLines((prev) =>
+      prev.map((line) => (line.key === key ? { ...line, [field]: value } : line))
+    )
+  }
+
+  function autoFillLotNumber(line: BatchLineState, index: number) {
+    const compactDate = (line.receivedDate || todayIST()).replaceAll('-', '')
+    const suffix = line.productId ? `P${line.productId}` : `${index + 1}`
+    updateBatchLine(line.key, 'lotNumber', `LOT-${compactDate}-${suffix}`)
   }
 
   async function handleReceiveBatch(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (busy) return
-    setBusy(true)
     setBatchError('')
-    const form = new FormData(event.currentTarget)
-    const batches = Array.from({ length: batchLineCount }, (_, index) => ({
-      product_id: Number(form.get(`product_id_${index}`)),
-      lot_number: String(form.get(`lot_number_${index}`)),
-      quantity: Number(form.get(`quantity_${index}`)),
-      received_date: String(form.get(`received_date_${index}`) || localDate(new Date())),
-      expiry_date: form.get(`expiry_date_${index}`) ? String(form.get(`expiry_date_${index}`)) : null
+
+    const batches = batchLines.map((line) => ({
+      product_id: Number(line.productId),
+      lot_number: line.lotNumber.trim(),
+      quantity: Number(line.quantity),
+      received_date: line.receivedDate || todayIST(),
+      expiry_date: line.expiryDate ? line.expiryDate : null
     }))
-    const productId = batches[0]?.product_id
+
+    if (batches.length === 0) {
+      setBatchError('Add at least one batch entry.')
+      return
+    }
+    if (batches.some((b) => !Number.isFinite(b.product_id) || b.product_id <= 0)) {
+      setBatchError('Select a product for every batch entry.')
+      return
+    }
+    if (batches.some((b) => !b.lot_number)) {
+      setBatchError('Enter a Lot / Batch number for every batch entry (or use Auto-fill).')
+      return
+    }
+    if (batches.some((b) => !Number.isFinite(b.quantity) || b.quantity < 1 || !Number.isInteger(b.quantity))) {
+      setBatchError('Quantity received must be a whole number of at least 1.')
+      return
+    }
+    if (batches.some((b) => b.expiry_date && b.expiry_date < b.received_date)) {
+      setBatchError('Expiry date must be on or after the received date.')
+      return
+    }
+
+    setBusy(true)
+    const affectedIds = new Set(batches.map((b) => b.product_id))
     try {
       await api('/api/inventory/batches', { method: 'POST', body: JSON.stringify({ batches }) })
-      setShowBatchModal(false)
-      setBatchLineCount(1)
-      setBatchReceivedDates({})
+      closeBatchModal()
       setSuccess(
-        `${batches.length} inventory batch(es) received successfully. Stock and batch history updated.`
+        `${batches.length} stock batch${batches.length === 1 ? '' : 'es'} received successfully. Current Stock and batch history updated.`
       )
       await load()
-      if (selectedProduct && selectedProduct.id === productId) {
+      if (selectedProduct && affectedIds.has(selectedProduct.id)) {
         await openProductDetail(selectedProduct)
       }
     } catch (e) {
@@ -179,8 +301,6 @@ export default function ProductsPage() {
   }
 
   const shown = products
-  const unitProducts = products.filter((p) => !p.is_weight_based)
-  const todayStr = localDate(new Date())
 
   return (
     <>
@@ -196,7 +316,7 @@ export default function ProductsPage() {
           <button
             type="button"
             className="secondary-button"
-            onClick={() => setShowBatchModal(true)}
+            onClick={() => openBatchModal(null)}
           >
             <PackagePlus size={17} />
             Receive Batch
@@ -218,13 +338,17 @@ export default function ProductsPage() {
             onClick={() => setShowProductForm(true)}
           >
             <Plus size={17} />
-            Add Custom Product
+            Add Product
           </button>
         </div>
       </header>
 
       {success && (
-        <div className="insight-strip" role="status" style={{ marginBottom: 16 }}>
+        <div
+          className="insight-strip"
+          role="status"
+          style={{ marginBottom: 16, justifyContent: 'space-between', alignItems: 'center' }}
+        >
           <span>{success}</span>
           <button
             type="button"
@@ -239,13 +363,17 @@ export default function ProductsPage() {
 
       {error && (
         <div
-          className="insight-strip"
+          className="error-state"
           role="alert"
           style={{
             marginBottom: 16,
-            background: '#faebeb',
-            color: '#8c2417',
-            borderColor: '#f2c6c2'
+            padding: '12px 16px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            textAlign: 'left',
+            border: '1px solid #f2c6c2',
+            fontSize: 13
           }}
         >
           <span>{error}</span>
@@ -295,71 +423,85 @@ export default function ProductsPage() {
             <table>
               <thead>
                 <tr>
-                  <th>Product</th>
+                  <th>Product (SKU / Barcode)</th>
                   <th>Category</th>
                   <th>Supplier</th>
-                  <th>Current Stock</th>
-                  <th>Reorder Threshold</th>
-                  <th>Unit Price</th>
+                  <th>Stock</th>
+                  <th>Reorder Level</th>
+                  <th>Expiry Date</th>
+                  <th>Price / Cost</th>
                   <th>Status</th>
                 </tr>
               </thead>
               <tbody>
                 {loadingProducts ? (
                   <tr>
-                    <td colSpan={7}>
+                    <td colSpan={8}>
                       <LoadingState label="Loading products…" />
                     </td>
                   </tr>
                 ) : (
-                  shown.map((p) => (
-                    <tr
-                      key={p.id}
-                      className="clickable-row"
-                      onClick={() => void openProductDetail(p)}
-                      title="Click to view details, active batches and shelf life"
-                    >
-                      <td>
-                        <strong>{p.name}</strong>
-                        <small>{p.sku}</small>
-                      </td>
-                      <td>{p.category_name || p.category || 'General'}</td>
-                      <td>{p.supplier_name || 'Primary Supplier'}</td>
-                      <td
-                        className={
-                          p.is_weight_based
-                            ? ''
-                            : p.reorder_point > 0 && p.current_stock * 5 < p.reorder_point
-                            ? 'danger-text'
-                            : ''
-                        }
+                  shown.map((p) => {
+                    const isLow =
+                      !p.is_weight_based &&
+                      p.reorder_point > 0 &&
+                      p.current_stock * 5 < p.reorder_point
+                    const expiryTone = getExpiryStatus(p.expiry_date)
+                    const expiryLabel = safeDateLabel(p.expiry_date)
+                    const costParts: string[] = []
+                    if (p.purchase_price != null) costParts.push(`Cost ${formatINR(p.purchase_price)}`)
+                    if (p.mrp != null) costParts.push(`MRP ${formatINR(p.mrp)}`)
+
+                    return (
+                      <tr
+                        key={p.id}
+                        className="clickable-row"
+                        onClick={() => void openProductDetail(p)}
+                        title="Click to view details, active batches and shelf life"
                       >
-                        {p.is_weight_based
-                          ? formatWeightGrams(p.weight_stock_g, p.weight_unit)
-                          : `${p.current_stock}/${p.reorder_point} ${p.unit}`}
-                      </td>
-                      <td>{p.reorder_point}</td>
-                      <td>
-                        {formatINR(p.price)}
-                        {p.is_weight_based ? ` / ${p.weight_unit || 'kg'}` : ''}
-                      </td>
-                      <td>
-                        <StatusBadge
-                          value={
-                            !p.is_weight_based &&
-                            p.reorder_point > 0 &&
-                            p.current_stock * 5 < p.reorder_point
-                              ? 'LOW'
-                              : p.status
-                          }
-                        />
-                      </td>
-                    </tr>
-                  ))
+                        <td>
+                          <strong>{p.name}</strong>
+                          <small style={{ fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace' }}>
+                            {p.sku}
+                            {p.barcode ? ` · ${p.barcode}` : ''}
+                          </small>
+                        </td>
+                        <td>{p.category_name || p.category || 'General'}</td>
+                        <td>{p.supplier_name || 'Primary Supplier'}</td>
+                        <td className={isLow ? 'danger-text' : ''}>
+                          {p.is_weight_based
+                            ? formatWeightGrams(p.weight_stock_g, p.weight_unit)
+                            : `${p.current_stock} ${p.unit}`}
+                        </td>
+                        <td>{p.reorder_point}</td>
+                        <td>
+                          {expiryTone === 'expired' ? (
+                            <span className="badge expired">{expiryLabel} · Expired</span>
+                          ) : expiryTone === 'soon' ? (
+                            <span className="badge medium">{expiryLabel}</span>
+                          ) : expiryTone === 'ok' ? (
+                            <span>{expiryLabel}</span>
+                          ) : (
+                            <span className="subtle-text">—</span>
+                          )}
+                        </td>
+                        <td>
+                          <strong>
+                            {formatINR(p.price)}
+                            {p.is_weight_based ? ` / ${p.weight_unit || 'kg'}` : ''}
+                          </strong>
+                          {costParts.length > 0 && <small>{costParts.join(' · ')}</small>}
+                        </td>
+                        <td>
+                          <StatusBadge value={isLow ? 'LOW' : p.status} />
+                        </td>
+                      </tr>
+                    )
+                  })
                 )}
                 {!loadingProducts && !shown.length && (
                   <tr>
-                    <td colSpan={7} className="empty-row">
+                    <td colSpan={8} className="empty-row">
                       No products match your search.
                     </td>
                   </tr>
@@ -375,8 +517,9 @@ export default function ProductsPage() {
                 justifyContent: 'space-between',
                 alignItems: 'center',
                 padding: '0.75rem 1rem',
-                borderTop: '1px solid #e2e8f0',
-                fontSize: 13
+                borderTop: '1px solid #e5ece8',
+                fontSize: 13,
+                color: '#52645c'
               }}
             >
               <span>
@@ -431,6 +574,7 @@ export default function ProductsPage() {
         onClose={closeProductDetail}
         onProductUpdated={setSelectedProduct}
         onError={setError}
+        onReceiveBatch={(product) => openBatchModal(product)}
         onAdjusted={async (message) => {
           setSuccess(message)
           await load()
@@ -444,88 +588,187 @@ export default function ProductsPage() {
           if (!busy) closeBatchModal()
         }}
         closeOnBackdrop={!busy}
-        title="Receive Inventory Batches"
+        title="Receive Stock Batch"
         titleId="receive-batch-heading"
+        className="max-w-3xl"
       >
-        <form onSubmit={handleReceiveBatch}>
+        <div className="insight-strip" style={{ margin: '0 0 14px', lineHeight: 1.5 }}>
+          <span>
+            Use <strong>Receive Batch</strong> when new stock arrives from a supplier. Each entry adds the
+            received quantity to <strong>Current Stock</strong> and records a traceable Lot/Batch number and
+            optional Expiry Date.
+          </span>
+        </div>
+
+        <form onSubmit={handleReceiveBatch} style={{ display: 'grid', gap: 12 }}>
           {unitProducts.length === 0 && (
-            <p className="subtle-text" role="status" style={{ marginBottom: 12 }}>
-              No unit-tracked products on this page are eligible for batch receiving. Weight-based items are adjusted from product details.
+            <p className="subtle-text" role="status" style={{ margin: 0 }}>
+              No unit-tracked products on this page are eligible for batch receiving. Weight-based items are
+              adjusted from product details.
             </p>
           )}
-          {Array.from({ length: batchLineCount }, (_, index) => {
-            const receivedVal = batchReceivedDates[index] ?? todayStr
+
+          {batchLines.map((line, index) => {
+            const matchedProduct = unitProducts.find((p) => String(p.id) === line.productId)
+            const currentStock = matchedProduct?.current_stock ?? 0
+            const unitLabel = matchedProduct?.unit || 'unit'
+            const qtyNum = Number(line.quantity)
+            const hasValidQty = line.quantity.trim() !== '' && Number.isFinite(qtyNum) && qtyNum > 0
+            const afterStock = hasValidQty ? currentStock + qtyNum : currentStock
+
             return (
-              <fieldset
-                key={index}
-                style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 12 }}
+              <div
+                key={line.key}
+                className="panel"
+                style={{ background: '#f8fbf9', border: '1px solid #e5ece8', padding: 14, boxShadow: 'none' }}
               >
-                <legend>Batch {index + 1}</legend>
-                <label>
-                  Product
-                  <select
-                    name={`product_id_${index}`}
-                    required
-                    defaultValue={
-                      selectedProduct && !selectedProduct.is_weight_based
-                        ? selectedProduct.id
-                        : unitProducts[0]?.id ?? ''
-                    }
-                  >
-                    {unitProducts.map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.name} ({p.sku})
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label>
-                  Lot / Batch Number
-                  <input name={`lot_number_${index}`} required maxLength={80} placeholder="LOT-2026-001" />
-                </label>
-                <label>
-                  Quantity
-                  <input name={`quantity_${index}`} type="number" min="1" step="1" required />
-                </label>
-                <label>
-                  Received Date
-                  <input
-                    name={`received_date_${index}`}
-                    type="date"
-                    value={receivedVal}
-                    onChange={(e) =>
-                      setBatchReceivedDates((prev) => ({ ...prev, [index]: e.target.value }))
-                    }
-                    required
-                  />
-                </label>
-                <label>
-                  Expiry Date
-                  <input name={`expiry_date_${index}`} type="date" min={receivedVal} />
-                </label>
-              </fieldset>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    marginBottom: 10
+                  }}
+                >
+                  <strong style={{ fontSize: 13, color: '#17382e' }}>Batch {index + 1}</strong>
+                  {batchLines.length > 1 && (
+                    <button
+                      type="button"
+                      className="secondary-button"
+                      disabled={busy}
+                      onClick={() =>
+                        setBatchLines((prev) => prev.filter((item) => item.key !== line.key))
+                      }
+                      style={{ minHeight: 28, padding: '0 10px', fontSize: 12, color: '#b84232' }}
+                    >
+                      <Trash2 size={13} />
+                      Remove
+                    </button>
+                  )}
+                </div>
+
+                <div
+                  className="form-grid"
+                  style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', margin: 0 }}
+                >
+                  <label style={{ gridColumn: '1 / -1' }}>
+                    Product *
+                    <select
+                      required
+                      value={line.productId}
+                      onChange={(e) => updateBatchLine(line.key, 'productId', e.target.value)}
+                    >
+                      {unitProducts.map((p) => (
+                        <option key={p.id} value={String(p.id)}>
+                          {p.name} (Current: {p.current_stock} {p.unit})
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <div style={{ display: 'grid', gap: 5 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                      <label htmlFor={`batch-lot-${line.key}`} style={{ color: '#4e6059', fontSize: 12, fontWeight: 600 }}>
+                        Lot / Batch Number *
+                      </label>
+                      <button
+                        type="button"
+                        className="text-action"
+                        style={{ fontSize: 11, padding: 0 }}
+                        disabled={busy}
+                        onClick={() => autoFillLotNumber(line, index)}
+                      >
+                        Auto-fill
+                      </button>
+                    </div>
+                    <input
+                      id={`batch-lot-${line.key}`}
+                      required
+                      maxLength={80}
+                      placeholder="LOT-2026-01"
+                      value={line.lotNumber}
+                      onChange={(e) => updateBatchLine(line.key, 'lotNumber', e.target.value)}
+                    />
+                    <small style={{ fontWeight: 400, color: '#52645c', fontSize: 11 }}>
+                      Printed on the box/invoice, e.g. LOT-2026-01
+                    </small>
+                  </div>
+
+                  <label>
+                    Quantity Received * ({unitLabel})
+                    <input
+                      type="number"
+                      min="1"
+                      step="1"
+                      required
+                      placeholder={`e.g. 20 ${unitLabel}`}
+                      value={line.quantity}
+                      onChange={(e) => updateBatchLine(line.key, 'quantity', e.target.value)}
+                    />
+                    <small style={{ fontWeight: 600, color: '#147252', fontSize: 11 }}>
+                      {matchedProduct
+                        ? `Current: ${currentStock} → After receiving: ${afterStock} ${unitLabel}`
+                        : 'Select a product to preview updated stock.'}
+                    </small>
+                  </label>
+
+                  <label>
+                    Received Date *
+                    <input
+                      type="date"
+                      required
+                      value={line.receivedDate}
+                      onChange={(e) => updateBatchLine(line.key, 'receivedDate', e.target.value)}
+                    />
+                  </label>
+
+                  <label>
+                    Expiry Date (optional)
+                    <input
+                      type="date"
+                      min={line.receivedDate || undefined}
+                      value={line.expiryDate}
+                      onChange={(e) => updateBatchLine(line.key, 'expiryDate', e.target.value)}
+                    />
+                    <small style={{ fontWeight: 400, color: '#52645c', fontSize: 11 }}>
+                      Leave blank for non-perishable items.
+                    </small>
+                  </label>
+                </div>
+              </div>
             )
           })}
-          <button
-            type="button"
-            className="secondary-button"
-            disabled={batchLineCount >= 20 || busy || unitProducts.length === 0}
-            onClick={() => setBatchLineCount((count) => Math.min(20, count + 1))}
-          >
-            Add another batch
-          </button>
-          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
+
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
             <button
               type="button"
               className="secondary-button"
-              disabled={busy}
-              onClick={closeBatchModal}
+              disabled={batchLines.length >= 20 || busy || unitProducts.length === 0}
+              onClick={() => setBatchLines((prev) => [...prev, createBatchLine()])}
             >
-              Cancel
+              <Plus size={15} />
+              Add another batch
             </button>
-            <button type="submit" className="primary-button" disabled={busy || unitProducts.length === 0}>
-              {busy ? 'Recording…' : `Record ${batchLineCount > 1 ? `${batchLineCount} batches` : 'Batch'}`}
-            </button>
+
+            <div style={{ display: 'flex', gap: 8 }}>
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={busy}
+                onClick={closeBatchModal}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="primary-button"
+                disabled={busy || unitProducts.length === 0}
+              >
+                {busy
+                  ? 'Recording…'
+                  : `Record ${batchLines.length > 1 ? `${batchLines.length} batches` : 'Batch'}`}
+              </button>
+            </div>
           </div>
         </form>
       </Modal>

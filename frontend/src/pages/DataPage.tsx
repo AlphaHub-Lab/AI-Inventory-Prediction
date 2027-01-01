@@ -1,17 +1,24 @@
 import { type FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Download, FilePlus, Play, RefreshCw, Search, ShoppingCart, TrendingUp, Upload, UserPlus, X } from 'lucide-react'
-import { api, apiResponse } from '../lib/api'
+import { Download, FilePlus, Pencil, Play, Plus, RefreshCw, Search, TrendingUp, Upload, UserPlus, X } from 'lucide-react'
+import { api, apiResponse, invalidateApiCache } from '../lib/api'
 import { StatusBadge } from '../components/StatusBadge'
 import LoadingState from '../components/LoadingState'
 import SettingsPanel from '../components/data/SettingsPanel'
 import WhatIfPanel from '../components/data/WhatIfPanel'
 import ModelsPanel from '../components/data/ModelsPanel'
+import ForecastPanel from '../components/data/ForecastPanel'
+import SupplierModal from '../components/data/SupplierModal'
 import {
+  CreatePOModal,
   PurchaseOrdersTable,
-  ReceivePOModal,
-  ReordersRecommendationsTable
+  ReceivePOModal
 } from '../components/data/PurchaseOrdersPanel'
-import { AssociatePermissionsCell, CreateUserModal } from '../components/data/UsersPermissionsPanel'
+import {
+  AssociatesTable,
+  CreateUserModal,
+  EditAssociatePermissionsModal,
+  EnrollAssociateModal
+} from '../components/data/UsersPermissionsPanel'
 import { AddDocumentModal } from '../components/data/KnowledgePanel'
 import { SalesImportModal, SalesPagination } from '../components/data/SalesImportExportPanel'
 import {
@@ -29,7 +36,7 @@ import {
   type SystemInfo,
   type WhatIfResult
 } from '../components/data/helpers'
-import type { User } from '../types'
+import type { AssociateUser, ForecastRow, Supplier, User } from '../types'
 
 export default function DataPage({ kind, currentUser }: { kind: string; currentUser?: User }) {
   const [items, setItems] = useState<Item[]>([])
@@ -41,10 +48,10 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
   const [search, setSearch] = useState('')
   const [expandedOrders, setExpandedOrders] = useState<Record<string, boolean>>({})
   const [receivingOrder, setReceivingOrder] = useState<ReceivingOrderState | null>(null)
-  const [permissionDrafts, setPermissionDrafts] = useState<Record<string, string[]>>({})
   const [adminBusinesses, setAdminBusinesses] = useState<Array<{ id: string | number; name: string }>>([])
 
   const [forecastHorizon, setForecastHorizon] = useState<number>(14)
+  const [forecastsRefreshKey, setForecastsRefreshKey] = useState(0)
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null)
   const [productsList, setProductsList] = useState<ProductOption[]>([])
   const [monitoring, setMonitoring] = useState<ForecastMonitoring | null>(null)
@@ -54,7 +61,12 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
 
   const [showImportModal, setShowImportModal] = useState(false)
   const [showUserModal, setShowUserModal] = useState(false)
+  const [showEnrollModal, setShowEnrollModal] = useState(false)
+  const [editingAssociate, setEditingAssociate] = useState<AssociateUser | null>(null)
   const [showDocModal, setShowDocModal] = useState(false)
+  const [showSupplierModal, setShowSupplierModal] = useState(false)
+  const [editingSupplier, setEditingSupplier] = useState<Supplier | null>(null)
+  const [showCreatePOModal, setShowCreatePOModal] = useState(false)
   const [actionLoading, setActionLoading] = useState(false)
 
   const [whatIfProduct, setWhatIfProduct] = useState<string>('')
@@ -65,7 +77,8 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
   const [whatIfResult, setWhatIfResult] = useState<WhatIfResult | null>(null)
   const [simulating, setSimulating] = useState(false)
 
-  const canManageOrders = currentUser?.role === 'business_owner' || currentUser?.role === 'admin'
+  const isBusinessOwner = currentUser?.role === 'business_owner'
+  const canManageOrders = isBusinessOwner || currentUser?.role === 'admin'
   const config = titles[kind] || { title: kind, subtitle: '' }
   const loadSeqRef = useRef(0)
 
@@ -89,6 +102,8 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
           ? `/api/forecasts?horizon_days=${forecastHorizon}`
           : kind === 'sales'
           ? `/api/sales?page=${salesPage}&page_size=${SALES_PAGE_SIZE}`
+          : kind === 'users' && isBusinessOwner
+          ? '/api/business/associates'
           : endpoints[kind]
       const payload = await api<Item[] | { items: Item[]; total?: number }>(ep, { signal })
       if (signal?.aborted || seq !== loadSeqRef.current) return
@@ -97,8 +112,8 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
       if (kind === 'sales') {
         setSalesTotal(!Array.isArray(payload) && typeof payload.total === 'number' ? payload.total : rows.length)
       }
-      if (kind === 'users') {
-        setPermissionDrafts(Object.fromEntries(rows.map((row) => [String(row.id), Array.isArray(row.permissions) ? (row.permissions as string[]) : []])))
+      if (kind === 'forecasts') {
+        setForecastsRefreshKey((k) => k + 1)
       }
       if (kind === 'models') {
         try {
@@ -118,7 +133,7 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
         if (kind === 'models') setMonitoringLoading(false)
       }
     }
-  }, [kind, forecastHorizon, salesPage])
+  }, [kind, forecastHorizon, salesPage, isBusinessOwner])
 
   useEffect(() => {
     setItems([])
@@ -135,7 +150,12 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
     setSalesTotal(0)
     setShowImportModal(false)
     setShowUserModal(false)
+    setShowEnrollModal(false)
+    setEditingAssociate(null)
     setShowDocModal(false)
+    setShowSupplierModal(false)
+    setEditingSupplier(null)
+    setShowCreatePOModal(false)
   }, [kind])
 
   useEffect(() => {
@@ -145,7 +165,7 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
   }, [load])
 
   useEffect(() => {
-    if (kind !== 'analytics' && kind !== 'forecasts') return
+    if (kind !== 'analytics') return
     const controller = new AbortController()
     api<{ items: ProductOption[] }>('/api/products?page_size=100', { signal: controller.signal })
       .then((r) => {
@@ -184,44 +204,23 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
     }
   }
 
-  const handleSavePermissions = (userId: string) =>
+  const handleToggleAssociateStatus = (associate: AssociateUser) =>
     void runAction(async () => {
-      await api(`/api/users/${encodeURIComponent(userId)}/permissions`, {
+      const nextActive = !associate.is_active
+      await api(`/api/business/associates/${encodeURIComponent(String(associate.id))}/status`, {
         method: 'PUT',
-        body: JSON.stringify({ permissions: permissionDrafts[userId] || [] })
+        body: JSON.stringify({ is_active: nextActive })
       })
       await load()
-      return 'Associate permissions saved.'
+      return `Associate "${associate.full_name}" ${nextActive ? 'enabled' : 'disabled'}.`
     })
 
-  const handleReorderAction = (recId: number, status: 'approved' | 'rejected') =>
-    void runAction(async () => {
-      await api(`/api/reorders/${recId}/action`, { method: 'POST', body: JSON.stringify({ status }) })
-      await load()
-      return `Recommendation #${recId} marked as ${status}.`
-    })
-
-  const handleConvertApprovedReorders = () => {
-    const approved = items.filter((r) => r.status === 'approved')
-    if (!approved.length) {
-      setError('Approve at least one recommendation before converting to a purchase order.')
-      return
-    }
-    void runAction(async () => {
-      const res = await api<{ created_pos: (string | number)[]; message: string }>('/api/purchase-orders/from-reorders', {
-        method: 'POST',
-        body: JSON.stringify({ recommendation_ids: approved.map((r) => Number(r.id)) })
-      })
-      await load()
-      return `${res.message}. View them on the Purchase Orders page.`
-    })
-  }
-
-  const handlePOStatus = (poId: string, status: string) =>
+  const handlePOStatus = (poId: string, status: string, label?: string) =>
     void runAction(async () => {
       await api(`/api/purchase-orders/${poId}/status`, { method: 'POST', body: JSON.stringify({ status }) })
       await load()
-      return status === 'received' ? `Purchase Order #${poId} received and inventory stock credited!` : `PO #${poId} updated to ${status}.`
+      const poLabel = label || `PO #${poId}`
+      return status === 'cancelled' ? `${poLabel} cancelled.` : `${poLabel} updated to ${status}.`
     })
 
   const handlePOReceive = (event: FormEvent<HTMLFormElement>) => {
@@ -243,9 +242,10 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
         method: 'POST',
         body: JSON.stringify({ items: receiptItems })
       })
+      const poLabel = receivingOrder.po_number || `PO #${receivingOrder.id}`
       setReceivingOrder(null)
       await load()
-      return `PO #${receivingOrder.id} receipt recorded (${result.status.replace('_', ' ')}). Stock and batch history updated.`
+      return `${poLabel} receipt recorded (${result.status.replace('_', ' ')}). Stock and batch history updated.`
     })
   }
 
@@ -381,20 +381,21 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
         <div className="header-actions">
           {kind === 'forecasts' && (
             <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-              <div style={{ display: 'inline-flex', background: '#f1f5f9', borderRadius: 6, padding: 2 }}>
+              <div style={{ display: 'inline-flex', background: '#edf5f0', borderRadius: 6, padding: 2 }}>
                 {[7, 14, 30].map((h) => (
                   <button
                     key={h}
                     type="button"
+                    aria-pressed={forecastHorizon === h}
                     onClick={() => setForecastHorizon(h)}
                     style={{
-                      padding: '4px 10px',
+                      padding: '5px 11px',
                       fontSize: 12,
                       fontWeight: 600,
                       borderRadius: 4,
                       border: 'none',
                       background: forecastHorizon === h ? '#0f766e' : 'transparent',
-                      color: forecastHorizon === h ? '#fff' : '#64748b',
+                      color: forecastHorizon === h ? '#fff' : '#52645c',
                       cursor: 'pointer'
                     }}
                   >
@@ -403,7 +404,7 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
                 ))}
               </div>
               <button type="button" className="primary-button" onClick={handleGenerateForecasts} disabled={actionLoading}>
-                <TrendingUp size={15} /> Generate Forecasts
+                <TrendingUp size={15} /> {actionLoading ? 'Generating…' : 'Generate Forecast'}
               </button>
             </div>
           )}
@@ -412,9 +413,21 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
               <Play size={15} /> {actionLoading ? 'Training Models…' : 'Train & Evaluate Models'}
             </button>
           )}
-          {kind === 'reorders' && (
-            <button type="button" className="primary-button" disabled={actionLoading} onClick={handleConvertApprovedReorders}>
-              <ShoppingCart size={16} /> Convert to Purchase Order
+          {kind === 'suppliers' && canManageOrders && (
+            <button
+              type="button"
+              className="primary-button"
+              onClick={() => {
+                setEditingSupplier(null)
+                setShowSupplierModal(true)
+              }}
+            >
+              <Plus size={16} /> Add Supplier
+            </button>
+          )}
+          {kind === 'orders' && canManageOrders && (
+            <button type="button" className="primary-button" onClick={() => setShowCreatePOModal(true)}>
+              <Plus size={16} /> Create Purchase Order
             </button>
           )}
           {kind === 'sales' && (
@@ -426,6 +439,11 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
                 <Download size={16} /> Export CSV
               </button>
             </>
+          )}
+          {kind === 'users' && isBusinessOwner && (
+            <button type="button" className="primary-button" onClick={() => setShowEnrollModal(true)}>
+              <UserPlus size={16} /> Enroll User
+            </button>
           )}
           {kind === 'users' && currentUser?.role === 'admin' && (
             <button type="button" className="primary-button" onClick={() => setShowUserModal(true)}>
@@ -480,82 +498,180 @@ export default function DataPage({ kind, currentUser }: { kind: string; currentU
         />
       )}
 
-      <section className="panel table-panel">
-        <div className="table-toolbar">
-          <div className="search">
-            <Search size={16} />
-            <input aria-label="Search records" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search records…" />
+      {kind === 'forecasts' ? (
+        <ForecastPanel
+          items={items as unknown as ForecastRow[]}
+          horizonDays={forecastHorizon}
+          loading={loading}
+          refreshKey={forecastsRefreshKey}
+        />
+      ) : (
+        <section className="panel table-panel">
+          <div className="table-toolbar">
+            <div className="search">
+              <Search size={16} />
+              <input aria-label="Search records" value={search} onChange={(e) => setSearch(e.target.value)} placeholder="Search records…" />
+            </div>
+            <span>{filtered.length} records</span>
           </div>
-          <span>{filtered.length} records</span>
-        </div>
 
-        {loading ? (
-          <LoadingState label="Loading records…" />
-        ) : !filtered.length ? (
-          <div className="empty-state">No records match the current view.</div>
-        ) : kind === 'reorders' ? (
-          <ReordersRecommendationsTable items={filtered} actionLoading={actionLoading} onAction={handleReorderAction} />
-        ) : kind === 'orders' ? (
-          <PurchaseOrdersTable
-            items={filtered}
-            canManageOrders={canManageOrders}
-            actionLoading={actionLoading}
-            expandedOrders={expandedOrders}
-            onToggleExpand={(poId) => setExpandedOrders((prev) => ({ ...prev, [poId]: !prev[poId] }))}
-            onUpdateStatus={handlePOStatus}
-            onOpenReceive={setReceivingOrder}
-          />
-        ) : (
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  {genericCols.map((key) => <th key={key}>{formatFieldLabel(key)}</th>)}
-                  {kind === 'users' && currentUser?.role === 'business_owner' && <th>Associate permissions</th>}
-                </tr>
-              </thead>
-              <tbody>
-                {filtered.map((item, index) => (
-                  <tr key={String(item.id ?? index)}>
-                    {genericCols.map((key) => (
-                      <td key={key}>
-                        {key === 'risk_level' || key === 'status' || key === 'severity' || key === 'role'
-                          ? <StatusBadge value={String(item[key] ?? '')} />
-                          : formatFieldValue(item[key], key)}
-                      </td>
-                    ))}
-                    {kind === 'users' && currentUser?.role === 'business_owner' && (
-                      <td>
-                        <AssociatePermissionsCell
-                          userId={String(item.id)}
-                          role={item.role}
-                          permissionDrafts={permissionDrafts}
-                          setPermissionDrafts={setPermissionDrafts}
-                          actionLoading={actionLoading}
-                          onSave={handleSavePermissions}
-                        />
-                      </td>
-                    )}
+          {loading ? (
+            <LoadingState label="Loading records…" />
+          ) : !filtered.length ? (
+            <div className="empty-state">No records match the current view.</div>
+          ) : kind === 'orders' ? (
+            <PurchaseOrdersTable
+              items={filtered}
+              canManageOrders={canManageOrders}
+              actionLoading={actionLoading}
+              expandedOrders={expandedOrders}
+              onToggleExpand={(poId) => setExpandedOrders((prev) => ({ ...prev, [poId]: !prev[poId] }))}
+              onUpdateStatus={handlePOStatus}
+              onOpenReceive={setReceivingOrder}
+            />
+          ) : kind === 'suppliers' ? (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>Supplier</th>
+                    <th>Contact</th>
+                    <th>Lead Time</th>
+                    <th>Min Order Qty</th>
+                    <th>Reliability</th>
+                    <th>Products</th>
+                    {canManageOrders && <th>Actions</th>}
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        )}
+                </thead>
+                <tbody>
+                  {filtered.map((item, idx) => {
+                    const supplier = item as unknown as Supplier
+                    const moq = supplier.minimum_order_quantity ?? supplier.min_order_quantity ?? 1
+                    const reliability = typeof supplier.reliability_score === 'number' && Number.isFinite(supplier.reliability_score)
+                      ? `${Math.round(supplier.reliability_score * 100)}%`
+                      : '—'
+                    return (
+                      <tr key={String(supplier.id ?? idx)}>
+                        <td>
+                          <strong>{supplier.name}</strong>
+                          {supplier.gstin ? <small>GSTIN: {supplier.gstin}</small> : null}
+                        </td>
+                        <td>
+                          <div>{supplier.phone || '—'}</div>
+                          {supplier.email ? <small>{supplier.email}</small> : null}
+                        </td>
+                        <td>{supplier.lead_time_days ?? 0} days</td>
+                        <td>{Number(moq).toLocaleString('en-IN')}</td>
+                        <td>{reliability}</td>
+                        <td>{typeof supplier.product_count === 'number' ? supplier.product_count.toLocaleString('en-IN') : '—'}</td>
+                        {canManageOrders && (
+                          <td>
+                            <button
+                              type="button"
+                              className="btn-sm btn-approve"
+                              onClick={() => {
+                                setEditingSupplier(supplier)
+                                setShowSupplierModal(true)
+                              }}
+                            >
+                              <Pencil size={13} /> Edit
+                            </button>
+                          </td>
+                        )}
+                      </tr>
+                    )
+                  })}
+                </tbody>
+              </table>
+            </div>
+          ) : kind === 'users' && isBusinessOwner ? (
+            <AssociatesTable
+              associates={filtered as unknown as AssociateUser[]}
+              actionLoading={actionLoading}
+              onEditPermissions={(assoc) => setEditingAssociate(assoc)}
+              onToggleStatus={handleToggleAssociateStatus}
+            />
+          ) : (
+            <div className="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    {genericCols.map((key) => <th key={key}>{formatFieldLabel(key)}</th>)}
+                  </tr>
+                </thead>
+                <tbody>
+                  {filtered.map((item, index) => (
+                    <tr key={String(item.id ?? index)}>
+                      {genericCols.map((key) => (
+                        <td key={key}>
+                          {key === 'risk_level' || key === 'status' || key === 'severity' || key === 'role'
+                            ? <StatusBadge value={String(item[key] ?? '')} />
+                            : formatFieldValue(item[key], key)}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
 
-        {kind === 'sales' && (
-          <SalesPagination
-            salesPage={salesPage}
-            salesTotal={salesTotal}
-            loading={loading}
-            onPrev={() => setSalesPage((p) => Math.max(1, p - 1))}
-            onNext={() => setSalesPage((p) => p + 1)}
-          />
-        )}
-      </section>
+          {kind === 'sales' && (
+            <SalesPagination
+              salesPage={salesPage}
+              salesTotal={salesTotal}
+              loading={loading}
+              onPrev={() => setSalesPage((p) => Math.max(1, p - 1))}
+              onNext={() => setSalesPage((p) => p + 1)}
+            />
+          )}
+        </section>
+      )}
 
+      <SupplierModal
+        open={showSupplierModal}
+        supplier={editingSupplier}
+        onClose={() => {
+          setShowSupplierModal(false)
+          setEditingSupplier(null)
+        }}
+        onSaved={(message) => {
+          setShowSupplierModal(false)
+          setEditingSupplier(null)
+          invalidateApiCache('/api/suppliers')
+          setSuccess(message)
+          void load()
+        }}
+      />
+      <CreatePOModal
+        open={showCreatePOModal}
+        onClose={() => setShowCreatePOModal(false)}
+        onCreated={(message) => {
+          setShowCreatePOModal(false)
+          setSuccess(message)
+          void load()
+        }}
+      />
       <ReceivePOModal order={receivingOrder} actionLoading={actionLoading} onClose={() => setReceivingOrder(null)} onSubmit={handlePOReceive} />
       <SalesImportModal open={showImportModal} actionLoading={actionLoading} onClose={() => setShowImportModal(false)} onSubmit={handleCSVUpload} />
+      <EnrollAssociateModal
+        open={showEnrollModal}
+        onClose={() => setShowEnrollModal(false)}
+        onEnrolled={(message) => {
+          setShowEnrollModal(false)
+          setSuccess(message)
+          void load()
+        }}
+      />
+      <EditAssociatePermissionsModal
+        associate={editingAssociate}
+        onClose={() => setEditingAssociate(null)}
+        onSaved={(message) => {
+          setEditingAssociate(null)
+          setSuccess(message)
+          void load()
+        }}
+      />
       <CreateUserModal open={showUserModal} currentUser={currentUser} adminBusinesses={adminBusinesses} actionLoading={actionLoading} onClose={() => setShowUserModal(false)} onSubmit={handleCreateUser} />
       <AddDocumentModal open={showDocModal} actionLoading={actionLoading} onClose={() => setShowDocModal(false)} onSubmit={handleCreateDoc} />
     </>

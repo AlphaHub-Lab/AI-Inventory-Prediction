@@ -20,7 +20,9 @@ export type Supplier = {
   gstin?: string | null
   lead_time_days?: number
   min_order_quantity?: number
+  minimum_order_quantity?: number
   reliability_score?: number
+  product_count?: number
 }
 
 export type Business = {
@@ -70,6 +72,9 @@ export type InventoryBatch = {
 export type Product = {
   id: number
   sku: string
+  barcode?: string | null
+  brand?: string | null
+  gst_percentage?: number | null
   name: string
   product_name?: string
   category_id?: number
@@ -167,7 +172,29 @@ export type ReceiptImport = {
   created_at: string
   confirmed_at?: string | null
   confirmed_by?: string | null
+  purchase_id?: number | string | null
+  payment_status?: string | null
+  item_count?: number | null
+  earliest_expiry?: string | null
+  batch_summary?: string | null
+  duplicate_warning?: string | null
   items?: ReceiptItem[]
+}
+
+export type ForecastRow = {
+  id?: number | string
+  product_id: number
+  product_name?: string
+  sku?: string
+  forecast_date: string
+  predicted_quantity: number
+  horizon_days?: number
+  model_name?: string
+  model_version?: string
+  created_at?: string | null
+  current_stock?: number | null
+  reorder_point?: number | null
+  unit?: string | null
 }
 
 export type StoreCapability = {

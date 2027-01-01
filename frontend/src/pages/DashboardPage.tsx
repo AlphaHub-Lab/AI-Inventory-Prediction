@@ -168,8 +168,8 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1.5rem', alignItems: 'center', justifyContent: 'space-between' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
             <Calendar size={16} color="#0f766e" />
-            <span style={{ fontSize: 13, fontWeight: 600, color: '#334155' }}>Date Range:</span>
-            <div style={{ display: 'inline-flex', background: '#f1f5f9', borderRadius: 6, padding: 2 }}>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#18352d' }}>Date Range:</span>
+            <div style={{ display: 'inline-flex', background: '#edf5f0', borderRadius: 6, padding: 2 }}>
               {[7, 14, 30, 90].map(d => (
                 <button
                   key={d}
@@ -183,7 +183,7 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
                     borderRadius: 4,
                     border: 'none',
                     background: daysFilter === d ? '#0f766e' : 'transparent',
-                    color: daysFilter === d ? '#fff' : '#64748b',
+                    color: daysFilter === d ? '#fff' : '#52645c',
                     cursor: 'pointer'
                   }}
                 >
@@ -195,7 +195,7 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
             <Filter size={16} color="#0f766e" />
-            <span style={{ fontSize: 13, fontWeight: 600, color: '#334155' }}>Category:</span>
+            <span style={{ fontSize: 13, fontWeight: 600, color: '#18352d' }}>Category:</span>
             <select
               aria-label="Filter by category"
               value={selectedCategory}
@@ -204,9 +204,9 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
                 fontSize: 13,
                 padding: '5px 10px',
                 borderRadius: 6,
-                border: '1px solid #cbd5e1',
+                border: '1px solid #d9e3de',
                 background: '#fff',
-                color: '#334155'
+                color: '#18352d'
               }}
             >
               <option value="all">All Categories</option>
@@ -263,10 +263,10 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
           </div>
           <ResponsiveContainer width="100%" height={280}>
             <LineChart data={data.sales_trend}>
-              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e2e8f0" />
-              <XAxis dataKey="date" tickFormatter={v => String(v).slice(5)} stroke="#94a3b8" fontSize={12} />
-              <YAxis yAxisId="revenue" stroke="#94a3b8" fontSize={12} tickFormatter={v => `₹${Number(v).toLocaleString("en-IN")}`} />
-              <YAxis yAxisId="units" orientation="right" stroke="#94a3b8" fontSize={12} />
+              <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e5ece8" />
+              <XAxis dataKey="date" tickFormatter={v => String(v).slice(5)} stroke="#5e6f67" fontSize={12} />
+              <YAxis yAxisId="revenue" stroke="#5e6f67" fontSize={12} tickFormatter={v => `₹${Number(v).toLocaleString("en-IN")}`} />
+              <YAxis yAxisId="units" orientation="right" stroke="#5e6f67" fontSize={12} />
               <Tooltip formatter={(val: number, name: string) => name.startsWith("Revenue") ? `₹${val.toLocaleString("en-IN")}` : val.toLocaleString("en-IN")} />
               <Legend />
               <Line yAxisId="revenue" type="monotone" name="Revenue (₹)" dataKey="revenue" stroke="#0f766e" strokeWidth={2.5} dot={false} />

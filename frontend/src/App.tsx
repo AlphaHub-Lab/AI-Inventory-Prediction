@@ -141,8 +141,8 @@ function App() {
   else if (activePage === 'data-input') view = <DataInputPage/>
   else if (activePage === 'products') view = <ProductsPage/>
   else if (activePage === 'checkout') view = <CheckoutPage currentUser={user}/>
-  else if (activePage === 'reorders') view = <ReorderPage currentUser={user}/>
-  else if (activePage === 'receipts') view = <ReceiptsPage currentUser={user}/>
+  else if (activePage === 'reorders') view = <ReorderPage currentUser={user} onNavigate={setPage}/>
+  else if (activePage === 'receipts') view = <ReceiptsPage currentUser={user} onNavigate={setPage}/>
   else if (activePage === 'chat') view = <ChatPage/>
   else view = <DataPage kind={activePage} currentUser={user}/>
 

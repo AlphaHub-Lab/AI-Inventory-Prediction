@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from 'react'
-import { Download, Search, X } from 'lucide-react'
+import { Download, Search } from 'lucide-react'
 import Modal from '../Modal'
 import { api } from '../../lib/api'
 import type { MasterCatalogItem, Supplier } from '../../types'
@@ -26,8 +26,11 @@ export default function MasterCatalogPanel({
   const [importingProduct, setImportingProduct] = useState<MasterCatalogItem | null>(null)
   const [importSellingPrice, setImportSellingPrice] = useState<number>(100)
   const [importPurchasePrice, setImportPurchasePrice] = useState<number>(75)
+  const [importMrp, setImportMrp] = useState<string>('')
   const [importStock, setImportStock] = useState<number>(20)
   const [importReorderLevel, setImportReorderLevel] = useState<number>(10)
+  const [importBatchNumber, setImportBatchNumber] = useState<string>('')
+  const [importExpiryDate, setImportExpiryDate] = useState<string>('')
   const [importSupplierId, setImportSupplierId] = useState<string | undefined>(undefined)
   const searchAbortRef = useRef<AbortController | null>(null)
   const searchSeqRef = useRef(0)
@@ -76,26 +79,49 @@ export default function MasterCatalogPanel({
     }
   }
 
+  function closeImportModal() {
+    setImportingProduct(null)
+    setImportError('')
+    setImportMrp('')
+    setImportBatchNumber('')
+    setImportExpiryDate('')
+  }
+
   async function executeImport(e: FormEvent) {
     e.preventDefault()
     if (!importingProduct || busy) return
     setImportError('')
+
+    const mrpTrimmed = importMrp.trim()
+    if (mrpTrimmed !== '') {
+      const mrpNum = Number(mrpTrimmed)
+      if (!Number.isFinite(mrpNum) || mrpNum < 0) {
+        setImportError('MRP must be zero or greater.')
+        return
+      }
+    }
+
     setBusy(true)
     onError('')
+    const body: Record<string, unknown> = {
+      master_product_id: importingProduct.master_id,
+      selling_price: importSellingPrice,
+      purchase_price: importPurchasePrice,
+      initial_stock: importStock,
+      reorder_level: importReorderLevel,
+      supplier_id: importSupplierId
+    }
+    if (mrpTrimmed !== '') body.mrp = Number(mrpTrimmed)
+    if (importBatchNumber.trim()) body.batch_number = importBatchNumber.trim()
+    if (importExpiryDate) body.expiry_date = importExpiryDate
+
     try {
       await api('/api/catalog/import', {
         method: 'POST',
-        body: JSON.stringify({
-          master_product_id: importingProduct.master_id,
-          selling_price: importSellingPrice,
-          purchase_price: importPurchasePrice,
-          initial_stock: importStock,
-          reorder_level: importReorderLevel,
-          supplier_id: importSupplierId
-        })
+        body: JSON.stringify(body)
       })
       const importedName = importingProduct.product_name
-      setImportingProduct(null)
+      closeImportModal()
       await onImported(importedName)
     } catch (err) {
       setImportError(err instanceof Error ? err.message : 'Import failed')
@@ -107,7 +133,7 @@ export default function MasterCatalogPanel({
   return (
     <>
       <section className="panel table-panel">
-        <div className="table-toolbar">
+        <div className="table-toolbar" style={{ gap: 10, flexWrap: 'wrap' }}>
           <div className="search" style={{ minWidth: 320 }}>
             <Search size={16} />
             <input
@@ -127,7 +153,7 @@ export default function MasterCatalogPanel({
           >
             {searchingMaster ? 'Searching Master DB…' : 'Search Master'}
           </button>
-          <span style={{ fontSize: 13, color: '#64748b' }}>
+          <span className="subtle-text" style={{ marginLeft: 'auto' }}>
             {masterProducts.length} items shown
           </span>
         </div>
@@ -147,7 +173,7 @@ export default function MasterCatalogPanel({
             <tbody>
               {masterProducts.length === 0 ? (
                 <tr>
-                  <td colSpan={6} style={{ textAlign: 'center', padding: 30, color: '#64748b' }}>
+                  <td colSpan={6} className="empty-row">
                     {searchingMaster
                       ? 'Querying master PostgreSQL database…'
                       : 'Type a product name, brand, or SKU above and click Search Master.'}
@@ -158,45 +184,63 @@ export default function MasterCatalogPanel({
                   <tr key={mp.master_id}>
                     <td>
                       <strong>{mp.product_name}</strong>
-                      {mp.description && (
-                        <small style={{ display: 'block', color: '#64748b' }}>
-                          {mp.description}
+                      {mp.description && <small>{mp.description}</small>}
+                    </td>
+                    <td>
+                      <span
+                        style={{
+                          fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace',
+                          fontSize: 12,
+                          color: '#17382e'
+                        }}
+                      >
+                        {mp.sku}
+                      </span>
+                      {mp.barcode && (
+                        <small
+                          style={{
+                            fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace'
+                          }}
+                        >
+                          Barcode: {mp.barcode}
                         </small>
                       )}
                     </td>
-                    <td>
-                      <span style={{ fontFamily: 'monospace', fontSize: 12 }}>{mp.sku}</span>
-                    </td>
                     <td>{mp.brand || 'Generic'}</td>
-                    <td>{mp.category || 'General'}</td>
+                    <td>
+                      <strong>{mp.category || 'General'}</strong>
+                      {mp.subcategory && <small>{mp.subcategory}</small>}
+                    </td>
                     <td>
                       {mp.already_imported ? (
-                        <span className="badge" style={{ background: '#e0f2fe', color: '#0369a1' }}>
-                          ✓ In Store
-                        </span>
+                        <span className="badge active">✓ In Store</span>
                       ) : (
-                        <span className="badge" style={{ background: '#f1f5f9', color: '#475569' }}>
-                          Available to Import
-                        </span>
+                        <span className="badge">Available to Import</span>
                       )}
                     </td>
                     <td style={{ textAlign: 'right' }}>
                       {mp.already_imported ? (
-                        <span style={{ fontSize: 12, color: '#94a3b8' }}>Imported</span>
+                        <span className="subtle-text" style={{ fontSize: 12 }}>
+                          Imported
+                        </span>
                       ) : (
                         <button
                           type="button"
                           className="primary-button"
                           onClick={() => {
                             setImportingProduct(mp)
+                            setImportError('')
                             setImportSellingPrice(120)
                             setImportPurchasePrice(90)
+                            setImportMrp('')
                             setImportStock(25)
                             setImportReorderLevel(10)
+                            setImportBatchNumber('')
+                            setImportExpiryDate('')
                           }}
                           style={{ minHeight: 28, padding: '0 10px', fontSize: 12 }}
                         >
-                          <Download size={13} style={{ marginRight: 4 }} />
+                          <Download size={13} />
                           Import to Store
                         </button>
                       )}
@@ -213,95 +257,92 @@ export default function MasterCatalogPanel({
         open={Boolean(importingProduct)}
         error={importError}
         onClose={() => {
-          if (!busy) { setImportingProduct(null); setImportError('') }
+          if (!busy) closeImportModal()
         }}
         closeOnBackdrop={!busy}
+        title="Import to Local Store"
         titleId="import-product-heading"
-        className="max-w-[540px]!"
+        className="max-w-[580px]"
       >
         {importingProduct && (
-          <>
-            <div className="modal-header">
-              <div>
-                <p className="eyebrow">MASTER CATALOG IMPORT</p>
-                <h2 id="import-product-heading">Import to Local Store</h2>
+          <form onSubmit={executeImport} style={{ display: 'grid', gap: 12 }}>
+            <div
+              className="insight-strip"
+              style={{ margin: 0, flexDirection: 'column', gap: 4 }}
+            >
+              <span className="eyebrow" style={{ fontSize: 10 }}>
+                MASTER CATALOG IMPORT
+              </span>
+              <strong style={{ fontSize: 15, color: '#17382e' }}>
+                {importingProduct.product_name}
+              </strong>
+              <div className="subtle-text" style={{ fontSize: 12 }}>
+                SKU: {importingProduct.sku}
+                {importingProduct.barcode ? ` • Barcode: ${importingProduct.barcode}` : ''}
+                {importingProduct.brand ? ` • Brand: ${importingProduct.brand}` : ''}
+                {` • Category: ${importingProduct.category || 'General'}`}
+                {importingProduct.subcategory ? ` / ${importingProduct.subcategory}` : ''}
               </div>
-              <button
-                type="button"
-                className="icon-button"
-                aria-label="Close import modal"
-                disabled={busy}
-                onClick={() => setImportingProduct(null)}
-              >
-                <X size={17} />
-              </button>
             </div>
-            <form onSubmit={executeImport} style={{ display: 'grid', gap: 12 }}>
-              <div
-                style={{
-                  background: '#f8fafc',
-                  padding: 12,
-                  borderRadius: 8,
-                  border: '1px solid #e2e8f0'
-                }}
-              >
-                <strong style={{ fontSize: 15, color: '#1e293b' }}>
-                  {importingProduct.product_name}
-                </strong>
-                <div style={{ fontSize: 12, color: '#64748b', marginTop: 4 }}>
-                  SKU: {importingProduct.sku} • Category: {importingProduct.category || 'General'}
-                </div>
-              </div>
 
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <label>
-                  Selling Price (₹)
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0.01"
-                    required
-                    value={importSellingPrice}
-                    onChange={(e) => setImportSellingPrice(Number(e.target.value))}
-                  />
-                </label>
-                <label>
-                  Purchase / Cost Price (₹)
-                  <input
-                    type="number"
-                    step="0.01"
-                    min="0"
-                    required
-                    value={importPurchasePrice}
-                    onChange={(e) => setImportPurchasePrice(Number(e.target.value))}
-                  />
-                </label>
-              </div>
-
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-                <label>
-                  Initial Stock Quantity
-                  <input
-                    type="number"
-                    min="0"
-                    step="1"
-                    required
-                    value={importStock}
-                    onChange={(e) => setImportStock(Number(e.target.value))}
-                  />
-                </label>
-                <label>
-                  Reorder Level Threshold
-                  <input
-                    type="number"
-                    min="1"
-                    required
-                    value={importReorderLevel}
-                    onChange={(e) => setImportReorderLevel(Number(e.target.value))}
-                  />
-                </label>
-              </div>
-
+            <div
+              className="form-grid"
+              style={{ gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', margin: '2px 0' }}
+            >
+              <label>
+                Selling Price (₹) *
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0.01"
+                  required
+                  value={importSellingPrice}
+                  onChange={(e) => setImportSellingPrice(Number(e.target.value))}
+                />
+              </label>
+              <label>
+                Purchase / Cost Price (₹) *
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  required
+                  value={importPurchasePrice}
+                  onChange={(e) => setImportPurchasePrice(Number(e.target.value))}
+                />
+              </label>
+              <label>
+                MRP (₹) (optional)
+                <input
+                  type="number"
+                  step="0.01"
+                  min="0"
+                  placeholder="Optional"
+                  value={importMrp}
+                  onChange={(e) => setImportMrp(e.target.value)}
+                />
+              </label>
+              <label>
+                Initial Stock Quantity *
+                <input
+                  type="number"
+                  min="0"
+                  step="1"
+                  required
+                  value={importStock}
+                  onChange={(e) => setImportStock(Number(e.target.value))}
+                />
+              </label>
+              <label>
+                Reorder Level Threshold *
+                <input
+                  type="number"
+                  min="1"
+                  required
+                  value={importReorderLevel}
+                  onChange={(e) => setImportReorderLevel(Number(e.target.value))}
+                />
+              </label>
               <label>
                 Assigned Supplier
                 <select
@@ -315,22 +356,40 @@ export default function MasterCatalogPanel({
                   ))}
                 </select>
               </label>
+              <label>
+                Batch Number (optional)
+                <input
+                  type="text"
+                  maxLength={80}
+                  placeholder="Auto-generated if blank"
+                  value={importBatchNumber}
+                  onChange={(e) => setImportBatchNumber(e.target.value)}
+                />
+              </label>
+              <label>
+                Expiry Date (optional)
+                <input
+                  type="date"
+                  value={importExpiryDate}
+                  onChange={(e) => setImportExpiryDate(e.target.value)}
+                />
+              </label>
+            </div>
 
-              <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
-                <button
-                  type="button"
-                  className="secondary-button"
-                  disabled={busy}
-                  onClick={() => setImportingProduct(null)}
-                >
-                  Cancel
-                </button>
-                <button type="submit" className="primary-button" disabled={busy}>
-                  {busy ? 'Importing…' : 'Confirm Import to Store'}
-                </button>
-              </div>
-            </form>
-          </>
+            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 4 }}>
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={busy}
+                onClick={closeImportModal}
+              >
+                Cancel
+              </button>
+              <button type="submit" className="primary-button" disabled={busy}>
+                {busy ? 'Importing…' : 'Confirm Import to Store'}
+              </button>
+            </div>
+          </form>
         )}
       </Modal>
     </>

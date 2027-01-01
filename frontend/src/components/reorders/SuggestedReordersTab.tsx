@@ -13,69 +13,73 @@ export default function SuggestedReordersTab({
   onAddToReorder
 }: SuggestedReordersTabProps) {
   return (
-    <div className="space-y-4" role="tabpanel" id="panel-suggested" aria-labelledby="tab-suggested">
-      <div className="flex items-center justify-between">
-        <h2 className="text-lg font-semibold text-slate-900">Algorithm &amp; Stock Velocity Suggestions</h2>
-        <span className="text-xs text-slate-600">Human approval is required before purchase</span>
+    <section className="space-y-4" role="tabpanel" id="panel-suggested" aria-labelledby="tab-suggested">
+      <div className="panel table-toolbar rounded-[10px] border border-[#e3e9e5]">
+        <div>
+          <strong className="text-[14px] text-[#17382e] block">Replenishment Suggestions</strong>
+          <small className="text-[12px] text-[#52645c]">Human approval is required before adding items to a purchase order.</small>
+        </div>
+        <span>{items.length} {items.length === 1 ? 'suggestion' : 'suggestions'}</span>
       </div>
 
       {items.length === 0 ? (
-        <div className="p-12 text-center rounded-xl bg-white border border-slate-200 text-slate-600">
-          <TrendingUp size={36} className="mx-auto text-slate-600 mb-2 opacity-60" />
-          <p className="font-medium text-slate-900">No reorder suggestions right now.</p>
-          <p className="text-sm mt-1">All low-stock items are either already in your basket or stock levels are healthy.</p>
+        <div className="panel empty-state">
+          <TrendingUp size={36} className="mx-auto text-[#62736b] mb-2 opacity-60" />
+          <p className="font-semibold text-[#17382e] m-0">No reorder suggestions right now.</p>
+          <p className="text-[13px] mt-1 mb-0">All low-stock items are either already in your basket or stock levels are healthy.</p>
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-          {items.map((item) => (
-            <div key={item.product_id} className="p-4 rounded-xl bg-white border border-slate-200 flex flex-col justify-between">
-              <div>
-                <div className="flex items-start justify-between">
-                  <div>
-                    <h3 className="font-semibold text-slate-900 text-base">{item.product_name}</h3>
-                    <p className="text-xs text-slate-600 mt-0.5">Supplier: {item.supplier_name}</p>
+          {items.map((item) => {
+            const displayReason = item.reason?.trim() || 'Replenishment suggestion'
+            return (
+              <div key={item.product_id} className="panel flex flex-col justify-between gap-4">
+                <div>
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <h3 className="font-semibold text-[#17382e] text-[15px] m-0">{item.product_name}</h3>
+                      <p className="text-[12px] text-[#52645c] mt-1 mb-0">Supplier: {item.supplier_name || 'Unassigned'}</p>
+                    </div>
+                    <span className="badge medium shrink-0">{displayReason}</span>
                   </div>
-                  <span className="px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200">
-                    {item.reason}
+
+                  <div className="metric-chips mt-4">
+                    <div className="metric-chip">
+                      <small>Current Stock</small>
+                      <strong>{item.current_stock} {item.unit || ''}</strong>
+                    </div>
+                    <div className="metric-chip">
+                      <small>Reorder Level</small>
+                      <strong>{item.reorder_level} {item.unit || ''}</strong>
+                    </div>
+                    <div className="metric-chip">
+                      <small>Suggested</small>
+                      <strong className="text-[#147252]">{item.suggested_quantity} {item.unit || ''}</strong>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="pt-3 border-t border-[#edf1ee] flex items-center justify-between gap-3">
+                  <span className="text-[12px] text-[#52645c]">
+                    {item.last_order_quantity != null && item.last_order_quantity > 0
+                      ? `Last order: ${item.last_order_quantity} ${item.unit || 'units'}`
+                      : 'No prior order'}
                   </span>
-                </div>
-
-                <div className="grid grid-cols-3 gap-2 mt-4 p-3 rounded-lg bg-slate-50 text-xs">
-                  <div>
-                    <div className="text-slate-600">Current Stock</div>
-                    <div className="text-sm font-bold text-slate-900 mt-0.5">{item.current_stock} {item.unit || ''}</div>
-                  </div>
-                  <div>
-                    <div className="text-slate-600">Reorder Level</div>
-                    <div className="text-sm font-bold text-slate-900 mt-0.5">{item.reorder_level} {item.unit || ''}</div>
-                  </div>
-                  <div>
-                    <div className="text-slate-600">Suggested</div>
-                    <div className="text-sm font-bold text-emerald-700 mt-0.5">{item.suggested_quantity} {item.unit || ''}</div>
-                  </div>
+                  <button
+                    type="button"
+                    disabled={busyItem === item.product_id}
+                    onClick={() => onAddToReorder(item, item.suggested_quantity, displayReason)}
+                    className="btn-sm btn-action disabled:opacity-50"
+                  >
+                    <Plus size={14} />
+                    <span>{busyItem === item.product_id ? 'Adding…' : 'Add to Reorder'}</span>
+                  </button>
                 </div>
               </div>
-
-              <div className="mt-4 pt-3 border-t border-slate-200 flex items-center justify-between">
-                <span className="text-xs text-slate-600">
-                  {item.last_order_quantity != null && item.last_order_quantity > 0
-                    ? `Last order: ${item.last_order_quantity} ${item.unit || 'units'}`
-                    : 'No prior order'}
-                </span>
-                <button
-                  type="button"
-                  disabled={busyItem === item.product_id}
-                  onClick={() => onAddToReorder(item, item.suggested_quantity, item.reason)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium text-xs transition"
-                >
-                  <Plus size={14} />
-                  <span>{busyItem === item.product_id ? 'Adding…' : 'Add to Reorder'}</span>
-                </button>
-              </div>
-            </div>
-          ))}
+            )
+          })}
         </div>
       )}
-    </div>
+    </section>
   )
 }
