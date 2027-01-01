@@ -401,14 +401,15 @@ def update_admin_user(user_id: Any, body: AdminUserUpdate, db: Session = Depends
         active_admins = db.query(User).filter_by(role="admin", is_active=True).count()
         if active_admins <= 1:
             raise HTTPException(409, "The last active administrator cannot be disabled or demoted")
-    if target.role == "business_owner" and target.is_active and (body.role != "business_owner" or not body.is_active or next_business_id != target.business_id):
-        other_owners = db.query(User).filter(User.business_id == target.business_id, User.role == "business_owner", User.is_active.is_(True), User.id != target.id).count()
-        if other_owners == 0:
-            raise HTTPException(409, "The last active business owner cannot be disabled or reassigned")
     previous = {"role": target.role, "is_active": target.is_active, "business_id": target.business_id}
     target.role = body.role
     target.is_active = body.is_active
     target.business_id = next_business_id
+    if not body.is_active:
+        db.query(AuthSession).filter(
+            AuthSession.user_id == target.id,
+            AuthSession.revoked_at.is_(None),
+        ).update({AuthSession.revoked_at: _utcnow()}, synchronize_session=False)
     audit(db, actor, "admin_update", "user", target.id, {"before": previous, "after": {"role": body.role, "is_active": body.is_active, "business_id": next_business_id}})
     db.commit()
     return {"id": target.id, "email": target.email, "full_name": target.full_name, "role": target.role, "is_active": target.is_active, "business_id": target.business_id, "business_name": target.business_name}
