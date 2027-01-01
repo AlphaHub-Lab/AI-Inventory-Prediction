@@ -1,4 +1,5 @@
-import { BarChart3, Bot, Boxes, BrainCircuit, ClipboardList, FileText, LineChart, LogOut, Package, ShoppingCart, Truck, Users, Warehouse, FilePlus2, ShieldCheck, Receipt } from 'lucide-react'
+import { useState } from 'react'
+import { BarChart3, Bot, Boxes, BrainCircuit, ClipboardList, FileText, LineChart, LogOut, Package, PanelLeftClose, PanelLeftOpen, ShoppingCart, Truck, Users, Warehouse, FilePlus2, ShieldCheck, Receipt } from 'lucide-react'
 import type { User } from '../types'
 
 export type PageKey =
@@ -105,16 +106,48 @@ export default function Layout({
       return link
     })
 
+  const [collapsed, setCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('stockwise_sidebar_collapsed') === 'true'
+    } catch {
+      return false
+    }
+  })
+
+  const toggleCollapsed = () => {
+    setCollapsed(prev => {
+      const next = !prev
+      try {
+        localStorage.setItem('stockwise_sidebar_collapsed', String(next))
+      } catch {
+        // ignore storage errors
+      }
+      return next
+    })
+  }
+
   const avatarInitial = (user.full_name || '?').trim().charAt(0).toUpperCase() || '?'
 
   return (
     <div className="app-shell">
-      <aside className="sidebar">
-        <div className="brand">
-          <span className="brand-mark">S</span>
-          <span>
-            Stockwise <b>AI</b>
-          </span>
+      <aside className={collapsed ? 'sidebar collapsed' : 'sidebar'}>
+        <div className="sidebar-header">
+          <div className="brand">
+            <span className="brand-mark">S</span>
+            <span>
+              Stockwise <b>AI</b>
+            </span>
+          </div>
+          <button
+            type="button"
+            className="icon-button sidebar-toggle"
+            onClick={toggleCollapsed}
+            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            aria-expanded={!collapsed}
+            title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+          >
+            {collapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
+          </button>
         </div>
         <nav aria-label="Primary navigation">
           {visibleLinks.map(({ key, label, icon: Icon }) => (

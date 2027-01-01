@@ -420,6 +420,18 @@ button:focus-visible,a:focus-visible,.search input:focus-visible,.checkout-searc
 .nav-link{color:#b0c6bc;border-radius:8px;padding:9px 11px;font-size:13px}
 .nav-link:hover,.nav-link.active{background:#12443a;color:#f5fff9}
 .nav-link.active{box-shadow:inset 3px 0 #3eedaa}
+.sidebar{transition:width .2s ease,padding .2s ease}
+.sidebar-header{display:flex;align-items:center;justify-content:space-between;gap:6px;padding-bottom:22px}
+.sidebar-header .brand{padding-bottom:0;min-width:0;overflow:hidden;white-space:nowrap}
+.sidebar-toggle{flex:0 0 auto;border:0;background:transparent;color:#9ebdb2;width:28px;height:28px;border-radius:7px;display:grid;place-items:center;cursor:pointer}
+.sidebar-toggle:hover{background:#12443a;color:#f5fff9}
+.sidebar.collapsed{width:64px;padding:22px 8px}
+.sidebar.collapsed .sidebar-header{flex-direction:column;gap:10px;padding-bottom:16px}
+.sidebar.collapsed .brand>span:last-child{display:none}
+.sidebar.collapsed .nav-link{justify-content:center;padding:10px}
+.sidebar.collapsed .nav-link>span{display:none}
+.sidebar.collapsed .sidebar-user{flex-direction:column;padding:14px 0 0;gap:10px}
+.sidebar.collapsed .sidebar-user>div:not(.avatar){display:none}
 .content{background:#f4f8f6;max-width:none;width:calc(100% - 248px);padding:34px clamp(22px,3vw,48px)}
 .eyebrow{color:#18795b!important;letter-spacing:1px}
 .page-header h1{font-size:28px;letter-spacing:0;color:#17382e}
