@@ -155,7 +155,7 @@ export default function AdminDashboardPage({ onNavigate }: { onNavigate: (page: 
         </article>
         <article className="panel global-category-panel">
           <div className="panel-heading"><div><h2>Category contribution</h2><p>Revenue distribution for the selected scope</p></div><span className="global-panel-icon"><Database size={16}/></span></div>
-          {data.category_sales.length ? <ResponsiveContainer width="100%" height={300}><PieChart><Pie data={data.category_sales} dataKey="value" nameKey="name" innerRadius={62} outerRadius={100} paddingAngle={2} label={({ name, percent }) => `${name} ${((Number.isFinite(percent) ? (percent ?? 0) : 0) * 100).toFixed(0)}%`} labelLine={false} fontSize={10}>{data.category_sales.map((entry, index) => <Cell key={entry.name} fill={chartColors[index % chartColors.length]}/>)}</Pie><Tooltip formatter={(value: number) => `₹${value.toLocaleString('en-IN')}`}/></PieChart></ResponsiveContainer> : <div className="global-chart-empty"><Database size={22}/><span>No category revenue in this date range.</span></div>}
+          {data.category_sales.length ? <ResponsiveContainer width="100%" height={300}><PieChart><Pie data={data.category_sales} dataKey="value" nameKey="name" innerRadius="46%" outerRadius="74%" paddingAngle={2}>{data.category_sales.map((entry, index) => <Cell key={entry.name} fill={chartColors[index % chartColors.length]}/>)}</Pie><Tooltip formatter={(value: number) => `₹${value.toLocaleString('en-IN')}`}/><Legend wrapperStyle={{ fontSize: 11 }}/></PieChart></ResponsiveContainer> : <div className="global-chart-empty"><Database size={22}/><span>No category revenue in this date range.</span></div>}
         </article>
       </section>
 

@@ -132,7 +132,7 @@ export default function MasterCatalogPanel({
     <>
       <section className="panel table-panel">
         <div className="table-toolbar" style={{ gap: 10, flexWrap: 'wrap' }}>
-          <div className="search" style={{ minWidth: 320 }}>
+          <div className="search" style={{ flex: '1 1 220px', maxWidth: 420 }}>
             <Search size={16} />
             <input
               aria-label="Search global master catalog"

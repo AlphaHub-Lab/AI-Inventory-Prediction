@@ -141,7 +141,7 @@ export default function ChatPage() {
             Connected to live operational database tools, ML forecasts, and policy RAG retrieval.
           </p>
         </div>
-        <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center' }}>
+        <div className="chat-header-meta">
           <span className="ai-pill" title={`Model: ${modelName}`}>
             <Cpu size={14} /> {modelName}
           </span>
@@ -206,6 +206,20 @@ export default function ChatPage() {
           </div>
 
           {error && <div className="form-error" style={{ margin: '0.5rem 1rem' }}>{error}</div>}
+
+          <div className="mobile-suggested-chips" aria-label="Suggested prompts">
+            {SUGGESTED_QUESTIONS.map(q => (
+              <button
+                key={q}
+                type="button"
+                className="mobile-suggested-chip"
+                onClick={() => ask(q)}
+                disabled={busy}
+              >
+                {q}
+              </button>
+            ))}
+          </div>
 
           <form className="chat-input" onSubmit={submit}>
             <input

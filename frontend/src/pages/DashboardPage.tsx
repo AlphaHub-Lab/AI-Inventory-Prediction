@@ -136,8 +136,10 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
       <section className="panel dashboard-filter-bar" style={{ padding: '0.85rem 1.25rem', marginBottom: '1.25rem' }}>
         <div className="dashboard-filter-row">
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
-            <Calendar size={16} color="#0f766e" />
-            <span style={{ fontSize: 13, fontWeight: 600, color: '#18352d' }}>Date Range:</span>
+            <span style={{ display: 'inline-flex', alignItems: 'center', gap: '0.45rem', fontSize: 13, fontWeight: 600, color: '#18352d' }}>
+              <Calendar size={16} color="#0f766e" aria-hidden="true" />
+              Date Range
+            </span>
             <div className="range-options">
               {[7, 14, 30, 90].map(d => (
                 <button
@@ -191,13 +193,13 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
             </div>
           </div>
           <ResponsiveContainer width="100%" height={280}>
-            <LineChart data={data.sales_trend}>
+            <LineChart data={data.sales_trend} margin={{ top: 8, right: 6, left: -8, bottom: 0 }}>
               <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#e5ece8" />
-              <XAxis dataKey="date" tickFormatter={v => String(v).slice(5)} stroke="#5e6f67" fontSize={12} />
-              <YAxis yAxisId="revenue" stroke="#5e6f67" fontSize={12} tickFormatter={v => `₹${Number(v).toLocaleString("en-IN")}`} />
-              <YAxis yAxisId="units" orientation="right" stroke="#5e6f67" fontSize={12} />
+              <XAxis dataKey="date" tickFormatter={v => String(v).slice(5)} stroke="#5e6f67" fontSize={11} minTickGap={24} />
+              <YAxis yAxisId="revenue" stroke="#5e6f67" fontSize={11} width={58} tickFormatter={v => `₹${Number(v).toLocaleString("en-IN")}`} />
+              <YAxis yAxisId="units" orientation="right" stroke="#5e6f67" fontSize={11} width={34} />
               <Tooltip formatter={(val: number, name: string) => name.startsWith("Revenue") ? `₹${val.toLocaleString("en-IN")}` : val.toLocaleString("en-IN")} />
-              <Legend />
+              <Legend wrapperStyle={{ fontSize: 12 }} />
               <Line yAxisId="revenue" type="monotone" name="Revenue (₹)" dataKey="revenue" stroke="#0f766e" strokeWidth={2.5} dot={false} />
               <Line yAxisId="units" type="monotone" name="Units Sold" dataKey="units" stroke="#e99b31" strokeWidth={2} dot={false} />
             </LineChart>
@@ -217,8 +219,8 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
                 data={data.category_sales}
                 dataKey="value"
                 nameKey="name"
-                innerRadius={55}
-                outerRadius={85}
+                innerRadius="48%"
+                outerRadius="76%"
                 paddingAngle={2}
               >
                 {data.category_sales.map((entry, index) => (
@@ -226,7 +228,7 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
                 ))}
               </Pie>
               <Tooltip formatter={(val: number) => `₹${val.toLocaleString('en-IN')}`} />
-              <Legend />
+              <Legend wrapperStyle={{ fontSize: 12 }} />
             </PieChart>
           </ResponsiveContainer>}
         </article>

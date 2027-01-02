@@ -370,7 +370,7 @@ function sanitizeError(e: unknown, fallback: string): string {
       </div>
     </header>
     {pageLoading && <p role="status" className="subtle-text">Loading administrator data…</p>}
-    {displayedError && <div className="error-state" role="alert">{displayedError}</div>}{notice && <div className="studio-notice" role="status">{notice}<button className="text-action" onClick={() => setNotice('')}>Dismiss</button></div>}
+    {displayedError && <div className="error-state" role="alert">{displayedError}</div>}{notice && <div className="studio-notice" role="status">{notice}<button type="button" className="text-action" onClick={() => setNotice('')}>Dismiss</button></div>}
     {overview && <section className="admin-kpis">
       <article className="admin-stat"><span className="admin-stat-icon"><Users size={17}/></span><div><small>Business workspaces</small><strong>{(counts.businesses ?? 0).toLocaleString()}</strong><span>{loadedSlicesRef.current.has('businesses') ? `${businesses.filter(b => b.is_active).length} active branches` : 'Platform-wide workspaces'}</span></div></article>
       <article className="admin-stat"><span className="admin-stat-icon mint"><ShieldCheck size={17}/></span><div><small>Active accounts</small><strong>{(overview.active_accounts ?? 0).toLocaleString()}</strong><span>{(counts.accounts ?? 0).toLocaleString()} across all businesses</span></div></article>

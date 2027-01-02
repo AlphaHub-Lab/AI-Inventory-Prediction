@@ -497,8 +497,7 @@ export function CreatePOModal({ open, onClose, onCreated }: CreatePOModalProps) 
           {lines.map((line) => (
             <div
               key={line.key}
-              className="form-grid"
-              style={{ gridTemplateColumns: 'minmax(180px, 2fr) minmax(90px, 1fr) minmax(120px, 1fr) auto', alignItems: 'end', margin: 0, gap: 8 }}
+              className="form-grid po-line-grid"
             >
               <label>
                 Product *

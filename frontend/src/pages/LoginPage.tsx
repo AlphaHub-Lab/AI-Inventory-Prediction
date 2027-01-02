@@ -54,7 +54,7 @@ export default function LoginPage({ onLogin }: { onLogin: (user: User) => void }
           <button type="button" className="password-toggle" onClick={() => setShowPassword(v => !v)} aria-label={showPassword ? 'Hide password' : 'Show password'} title={showPassword ? 'Hide password' : 'Show password'}><span className="sr-only">{showPassword ? 'Hide password' : 'Show password'}</span>{showPassword ? <EyeOff size={17}/> : <Eye size={17}/>}</button>
         </div>
         {error && <p className="form-error" role="alert">{error}</p>}
-        <button className="primary-button login-submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in securely'}</button>
+        <button type="submit" className="primary-button login-submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in securely'}</button>
         <p className="login-security-note">Accounts are provisioned by your system administrator.</p>
         <p className="login-security-note"><LockKeyhole size={14}/> Sign-in attempts are rate limited. Your session stays active across reloads until you sign out or it expires.</p>
       </form>

@@ -26,13 +26,14 @@ export default class ErrorBoundary extends Component<Props, State> {
   public render() {
     if (this.state.hasError) {
       return (
-        <div style={{ padding: '3rem', maxWidth: 640, margin: '4rem auto', textAlign: 'center', background: '#fff', borderRadius: 12, boxShadow: '0 4px 20px rgba(0,0,0,0.08)' }}>
+        <div style={{ padding: 'clamp(1.5rem, 5vw, 3rem)', maxWidth: 640, margin: 'min(4rem, 8vh) auto', width: 'calc(100% - 2rem)', textAlign: 'center', background: '#fff', borderRadius: 12, boxShadow: '0 4px 20px rgba(0,0,0,0.08)' }}>
           <div style={{ fontSize: 40, marginBottom: '1rem' }}>⚠️</div>
           <h2 style={{ color: '#0f172a', marginBottom: '0.5rem' }}>Something went wrong</h2>
           <p style={{ color: '#64748b', marginBottom: '1.5rem', fontSize: 14 }}>
             {this.state.error?.message || 'An unexpected rendering error occurred.'}
           </p>
           <button
+            type="button"
             onClick={() => {
               this.setState({ hasError: false, error: null })
               window.location.hash = '#dashboard'

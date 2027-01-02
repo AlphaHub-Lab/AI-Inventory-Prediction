@@ -97,9 +97,10 @@ export default function ProductsPage() {
           { signal }
         )
         if (signal?.aborted) return
-        setProducts(response.items)
+        const items = Array.isArray(response?.items) ? response.items : []
+        setProducts(items)
         setTotalProducts(
-          typeof response.total === 'number' ? response.total : response.items.length
+          typeof response?.total === 'number' ? response.total : items.length
         )
       } catch (e) {
         if (!signal?.aborted) {
@@ -456,7 +457,15 @@ export default function ProductsPage() {
                       <tr
                         key={p.id}
                         className="clickable-row"
+                        tabIndex={0}
                         onClick={() => void openProductDetail(p)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault()
+                            void openProductDetail(p)
+                          }
+                        }}
+                        aria-label={`View details for ${p.name}`}
                         title="Click to view details, active batches and shelf life"
                       >
                         <td>

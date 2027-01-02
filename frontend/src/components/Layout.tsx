@@ -1,5 +1,28 @@
-import { useEffect, useState } from 'react'
-import { BarChart3, Bot, Boxes, BrainCircuit, ClipboardList, FileText, LineChart, LogOut, Menu, Package, PanelLeftClose, PanelLeftOpen, ShoppingCart, Truck, Users, Warehouse, FilePlus2, ShieldCheck, Receipt, X } from 'lucide-react'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import {
+  BookOpen,
+  Bot,
+  BrainCircuit,
+  ClipboardList,
+  FilePlus2,
+  FileText,
+  LayoutDashboard,
+  LineChart,
+  LogOut,
+  Package,
+  Pin,
+  PinOff,
+  Receipt,
+  Repeat2,
+  Settings2,
+  ShieldCheck,
+  ShoppingCart,
+  SlidersHorizontal,
+  Truck,
+  Users,
+  Warehouse,
+  X,
+} from 'lucide-react'
 import type { User } from '../types'
 
 export type PageKey =
@@ -23,10 +46,12 @@ export type PageKey =
   | 'users'
   | 'settings'
 
+type DesktopSidebarStage = 'hidden' | 'rail' | 'expanded'
+
 interface NavLinkItem {
   key: PageKey
   label: string
-  icon: typeof Boxes
+  icon: typeof Package
   adminOnly?: boolean
   ownerOnly?: boolean
   generalAi?: boolean
@@ -34,10 +59,10 @@ interface NavLinkItem {
 }
 
 const allLinks: NavLinkItem[] = [
-  { key: 'dashboard', label: 'Overview', icon: BarChart3 },
+  { key: 'dashboard', label: 'Overview', icon: LayoutDashboard },
   { key: 'products', label: 'Products & Master Catalog', icon: Package },
   { key: 'receipts', label: 'Receipt Intake', icon: Receipt, receiptAi: true },
-  { key: 'reorders', label: 'Reorder Replenishment', icon: ShoppingCart },
+  { key: 'reorders', label: 'Reorder Replenishment', icon: Repeat2 },
   { key: 'inventory', label: 'Inventory & Batches', icon: Warehouse },
   { key: 'checkout', label: 'POS Checkout', icon: ShoppingCart },
   { key: 'sales', label: 'Sales Activity', icon: LineChart },
@@ -46,11 +71,11 @@ const allLinks: NavLinkItem[] = [
   { key: 'data-input', label: 'Data Input Studio', icon: FilePlus2 },
   { key: 'forecasts', label: 'Demand Forecasting', icon: BrainCircuit, generalAi: true },
   { key: 'waste', label: 'Waste & Expiry Risk', icon: ClipboardList, generalAi: true },
-  { key: 'analytics', label: 'What-If Simulation', icon: BarChart3, generalAi: true },
+  { key: 'analytics', label: 'What-If Simulation', icon: SlidersHorizontal, generalAi: true },
   { key: 'chat', label: 'AI Copilot Chat', icon: Bot, generalAi: true },
-  { key: 'knowledge', label: 'Knowledge Base (RAG)', icon: FileText, generalAi: true },
+  { key: 'knowledge', label: 'Knowledge Base (RAG)', icon: BookOpen, generalAi: true },
   { key: 'users', label: 'User Enroll', icon: Users, ownerOnly: true },
-  { key: 'settings', label: 'System Settings', icon: Boxes, adminOnly: true },
+  { key: 'settings', label: 'System Settings', icon: Settings2, adminOnly: true },
   { key: 'admin', label: 'Administrator Portal', icon: ShieldCheck, adminOnly: true },
 ]
 
@@ -81,7 +106,7 @@ export default function Layout({
   setPage,
   user,
   onLogout,
-  children
+  children,
 }: {
   page: PageKey
   setPage: (p: PageKey) => void
@@ -96,7 +121,6 @@ export default function Layout({
       ? 'Business Owner'
       : 'Associate'
 
-  // Determine allowed navigation links strictly according to RBAC
   const visibleLinks = allLinks
     .filter(link => canAccessPage(user, link.key))
     .map(link => {
@@ -106,69 +130,224 @@ export default function Layout({
       return link
     })
 
-  const [collapsed, setCollapsed] = useState<boolean>(() => {
+  // Desktop 3-stage logo-docked sidebar: hidden -> rail (hover near logo) -> expanded (hover on rail)
+  const [pinned, setPinned] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('stockwise_sidebar_collapsed') === 'true'
+      return localStorage.getItem('stockwise_sidebar_pinned') === 'true'
     } catch {
       return false
     }
   })
+  const [desktopStage, setDesktopStage] = useState<DesktopSidebarStage>(() =>
+    pinned ? 'expanded' : 'hidden'
+  )
   const [mobileOpen, setMobileOpen] = useState(false)
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
+    return window.matchMedia('(max-width: 900px)').matches
+  })
+
+  const closeTimerRef = useRef<number | null>(null)
+  const mainRef = useRef<HTMLElement>(null)
+  const sidebarRef = useRef<HTMLElement>(null)
+  const mobileLogoRef = useRef<HTMLButtonElement>(null)
+  const desktopLogoRef = useRef<HTMLButtonElement>(null)
+  const touchStartXRef = useRef<number | null>(null)
+  const touchStartYRef = useRef<number | null>(null)
+
+  const clearCloseTimer = useCallback(() => {
+    if (closeTimerRef.current !== null) {
+      window.clearTimeout(closeTimerRef.current)
+      closeTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleHide = useCallback(() => {
+    if (pinned) return
+    clearCloseTimer()
+    closeTimerRef.current = window.setTimeout(() => {
+      const active = document.activeElement
+      if (sidebarRef.current && active && sidebarRef.current.contains(active)) return
+      setDesktopStage('hidden')
+    }, 220)
+  }, [clearCloseTimer, pinned])
+
+  useEffect(() => () => clearCloseTimer(), [clearCloseTimer])
 
   useEffect(() => {
-    if (!mobileOpen) return
-    const prevOverflow = document.body.style.overflow
-    document.body.style.overflow = 'hidden'
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
+    const mq = window.matchMedia('(max-width: 900px)')
+    const sync = () => {
+      setIsMobileViewport(mq.matches)
+      if (!mq.matches) setMobileOpen(false)
+    }
+    sync()
+    mq.addEventListener?.('change', sync)
+    return () => mq.removeEventListener?.('change', sync)
+  }, [])
+
+  // Keep main inert & body scroll locked when mobile drawer is open
+  useEffect(() => {
+    const mainEl = mainRef.current as (HTMLElement & { inert?: boolean }) | null
+    if (isMobileViewport && mobileOpen) {
+      const prevOverflow = document.body.style.overflow
+      document.body.style.overflow = 'hidden'
+      if (mainEl) mainEl.inert = true
+      return () => {
+        document.body.style.overflow = prevOverflow
+        if (mainEl) mainEl.inert = false
+      }
+    }
+    if (mainEl) mainEl.inert = false
+  }, [isMobileViewport, mobileOpen])
+
+  // Escape closes mobile drawer (and unpinned desktop sidebar)
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMobileOpen(false)
+      if (e.key !== 'Escape') return
+      if (mobileOpen) {
+        setMobileOpen(false)
+        mobileLogoRef.current?.focus()
+      } else if (!pinned && desktopStage !== 'hidden') {
+        setDesktopStage('hidden')
+        desktopLogoRef.current?.focus()
+      }
     }
     window.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.body.style.overflow = prevOverflow
-      window.removeEventListener('keydown', onKeyDown)
-    }
-  }, [mobileOpen])
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [mobileOpen, pinned, desktopStage])
 
   const handleSelectPage = (target: PageKey) => {
     setPage(target)
     setMobileOpen(false)
+    if (!pinned && !isMobileViewport) {
+      clearCloseTimer()
+      setDesktopStage('hidden')
+    }
   }
 
-  const activeLabel = visibleLinks.find(l => l.key === page)?.label || 'Stockwise AI'
-
-  const toggleCollapsed = () => {
-    setCollapsed(prev => {
+  const togglePin = () => {
+    setPinned(prev => {
       const next = !prev
       try {
-        localStorage.setItem('stockwise_sidebar_collapsed', String(next))
+        localStorage.setItem('stockwise_sidebar_pinned', String(next))
       } catch {
         // ignore storage errors
       }
+      setDesktopStage(next ? 'expanded' : 'rail')
       return next
     })
   }
 
+  const handleDesktopLogoEnter = () => {
+    if (isMobileViewport) return
+    clearCloseTimer()
+    setDesktopStage(prev => (prev === 'expanded' || pinned ? 'expanded' : 'rail'))
+  }
+
+  const handleDesktopLogoClick = () => {
+    if (isMobileViewport) return
+    clearCloseTimer()
+    if (pinned) {
+      togglePin()
+      setDesktopStage('hidden')
+      return
+    }
+    setDesktopStage(prev => (prev === 'hidden' ? 'expanded' : 'hidden'))
+  }
+
+  const handleSidebarEnter = () => {
+    if (isMobileViewport) return
+    clearCloseTimer()
+  }
+
+  const handleRailBodyEnter = () => {
+    if (isMobileViewport) return
+    clearCloseTimer()
+    setDesktopStage('expanded')
+  }
+
+  const handleSidebarBlur = (e: React.FocusEvent<HTMLElement>) => {
+    if (isMobileViewport || pinned) return
+    const next = e.relatedTarget as Node | null
+    if (next && (sidebarRef.current?.contains(next) || desktopLogoRef.current?.contains(next))) {
+      return
+    }
+    scheduleHide()
+  }
+
+  // Native-feeling swipe-left to close mobile drawer
+  const handleTouchStart = (e: React.TouchEvent<HTMLElement>) => {
+    if (!mobileOpen) return
+    touchStartXRef.current = e.touches[0].clientX
+    touchStartYRef.current = e.touches[0].clientY
+  }
+
+  const handleTouchEnd = (e: React.TouchEvent<HTMLElement>) => {
+    if (!mobileOpen || touchStartXRef.current === null || touchStartYRef.current === null) return
+    const dx = e.changedTouches[0].clientX - touchStartXRef.current
+    const dy = Math.abs(e.changedTouches[0].clientY - touchStartYRef.current)
+    touchStartXRef.current = null
+    touchStartYRef.current = null
+    if (dx < -60 && dy < 70) {
+      setMobileOpen(false)
+    }
+  }
+
+  const activeLabel = visibleLinks.find(l => l.key === page)?.label || 'Stockwise AI'
   const avatarInitial = (user.full_name || '?').trim().charAt(0).toUpperCase() || '?'
+  const effectiveStage: DesktopSidebarStage = pinned ? 'expanded' : desktopStage
+
+  const sidebarClasses = [
+    'sidebar',
+    `stage-${effectiveStage}`,
+    pinned ? 'is-pinned' : '',
+    mobileOpen ? 'mobile-open' : '',
+  ]
+    .filter(Boolean)
+    .join(' ')
 
   return (
-    <div className="app-shell">
+    <div className={pinned ? 'app-shell sidebar-is-pinned' : 'app-shell'}>
+      {/* Desktop logo hover zone: hovering near the logo opens the thin symbol rail */}
+      <div
+        className={`logo-dock-zone stage-${effectiveStage}`}
+        onMouseEnter={handleDesktopLogoEnter}
+        onMouseLeave={scheduleHide}
+      >
+        <button
+          ref={desktopLogoRef}
+          type="button"
+          className="logo-dock-trigger"
+          onClick={handleDesktopLogoClick}
+          onFocus={handleDesktopLogoEnter}
+          aria-label={effectiveStage === 'hidden' ? 'Open Stockwise navigation menu' : 'Toggle Stockwise navigation menu'}
+          aria-expanded={effectiveStage !== 'hidden'}
+          aria-controls="primary-sidebar"
+          title="Hover near logo for icons, hover box for menu"
+        >
+          <span className="brand-mark logo-dock-mark" aria-hidden="true">S</span>
+          <span className="logo-dock-dot" aria-hidden="true" />
+        </button>
+      </div>
+
+      {/* Mobile top bar: ONLY touching the Stockwise logo opens the hidden sidebar */}
       <header className="mobile-topbar">
         <button
+          ref={mobileLogoRef}
           type="button"
-          className="mobile-menu-btn"
+          className={mobileOpen ? 'mobile-logo-trigger open' : 'mobile-logo-trigger'}
           onClick={() => setMobileOpen(prev => !prev)}
-          aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
+          aria-label={mobileOpen ? 'Close navigation menu' : 'Tap Stockwise logo to open navigation menu'}
           aria-expanded={mobileOpen}
           aria-controls="primary-sidebar"
         >
-          {mobileOpen ? <X size={21} /> : <Menu size={21} />}
+          <span className="brand-mark mobile-brand-mark" aria-hidden="true">S</span>
+          <span className="logo-tap-ring" aria-hidden="true" />
         </button>
-        <div className="mobile-topbar-title">
-          <span className="brand-mark mobile-brand-mark">S</span>
-          <div className="mobile-topbar-text">
-            <strong>Stockwise <b>AI</b></strong>
-            <small>{activeLabel}</small>
-          </div>
+        <div className="mobile-topbar-text">
+          <strong>Stockwise <b>AI</b></strong>
+          <small>{activeLabel}</small>
         </div>
         <div className="avatar mobile-topbar-avatar" aria-hidden="true">{avatarInitial}</div>
       </header>
@@ -180,29 +359,32 @@ export default function Layout({
       />
 
       <aside
+        ref={sidebarRef}
         id="primary-sidebar"
-        className={[
-          'sidebar',
-          collapsed ? 'collapsed' : '',
-          mobileOpen ? 'mobile-open' : '',
-        ].filter(Boolean).join(' ')}
+        className={sidebarClasses}
+        aria-label="Primary sidebar"
+        onMouseEnter={handleSidebarEnter}
+        onMouseLeave={scheduleHide}
+        onBlur={handleSidebarBlur}
+        onTouchStart={handleTouchStart}
+        onTouchEnd={handleTouchEnd}
       >
         <div className="sidebar-header">
           <div className="brand">
-            <span className="brand-mark">S</span>
-            <span>
+            <span className="brand-mark" aria-hidden="true">S</span>
+            <span className="brand-label">
               Stockwise <b>AI</b>
             </span>
           </div>
           <button
             type="button"
-            className="icon-button sidebar-toggle desktop-only-toggle"
-            onClick={toggleCollapsed}
-            aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
-            aria-expanded={!collapsed}
-            title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
+            className="icon-button sidebar-pin-btn desktop-only-toggle"
+            onClick={togglePin}
+            aria-label={pinned ? 'Auto-hide sidebar into logo' : 'Pin sidebar open'}
+            aria-pressed={pinned}
+            title={pinned ? 'Auto-hide into logo' : 'Pin sidebar open'}
           >
-            {collapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
+            {pinned ? <PinOff size={16} /> : <Pin size={16} />}
           </button>
           <button
             type="button"
@@ -210,10 +392,13 @@ export default function Layout({
             onClick={() => setMobileOpen(false)}
             aria-label="Close navigation menu"
           >
-            <X size={20} />
+            <X size={19} />
           </button>
         </div>
-        <nav aria-label="Primary navigation">
+        <nav
+          aria-label="Primary navigation"
+          onMouseEnter={handleRailBodyEnter}
+        >
           {visibleLinks.map(({ key, label, icon: Icon }) => (
             <button
               key={key}
@@ -224,13 +409,13 @@ export default function Layout({
               onClick={() => handleSelectPage(key)}
               className={page === key ? 'nav-link active' : 'nav-link'}
             >
-              <Icon size={18} />
-              <span>{label}</span>
+              <Icon size={18} aria-hidden="true" />
+              <span className="nav-label">{label}</span>
             </button>
           ))}
         </nav>
-        <div className="sidebar-user">
-          <div className="avatar">{avatarInitial}</div>
+        <div className="sidebar-user" onMouseEnter={handleRailBodyEnter}>
+          <div className="avatar" aria-hidden="true">{avatarInitial}</div>
           <div className="sidebar-user-meta">
             <strong>{user.full_name}</strong>
             <small>{roleLabel}</small>
@@ -238,13 +423,19 @@ export default function Layout({
               <small className="sidebar-business">{user.business_name}</small>
             )}
           </div>
-          <button type="button" aria-label="Log out" className="icon-button logout-button" onClick={onLogout} title="Sign Out">
-            <LogOut size={17} />
+          <button
+            type="button"
+            aria-label="Log out"
+            className="icon-button logout-button"
+            onClick={onLogout}
+            title="Sign Out"
+          >
+            <LogOut size={17} aria-hidden="true" />
           </button>
         </div>
       </aside>
-      <main className="content">{children}</main>
+
+      <main ref={mainRef} className="content">{children}</main>
     </div>
   )
 }
-

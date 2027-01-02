@@ -12,7 +12,7 @@ import {
   Layers,
   Plus,
   RefreshCw,
-  ShoppingCart,
+  Repeat2,
   TrendingUp,
   Truck,
   UploadCloud,
@@ -711,7 +711,7 @@ export default function ReorderPage({
             onClick={() => applyPendingFilter('all')}
             className="primary-button"
           >
-            <ShoppingCart size={15} />
+            <Repeat2 size={15} />
             <span>Reorder List ({summary.total_reorders})</span>
           </button>
           <button
@@ -719,8 +719,7 @@ export default function ReorderPage({
             aria-label="Auto-sync low and expired stock"
             onClick={() => void triggerAutoSync()}
             disabled={syncing}
-            className="secondary-button"
-            style={{ width: 39, padding: 0 }}
+            className="secondary-button icon-only-btn"
             title="Auto-scan expired and low stock according to store rules"
           >
             <RefreshCw size={15} className={syncing ? 'animate-spin' : ''} />
@@ -781,7 +780,7 @@ export default function ReorderPage({
 
       <section
         aria-label="Reorder summary metrics"
-        className={`grid grid-cols-1 sm:grid-cols-2 ${flags.supportsExpiry ? 'lg:grid-cols-3 xl:grid-cols-6' : 'xl:grid-cols-4'} gap-3.5`}
+        className={`reorder-kpi-grid grid grid-cols-2 sm:grid-cols-2 ${flags.supportsExpiry ? 'lg:grid-cols-3 xl:grid-cols-6' : 'xl:grid-cols-4'} gap-3.5`}
       >
         <button
           type="button"
@@ -789,7 +788,7 @@ export default function ReorderPage({
           className="kpi-card text-left w-full transition"
           style={activeTab === 'pending' && pendingFilter === 'all' ? { borderColor: '#23a975', boxShadow: '0 0 0 2px rgba(35,169,117,0.16)' } : undefined}
         >
-          <span className="kpi-icon"><ShoppingCart size={16} /></span>
+          <span className="kpi-icon"><Repeat2 size={16} /></span>
           <p>Total Reorder Items</p>
           <h2>{summary.total_reorders}</h2>
           <small>Est: {formatINR(totalPendingCost)}</small>
@@ -871,7 +870,7 @@ export default function ReorderPage({
             onClick={() => setActiveTab('pending')}
             className={`studio-tab ${activeTab === 'pending' ? 'active' : ''}`}
           >
-            <ShoppingCart size={15} />
+            <Repeat2 size={15} />
             <span>Reorder Stock Table ({summary.total_reorders})</span>
           </button>
           <button

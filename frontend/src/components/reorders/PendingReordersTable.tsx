@@ -7,7 +7,7 @@ import {
   Edit2,
   FileCheck2,
   Plus,
-  ShoppingCart,
+  Repeat2,
   Square,
   Trash2,
   Truck,
@@ -123,10 +123,10 @@ export default function PendingReordersTable({
   return (
     <section className="panel table-panel" role="tabpanel" id="panel-pending" aria-labelledby="tab-pending">
       <div className="table-toolbar flex-wrap gap-3">
-        <div className="min-w-[220px] max-w-[600px]">
+        <div className="min-w-0 flex-1 max-w-[600px]">
           <div className="flex flex-wrap items-center gap-2">
             <strong className="text-[14px] text-[#17382e] inline-flex items-center gap-2">
-              <ShoppingCart size={16} className="text-[#0f766e]" />
+              <Repeat2 size={16} className="text-[#0f766e]" />
               <span>
                 Active Reorder List ({items.length}{pendingFilter !== 'all' ? ` of ${totalItemsCount}` : ''})
               </span>
