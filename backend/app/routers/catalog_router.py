@@ -51,42 +51,48 @@ class ImportProductInput(BaseModel):
 
 @router.get("/search")
 def search_catalog_products(
-    q: str = Query(..., min_length=1),
+    q: str = Query(default=""),
     category: Optional[str] = None,
+    limit: int = Query(default=1000, ge=1, le=2000),
     user: User = Depends(get_current_user),
     local_db: Session = Depends(get_catalog_business_db),
     master_db: Session = Depends(get_master_db),
 ):
     """
-    Search the current business catalog and its read-only master catalog.
-    Returns:
-    - local_results: products already stocked in the business
-    - master_results: products available in the business type's global catalog to import
+    Search or list the current business catalog and its read-only master catalog.
+    When `q` is empty, returns all products in the business type's global master catalog.
     """
-    query_term = f"%{_escape_like(q.strip())}%"
+    raw_q = q.strip()
+    query_term = f"%{_escape_like(raw_q)}%" if raw_q else None
 
     # 1. Search products already held by this business.
     local_sql = """
         SELECT id, master_product_id, sku, barcode, product_name, brand, category,
                current_stock, reorder_level, selling_price, purchase_price, mrp, status
         FROM products
-        WHERE (product_name ILIKE :q ESCAPE '\\' OR sku ILIKE :q ESCAPE '\\' OR barcode ILIKE :q ESCAPE '\\' OR brand ILIKE :q ESCAPE '\\')
+        WHERE 1=1
     """
-    params: Dict[str, Any] = {"q": query_term}
+    params: Dict[str, Any] = {}
+    if query_term:
+        local_sql += " AND (product_name ILIKE :q ESCAPE '\\' OR sku ILIKE :q ESCAPE '\\' OR barcode ILIKE :q ESCAPE '\\' OR brand ILIKE :q ESCAPE '\\')"
+        params["q"] = query_term
     if category:
         cat_term = f"%{_escape_like(category.strip())}%"
         local_sql += " AND category ILIKE :cat ESCAPE '\\'"
         params["cat"] = cat_term
-    local_sql += " LIMIT 25"
+    local_sql += " LIMIT :limit"
+    params["limit"] = limit
 
     if is_single_database_mode():
-        stmt = select(Product, Category.name).join(Category, Product.category_id == Category.id).where(
-            or_(Product.name.ilike(query_term, escape="\\"), Product.sku.ilike(query_term, escape="\\"),
-                Product.barcode.ilike(query_term, escape="\\"), Product.brand.ilike(query_term, escape="\\"))
-        )
+        stmt = select(Product, Category.name).join(Category, Product.category_id == Category.id)
+        if query_term:
+            stmt = stmt.where(
+                or_(Product.name.ilike(query_term, escape="\\"), Product.sku.ilike(query_term, escape="\\"),
+                    Product.barcode.ilike(query_term, escape="\\"), Product.brand.ilike(query_term, escape="\\"))
+            )
         if category:
             stmt = stmt.where(Category.name.ilike(f"%{_escape_like(category.strip())}%", escape="\\"))
-        local_rows = local_db.execute(stmt.limit(25)).all()
+        local_rows = local_db.execute(stmt.limit(limit)).all()
         local_results = [{
             "id": product.id, "master_product_id": product.master_product_id, "sku": product.sku,
             "barcode": product.barcode, "product_name": product.name, "brand": product.brand,
@@ -108,17 +114,20 @@ def search_catalog_products(
     # Keep track of master IDs already imported locally
     imported_master_ids = {str(row["master_product_id"]) for row in local_results if row["master_product_id"]}
 
-    # 2. Search the per-type read-only master database.
+    # 2. Search/list the per-type read-only master database.
     master_sql = """
         SELECT id, sku, barcode, product_name, brand, category, subcategory, description
         FROM catalog.products
-        WHERE (product_name ILIKE :q ESCAPE '\\' OR sku ILIKE :q ESCAPE '\\' OR barcode ILIKE :q ESCAPE '\\' OR brand ILIKE :q ESCAPE '\\')
+        WHERE is_active = true
     """
-    m_params: Dict[str, Any] = {"q": query_term}
+    m_params: Dict[str, Any] = {"limit": limit}
+    if query_term:
+        master_sql += " AND (product_name ILIKE :q ESCAPE '\\' OR sku ILIKE :q ESCAPE '\\' OR barcode ILIKE :q ESCAPE '\\' OR brand ILIKE :q ESCAPE '\\')"
+        m_params["q"] = query_term
     if category:
         master_sql += " AND category ILIKE :cat ESCAPE '\\'"
         m_params["cat"] = f"%{_escape_like(category.strip())}%"
-    master_sql += " LIMIT 35"
+    master_sql += " ORDER BY sku ASC LIMIT :limit"
 
     master_catalog_available = True
     try:

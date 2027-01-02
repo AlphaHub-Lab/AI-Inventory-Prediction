@@ -1,5 +1,5 @@
 import { FormEvent, useEffect, useRef, useState } from 'react'
-import { Download, Search } from 'lucide-react'
+import { Plus, Search } from 'lucide-react'
 import Modal from '../Modal'
 import { api } from '../../lib/api'
 import type { MasterCatalogItem, Supplier } from '../../types'
@@ -35,8 +35,11 @@ export default function MasterCatalogPanel({
   const searchAbortRef = useRef<AbortController | null>(null)
   const searchSeqRef = useRef(0)
 
-  useEffect(() => () => {
-    searchAbortRef.current?.abort()
+  useEffect(() => {
+    void searchMasterCatalog('')
+    return () => {
+      searchAbortRef.current?.abort()
+    }
   }, [])
 
   useEffect(() => {
@@ -49,25 +52,20 @@ export default function MasterCatalogPanel({
     const q = searchTerm.trim()
     searchAbortRef.current?.abort()
     const seq = ++searchSeqRef.current
-    if (!q) {
-      setMasterProducts([])
-      setSearchingMaster(false)
-      onError('Enter a product name, brand, or SKU to search the master catalog.')
-      return
-    }
     const controller = new AbortController()
     searchAbortRef.current = controller
     setSearchingMaster(true)
     onError('')
     try {
+      const qs = q ? `q=${encodeURIComponent(q)}&limit=1000` : 'limit=1000'
       const res = await api<{ master_products: MasterCatalogItem[]; master_catalog_available?: boolean }>(
-        `/api/catalog/search?q=${encodeURIComponent(q)}`,
+        `/api/catalog/search?${qs}`,
         { signal: controller.signal }
       )
       if (seq !== searchSeqRef.current || controller.signal.aborted) return
       setMasterProducts(res.master_products || [])
       if (res.master_catalog_available === false) {
-        onError('The master catalog is temporarily unavailable. Please retry your search.')
+        onError('The master catalog is temporarily unavailable. Please retry.')
       }
     } catch (err) {
       if (seq !== searchSeqRef.current || controller.signal.aborted) return
@@ -148,10 +146,10 @@ export default function MasterCatalogPanel({
             type="button"
             className="primary-button"
             onClick={() => void searchMasterCatalog(masterQuery)}
-            disabled={searchingMaster || !masterQuery.trim()}
+            disabled={searchingMaster}
             style={{ minHeight: 34, padding: '0 14px' }}
           >
-            {searchingMaster ? 'Searching Master DB…' : 'Search Master'}
+            {searchingMaster ? 'Loading Master DB…' : masterQuery.trim() ? 'Search Master' : 'Refresh All'}
           </button>
           <span className="subtle-text" style={{ marginLeft: 'auto' }}>
             {masterProducts.length} items shown
@@ -175,8 +173,8 @@ export default function MasterCatalogPanel({
                 <tr>
                   <td colSpan={6} className="empty-row">
                     {searchingMaster
-                      ? 'Querying master PostgreSQL database…'
-                      : 'Type a product name, brand, or SKU above and click Search Master.'}
+                      ? 'Loading master catalog products…'
+                      : 'No master catalog products found.'}
                   </td>
                 </tr>
               ) : (
@@ -240,8 +238,8 @@ export default function MasterCatalogPanel({
                           }}
                           style={{ minHeight: 28, padding: '0 10px', fontSize: 12 }}
                         >
-                          <Download size={13} />
-                          Import to Store
+                          <Plus size={13} />
+                          Add
                         </button>
                       )}
                     </td>
