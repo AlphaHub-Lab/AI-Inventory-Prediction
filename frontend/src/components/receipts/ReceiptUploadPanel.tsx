@@ -89,7 +89,7 @@ export default function ReceiptUploadPanel({
         <input
           ref={fileInputRef}
           type="file"
-          accept=".jpg,.jpeg,.png,.webp,.pdf,.csv,.xlsx,.xls,.txt,.json"
+          accept="image/jpeg,image/png,image/webp,application/pdf,text/csv,text/plain,application/json,application/vnd.ms-excel,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,.jpg,.jpeg,.png,.webp,.pdf,.csv,.xlsx,.xls,.txt,.json"
           className="sr-only"
           onChange={(e) => {
             const file = e.target.files?.[0]

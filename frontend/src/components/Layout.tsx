@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { BarChart3, Bot, Boxes, BrainCircuit, ClipboardList, FileText, LineChart, LogOut, Package, PanelLeftClose, PanelLeftOpen, ShoppingCart, Truck, Users, Warehouse, FilePlus2, ShieldCheck, Receipt } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { BarChart3, Bot, Boxes, BrainCircuit, ClipboardList, FileText, LineChart, LogOut, Menu, Package, PanelLeftClose, PanelLeftOpen, ShoppingCart, Truck, Users, Warehouse, FilePlus2, ShieldCheck, Receipt, X } from 'lucide-react'
 import type { User } from '../types'
 
 export type PageKey =
@@ -113,6 +113,28 @@ export default function Layout({
       return false
     }
   })
+  const [mobileOpen, setMobileOpen] = useState(false)
+
+  useEffect(() => {
+    if (!mobileOpen) return
+    const prevOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMobileOpen(false)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.body.style.overflow = prevOverflow
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [mobileOpen])
+
+  const handleSelectPage = (target: PageKey) => {
+    setPage(target)
+    setMobileOpen(false)
+  }
+
+  const activeLabel = visibleLinks.find(l => l.key === page)?.label || 'Stockwise AI'
 
   const toggleCollapsed = () => {
     setCollapsed(prev => {
@@ -130,7 +152,41 @@ export default function Layout({
 
   return (
     <div className="app-shell">
-      <aside className={collapsed ? 'sidebar collapsed' : 'sidebar'}>
+      <header className="mobile-topbar">
+        <button
+          type="button"
+          className="mobile-menu-btn"
+          onClick={() => setMobileOpen(prev => !prev)}
+          aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
+          aria-expanded={mobileOpen}
+          aria-controls="primary-sidebar"
+        >
+          {mobileOpen ? <X size={21} /> : <Menu size={21} />}
+        </button>
+        <div className="mobile-topbar-title">
+          <span className="brand-mark mobile-brand-mark">S</span>
+          <div className="mobile-topbar-text">
+            <strong>Stockwise <b>AI</b></strong>
+            <small>{activeLabel}</small>
+          </div>
+        </div>
+        <div className="avatar mobile-topbar-avatar" aria-hidden="true">{avatarInitial}</div>
+      </header>
+
+      <div
+        className={mobileOpen ? 'mobile-nav-backdrop open' : 'mobile-nav-backdrop'}
+        aria-hidden="true"
+        onClick={() => setMobileOpen(false)}
+      />
+
+      <aside
+        id="primary-sidebar"
+        className={[
+          'sidebar',
+          collapsed ? 'collapsed' : '',
+          mobileOpen ? 'mobile-open' : '',
+        ].filter(Boolean).join(' ')}
+      >
         <div className="sidebar-header">
           <div className="brand">
             <span className="brand-mark">S</span>
@@ -140,13 +196,21 @@ export default function Layout({
           </div>
           <button
             type="button"
-            className="icon-button sidebar-toggle"
+            className="icon-button sidebar-toggle desktop-only-toggle"
             onClick={toggleCollapsed}
             aria-label={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
             aria-expanded={!collapsed}
             title={collapsed ? 'Expand sidebar' : 'Collapse sidebar'}
           >
             {collapsed ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}
+          </button>
+          <button
+            type="button"
+            className="icon-button mobile-drawer-close"
+            onClick={() => setMobileOpen(false)}
+            aria-label="Close navigation menu"
+          >
+            <X size={20} />
           </button>
         </div>
         <nav aria-label="Primary navigation">
@@ -157,7 +221,7 @@ export default function Layout({
               title={label}
               aria-label={label}
               aria-current={page === key ? 'page' : undefined}
-              onClick={() => setPage(key)}
+              onClick={() => handleSelectPage(key)}
               className={page === key ? 'nav-link active' : 'nav-link'}
             >
               <Icon size={18} />
@@ -167,7 +231,7 @@ export default function Layout({
         </nav>
         <div className="sidebar-user">
           <div className="avatar">{avatarInitial}</div>
-          <div>
+          <div className="sidebar-user-meta">
             <strong>{user.full_name}</strong>
             <small>{roleLabel}</small>
             {user.business_name && (

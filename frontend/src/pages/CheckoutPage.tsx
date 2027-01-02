@@ -1,4 +1,11 @@
 import { parseApiDate } from '../lib/format'
+import {
+  generateInvoiceCsvBlob,
+  generateInvoiceJsonBlob,
+  generateInvoicePdfBlob,
+  generateInvoiceTextBlob,
+  triggerBlobDownload,
+} from '../lib/invoicePdf'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { CheckCircle2, Download, Minus, Plus, Printer, Search, ShoppingBag, Trash2, X } from 'lucide-react'
 import { api } from '../lib/api'
@@ -260,19 +267,27 @@ export default function CheckoutPage({ currentUser }: { currentUser: User }) {
     } finally { setBusy(false) }
   }
 
-  function downloadInvoice() {
+  function downloadInvoicePdf() {
     if (!invoice) return
-    const safe = (s: string) => s.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]!))
-    const rows = invoice.items.map(item => `<tr><td>${safe(item.name)}${item.selected_weight_g ? ` (${item.weight_unit === 'kg' ? (item.selected_weight_g / 1000).toFixed(3).replace(/\.?0+$/, '') : item.selected_weight_g} ${safe(item.weight_unit || 'g')})` : ''}</td><td>${safe(item.sku)}</td><td>${item.quantity}</td><td>${money(item.unit_price)}${item.selected_weight_g ? ' / kg' : ''}</td><td>${money(item.total)}</td></tr>`).join('')
-    const html = `<!doctype html><html><head><meta charset="utf-8"><title>${safe(invoice.invoice_id)}</title><style>@page{size:A4;margin:18mm}body{font:14px Arial,sans-serif;color:#222;max-width:760px;margin:40px auto;padding:24px}@media print{body{margin:0;max-width:none;padding:0}}h1{text-align:center}table{width:100%;border-collapse:collapse;margin:24px 0}th,td{text-align:left;border-bottom:1px solid #ddd;padding:10px}.totals{margin-left:auto;width:260px}.totals div{display:flex;justify-content:space-between;padding:5px}.grand{font-weight:bold;border-top:2px solid #222}</style></head><body><h1>${safe(invoice.business.name)}</h1><p>${safe(invoice.business.address || '')}${invoice.business.phone ? ` · ${safe(invoice.business.phone)}` : ''}${invoice.business.email ? ` · ${safe(invoice.business.email)}` : ''}</p><p>Invoice: ${safe(invoice.invoice_id)} · ${parseApiDate(invoice.created_at).toLocaleString(undefined, { dateStyle: 'full', timeStyle: 'short' })}</p><p>Customer: ${safe(invoice.customer.name)}${invoice.customer.phone ? ` · ${safe(invoice.customer.phone)}` : ''}${invoice.customer.prescribed_by ? ` · Doctor: ${safe(invoice.customer.prescribed_by)}` : ''}${invoice.customer.address ? ` · ${safe(invoice.customer.address)}` : ''}</p><table><thead><tr><th>Product</th><th>SKU</th><th>Qty</th><th>Price</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table><div class="totals"><div><span>Subtotal</span><span>${money(invoice.subtotal)}</span></div><div><span>Discount</span><span>−${money(invoice.discount)}</span></div><div><span>Tax</span><span>${money(invoice.tax)}</span></div><div class="grand"><span>Total</span><span>${money(invoice.total)}</span></div></div><p>Payment: ${safe(invoice.payment_method.toUpperCase())} · ${safe(invoice.payment_status)}</p><p style="text-align:center;margin-top:36px">Thank you for your purchase!</p></body></html>`
-    const url = URL.createObjectURL(new Blob([html], { type: 'text/html' }))
-    const link = document.createElement('a'); link.href = url; link.download = `${invoice.invoice_id}.html`; link.click(); window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+    const blob = generateInvoicePdfBlob(invoice, receiptView)
+    triggerBlobDownload(blob, `${invoice.invoice_id}-${receiptView}.pdf`)
+  }
+
+  function downloadInvoiceFormat(format: 'csv' | 'txt' | 'json') {
+    if (!invoice) return
+    if (format === 'csv') {
+      triggerBlobDownload(generateInvoiceCsvBlob(invoice), `${invoice.invoice_id}.csv`)
+    } else if (format === 'txt') {
+      triggerBlobDownload(generateInvoiceTextBlob(invoice), `${invoice.invoice_id}.txt`)
+    } else {
+      triggerBlobDownload(generateInvoiceJsonBlob(invoice), `${invoice.invoice_id}.json`)
+    }
   }
 
   return <div className="checkout-page">
     <header className="page-header"><div><p className="eyebrow">POINT OF SALE</p><h1>Checkout</h1><p>Search products, build a bill, and complete a sale.</p></div>{invoice && <button type="button" className="secondary-button" onClick={() => setInvoice(null)}><ShoppingBag size={15}/> New sale</button>}</header>
     {error && <div className="checkout-error" role="alert">{error}</div>}
-    {invoice ? <section className="panel checkout-success"><div className="success-title"><CheckCircle2/><div><h2>Payment successful</h2><p>Invoice {invoice.invoice_id} · {money(invoice.total)} paid by {invoice.payment_method.toUpperCase()}</p></div></div><div className="receipt-switch"><button type="button" className={receiptView === 'consumer' ? 'active' : ''} onClick={() => setReceiptView('consumer')}>Customer receipt</button><button type="button" className={receiptView === 'business' ? 'active' : ''} onClick={() => setReceiptView('business')}>Business copy</button></div><Receipt invoice={invoice} variant={receiptView}/><div className="checkout-actions"><button type="button" className="secondary-button" onClick={() => window.print()}><Printer size={15}/> Print {receiptView === 'consumer' ? 'customer receipt' : 'business copy'}</button><button type="button" className="primary-button" onClick={downloadInvoice}><Download size={15}/> Download invoice</button></div></section> : <div className="checkout-grid">
+    {invoice ? <section className="panel checkout-success"><div className="success-title"><CheckCircle2/><div><h2>Payment successful</h2><p>Invoice {invoice.invoice_id} · {money(invoice.total)} paid by {invoice.payment_method.toUpperCase()}</p></div></div><div className="receipt-switch"><button type="button" className={receiptView === 'consumer' ? 'active' : ''} onClick={() => setReceiptView('consumer')}>Customer receipt</button><button type="button" className={receiptView === 'business' ? 'active' : ''} onClick={() => setReceiptView('business')}>Business copy</button></div><Receipt invoice={invoice} variant={receiptView}/><div className="checkout-actions"><button type="button" className="secondary-button" onClick={() => window.print()}><Printer size={15}/> Print</button><button type="button" className="secondary-button" onClick={() => downloadInvoiceFormat('csv')}>CSV</button><button type="button" className="secondary-button" onClick={() => downloadInvoiceFormat('json')}>JSON</button><button type="button" className="secondary-button" onClick={() => downloadInvoiceFormat('txt')}>TXT</button><button type="button" className="primary-button" onClick={downloadInvoicePdf}><Download size={15}/> Download PDF</button></div></section> : <div className="checkout-grid">
       <section className="panel checkout-products"><div className="panel-heading"><div><h2>Find products</h2><p>Search by product name or SKU.</p></div></div><label className="checkout-search"><Search size={17}/><input value={query} onChange={e => setQuery(e.target.value)} placeholder="Search product..." aria-label="Search product"/></label><div className="checkout-results">{filteredProducts.map(product => { const available = product.is_weight_based ? (product.weight_stock_g || 0) : product.stock; return <article className="checkout-product" key={product.id}><div><strong>{product.name}</strong><small>SKU: {product.sku} · {product.is_weight_based ? `${money(product.price)} / kg · Stock: ${formatWeight(available, product.weight_unit)} ${product.weight_unit}` : `${money(product.price)} · Stock: ${product.stock}`}{product.expiry_date ? ` · Expiry: ${new Date(`${product.expiry_date}T00:00:00`).toLocaleDateString()}` : ''}</small>{available <= 0 && <small className="danger-text">Out of stock</small>}</div><button type="button" className="secondary-button" disabled={available <= 0} onClick={() => addProduct(product)}><Plus size={15}/> Add</button></article>})}{filteredProducts.length === 0 && <p className="checkout-empty">{query ? 'No matching products found.' : 'No active products available.'}</p>}{products.length >= 20 && <p className="subtle-text" style={{ marginTop: 8, fontSize: 12 }}>Showing first 20 matches — refine your search.</p>}</div></section>
       <section className="panel checkout-bill"><div className="panel-heading"><div><h2>Current bill</h2><p>Customer: {customerName.trim() || 'Walk-in Customer'}</p></div><span className="checkout-count">{cart.reduce((n, l) => n + l.quantity, 0)} items</span></div>
         <div className="customer-fields"><input aria-label="Customer name" placeholder="Customer name (optional)" value={customerName} onChange={e => setCustomerName(e.target.value)}/><input aria-label="Phone number" type="tel" placeholder="Customer mobile (optional)" value={customerPhone} onChange={e => setCustomerPhone(e.target.value)}/><input aria-label="Customer ID" placeholder="Customer ID (optional)" value={customerId} onChange={e => setCustomerId(e.target.value)}/>{isMedical && <><input aria-label="Prescribing doctor" placeholder="Prescribed by doctor (optional)" value={doctor} onChange={e => setDoctor(e.target.value)}/><input aria-label="Customer address" placeholder="Customer address (optional)" value={customerAddress} onChange={e => setCustomerAddress(e.target.value)}/></>}</div>

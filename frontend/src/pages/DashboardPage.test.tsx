@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { invalidateApiCache } from '../lib/api'
 import DashboardPage from './DashboardPage'
@@ -29,11 +29,7 @@ function mockDashboardPayload(revenue = 1234.5) {
 
 describe('DashboardPage', () => {
   it('updates the revenue KPI label dynamically when date range changes', async () => {
-    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
-      const url = String(input)
-      if (url.includes('/api/categories')) {
-        return Promise.resolve(new Response(JSON.stringify([{ id: 1, name: 'General' }]), { status: 200 }))
-      }
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
       return Promise.resolve(new Response(JSON.stringify(mockDashboardPayload()), { status: 200 }))
     })
 
@@ -47,30 +43,14 @@ describe('DashboardPage', () => {
     expect(await screen.findByText('Revenue, Last 90 Days')).toBeInTheDocument()
   })
 
-  it('shows a category error warning with a working Retry button', async () => {
-    let categoryCalls = 0
-    vi.spyOn(globalThis, 'fetch').mockImplementation((input) => {
-      const url = String(input)
-      if (url.includes('/api/categories')) {
-        categoryCalls += 1
-        if (categoryCalls === 1) {
-          return Promise.resolve(
-            new Response(JSON.stringify({ error: { message: 'Category service temporarily down', status: 503 } }), { status: 503 })
-          )
-        }
-        return Promise.resolve(new Response(JSON.stringify([{ id: 2, name: 'Medicines' }]), { status: 200 }))
-      }
+  it('omits the category filter dropdown on the Business Owner overview', async () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() => {
       return Promise.resolve(new Response(JSON.stringify(mockDashboardPayload()), { status: 200 }))
     })
 
     render(<DashboardPage />)
-    expect(await screen.findByText(/Category service temporarily down/i)).toBeInTheDocument()
-
-    fireEvent.click(screen.getByRole('button', { name: /Retry categories/i }))
-    await waitFor(() => {
-      expect(screen.queryByText(/Category service temporarily down/i)).not.toBeInTheDocument()
-    })
-    expect(screen.getByRole('option', { name: 'Medicines' })).toBeInTheDocument()
-    expect(categoryCalls).toBe(2)
+    expect(await screen.findByText('Revenue, Last 30 Days')).toBeInTheDocument()
+    expect(screen.queryByLabelText('Filter by category')).not.toBeInTheDocument()
+    expect(screen.queryByText('Category:')).not.toBeInTheDocument()
   })
 })

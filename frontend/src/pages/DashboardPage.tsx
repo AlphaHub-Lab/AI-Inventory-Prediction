@@ -1,13 +1,11 @@
 import { parseApiDate } from '../lib/format'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { CartesianGrid, Cell, Legend, Line, LineChart, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
-import { AlertTriangle, Calendar, Filter, IndianRupee, PackageCheck, Plus, RefreshCw, ShoppingBag } from 'lucide-react'
-import { api, cachedGet, invalidateApiCache } from '../lib/api'
+import { AlertTriangle, Calendar, IndianRupee, PackageCheck, Plus, RefreshCw, ShoppingBag } from 'lucide-react'
+import { api } from '../lib/api'
 import LoadingState from '../components/LoadingState'
 import type { Dashboard } from '../types'
 import type { PageKey } from '../components/Layout'
-
-type Category = { id: number; name: string }
 
 const categoryChartColors = ['#16816b', '#e49a3a', '#4f8291', '#8a6b55', '#65a276', '#c66550', '#7287bd', '#b586bd']
 
@@ -24,33 +22,13 @@ function greeting() {
 
 export default function DashboardPage({ onNavigate }: { onNavigate?: (page: PageKey) => void }) {
   const [data, setData] = useState<Dashboard | null>(null)
-  const [categories, setCategories] = useState<Category[]>([])
-  const [categoryError, setCategoryError] = useState('')
-  const [selectedCategory, setSelectedCategory] = useState<string>('all')
   const [daysFilter, setDaysFilter] = useState<number>(30)
   const [loading, setLoading] = useState(true)
   const [refreshing, setRefreshing] = useState(false)
   const [error, setError] = useState('')
   const requestSeqRef = useRef(0)
-  const categorySeqRef = useRef(0)
 
-  const loadCategories = useCallback(async (signal?: AbortSignal, forceRefresh = false) => {
-    const seq = ++categorySeqRef.current
-    setCategoryError('')
-    if (forceRefresh) invalidateApiCache('/api/categories')
-    try {
-      const rows = await cachedGet<Category[]>('/api/categories', 30_000, signal)
-      if (seq === categorySeqRef.current && !signal?.aborted) {
-        setCategories(rows)
-        setCategoryError('')
-      }
-    } catch (e) {
-      if (signal?.aborted || seq !== categorySeqRef.current) return
-      setCategoryError(e instanceof Error ? e.message : 'Could not load categories.')
-    }
-  }, [])
-
-  const loadData = useCallback(async (days: number, catId: string, signal?: AbortSignal) => {
+  const loadData = useCallback(async (days: number, signal?: AbortSignal) => {
     const seq = ++requestSeqRef.current
     setLoading(true)
     setError('')
@@ -60,10 +38,7 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
       const startStr = localDate(start)
       const endStr = localDate(today)
 
-      let url = `/api/dashboard?start=${startStr}&end=${endStr}`
-      if (catId !== 'all') {
-        url += `&category_id=${encodeURIComponent(catId)}`
-      }
+      const url = `/api/dashboard?start=${startStr}&end=${endStr}`
       const res = await api<Dashboard>(url, { signal })
       if (seq === requestSeqRef.current && !signal?.aborted) {
         setData(res)
@@ -80,22 +55,16 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
 
   useEffect(() => {
     const controller = new AbortController()
-    void loadCategories(controller.signal)
+    void loadData(daysFilter, controller.signal)
     return () => controller.abort()
-  }, [loadCategories])
-
-  useEffect(() => {
-    const controller = new AbortController()
-    void loadData(daysFilter, selectedCategory, controller.signal)
-    return () => controller.abort()
-  }, [daysFilter, selectedCategory, loadData])
+  }, [daysFilter, loadData])
 
   async function handleRefreshInsights() {
     setRefreshing(true)
     setError('')
     try {
       await api('/api/insights/refresh', { method: 'POST' })
-      await loadData(daysFilter, selectedCategory)
+      await loadData(daysFilter)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Failed to refresh operational insights')
     } finally {
@@ -115,7 +84,7 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
   if (error && !data) return (
     <div className="error-state" role="alert">
       <span>{error}</span>
-      <button type="button" className="secondary-button" onClick={() => void loadData(daysFilter, selectedCategory)}>Retry</button>
+      <button type="button" className="secondary-button" onClick={() => void loadData(daysFilter)}>Retry</button>
     </div>
   )
   if (!data) return null
@@ -138,7 +107,7 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
           <p>Live signals from the last {daysFilter} days. Updated {parseApiDate(data.last_updated).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' })}.</p>
         </div>
         <div className="header-actions">
-          <button type="button" className="secondary-button" disabled={loading} onClick={() => void loadData(daysFilter, selectedCategory)}>
+          <button type="button" className="secondary-button" disabled={loading} onClick={() => void loadData(daysFilter)}>
             <RefreshCw size={15} className={loading ? 'animate-spin' : ''} /> Refresh data
           </button>
           <button
@@ -163,73 +132,33 @@ export default function DashboardPage({ onNavigate }: { onNavigate?: (page: Page
         </div>
       </header>
 
-      {/* Date Range and Category Filters */}
-      <section className="panel" style={{ padding: '0.85rem 1.25rem', marginBottom: '1.25rem' }}>
-        <div style={{ display: 'flex', flexWrap: 'wrap', gap: '1.5rem', alignItems: 'center', justifyContent: 'space-between' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
+      {/* Date Range Filter */}
+      <section className="panel dashboard-filter-bar" style={{ padding: '0.85rem 1.25rem', marginBottom: '1.25rem' }}>
+        <div className="dashboard-filter-row">
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
             <Calendar size={16} color="#0f766e" />
             <span style={{ fontSize: 13, fontWeight: 600, color: '#18352d' }}>Date Range:</span>
-            <div style={{ display: 'inline-flex', background: '#edf5f0', borderRadius: 6, padding: 2 }}>
+            <div className="range-options">
               {[7, 14, 30, 90].map(d => (
                 <button
                   key={d}
                   type="button"
+                  className={daysFilter === d ? 'selected' : ''}
                   aria-pressed={daysFilter === d}
                   onClick={() => setDaysFilter(d)}
-                  style={{
-                    padding: '4px 12px',
-                    fontSize: 12,
-                    fontWeight: 600,
-                    borderRadius: 4,
-                    border: 'none',
-                    background: daysFilter === d ? '#0f766e' : 'transparent',
-                    color: daysFilter === d ? '#fff' : '#52645c',
-                    cursor: 'pointer'
-                  }}
                 >
                   Last {d}d
                 </button>
               ))}
             </div>
           </div>
-
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem' }}>
-            <Filter size={16} color="#0f766e" />
-            <span style={{ fontSize: 13, fontWeight: 600, color: '#18352d' }}>Category:</span>
-            <select
-              aria-label="Filter by category"
-              value={selectedCategory}
-              onChange={e => setSelectedCategory(e.target.value)}
-              style={{
-                fontSize: 13,
-                padding: '5px 10px',
-                borderRadius: 6,
-                border: '1px solid #d9e3de',
-                background: '#fff',
-                color: '#18352d'
-              }}
-            >
-              <option value="all">All Categories</option>
-              {categories.map(c => (
-                <option key={c.id} value={String(c.id)}>{c.name}</option>
-              ))}
-            </select>
-          </div>
         </div>
-        {categoryError && (
-          <div role="alert" style={{ margin: '0.5rem 0 0', fontSize: 12, color: '#b42318', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' }}>
-            <span>Categories could not be loaded: {categoryError}</span>
-            <button type="button" className="secondary-button" style={{ padding: '4px 10px', fontSize: 12 }} onClick={() => void loadCategories(undefined, true)}>
-              Retry categories
-            </button>
-          </div>
-        )}
       </section>
 
       {error && (
         <div className="error-state" role="alert" style={{ marginBottom: '1.25rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 }}>
           <span>{error}</span>
-          <button type="button" className="secondary-button" onClick={() => void loadData(daysFilter, selectedCategory)}>Retry</button>
+          <button type="button" className="secondary-button" onClick={() => void loadData(daysFilter)}>Retry</button>
         </div>
       )}
 

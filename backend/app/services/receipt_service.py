@@ -42,6 +42,10 @@ try:
     import openpyxl
 except ImportError:
     openpyxl = None
+try:
+    import xlrd
+except ImportError:
+    xlrd = None
 
 ALLOWED_EXTENSIONS = {
     ".jpg", ".jpeg", ".png", ".webp", ".pdf",
@@ -50,15 +54,37 @@ ALLOWED_EXTENSIONS = {
 ALLOWED_MIME_TYPES = {
     "image/jpeg",
     "image/jpg",
+    "image/pjpeg",
     "image/png",
+    "image/x-png",
     "image/webp",
     "application/pdf",
+    "application/x-pdf",
+    "application/acrobat",
+    "text/pdf",
+    "text/x-pdf",
     "text/csv",
+    "text/x-csv",
+    "application/csv",
+    "application/x-csv",
+    "text/comma-separated-values",
+    "text/tab-separated-values",
     "text/plain",
     "application/json",
+    "text/json",
     "application/vnd.ms-excel",
+    "application/msexcel",
+    "application/x-msexcel",
+    "application/x-ms-excel",
+    "application/x-excel",
+    "application/x-dos_ms_excel",
+    "application/xls",
+    "application/x-xls",
     "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/zip",
+    "application/x-zip-compressed",
     "application/octet-stream",
+    "",
 }
 MAX_FILE_SIZE = 15 * 1024 * 1024 # 15 MB
 UPLOAD_CHUNK_SIZE = 1024 * 1024 # 1 MB
@@ -158,24 +184,44 @@ def extract_text_from_image(file_bytes: bytes) -> str:
 
 
 def extract_text_from_pdf_with_ocr(file_bytes: bytes) -> str:
-    """Extract selectable PDF text and OCR image-only pages locally."""
-    if pdfium is None:
-        raise HTTPException(503, "Scanned-PDF rendering support is missing. Install backend requirements.")
+    """Extract selectable PDF text via pypdf first, and OCR image-only pages only when needed."""
     document = None
     try:
         reader = pypdf.PdfReader(io.BytesIO(file_bytes))
-        document = pdfium.PdfDocument(file_bytes)
         if len(reader.pages) > MAX_OCR_PDF_PAGES:
             raise HTTPException(413, f"PDF exceeds the {MAX_OCR_PDF_PAGES}-page OCR limit.")
-        page_texts = []
+        page_texts: list[str] = []
+        ocr_missing_error: HTTPException | None = None
         for index, page in enumerate(reader.pages):
-            text = page.extract_text() or ""
-            if not text.strip():
+            extracted = ""
+            try:
+                extracted = page.extract_text() or ""
+            except Exception as page_exc:
+                logger.debug("pypdf failed on page %d: %s", index, page_exc)
+            if not extracted.strip():
+                if pdfium is None:
+                    ocr_missing_error = HTTPException(
+                        503,
+                        "This PDF contains scanned image pages and requires pypdfium2 + Tesseract OCR. "
+                        "Use a text-based PDF, upload PNG/JPG, or enter receipt details manually.",
+                    )
+                    continue
+                if document is None:
+                    document = pdfium.PdfDocument(file_bytes)
                 image = document[index].render(scale=2).to_pil()
-                text = extract_text_from_image(_image_to_png(image))
-            if text.strip():
-                page_texts.append(text)
-        return "\n".join(page_texts)
+                try:
+                    extracted = extract_text_from_image(_image_to_png(image))
+                except HTTPException as ocr_exc:
+                    if ocr_exc.status_code == 503:
+                        ocr_missing_error = ocr_exc
+                        continue
+                    raise
+            if extracted.strip():
+                page_texts.append(extracted)
+        combined = "\n".join(page_texts)
+        if not combined.strip() and ocr_missing_error is not None:
+            raise ocr_missing_error
+        return combined
     except HTTPException:
         raise
     except Exception as exc:
@@ -213,14 +259,22 @@ def validate_receipt_file(file: UploadFile, file_bytes: bytes) -> str:
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(400, f"Unsupported file extension '{ext}'. Allowed: CSV, XLSX, XLS, TXT, JSON, PDF, JPG, PNG, WEBP.")
 
-    mime = (file.content_type or "").lower()
-    if mime not in ALLOWED_MIME_TYPES and mime != "application/octet-stream":
-        # Allow text files with varying charset mime types
-        if not (mime.startswith("text/") or "spreadsheet" in mime or "excel" in mime):
-            raise HTTPException(400, f"Unsupported MIME type '{mime}'.")
+    raw_mime = (file.content_type or "").split(";", 1)[0].strip().lower()
+    if raw_mime not in ALLOWED_MIME_TYPES:
+        # Allow text/spreadsheet/pdf MIME variants sent by browsers and mobile OS pickers.
+        if not (
+            raw_mime.startswith("text/")
+            or raw_mime.startswith("image/")
+            or "spreadsheet" in raw_mime
+            or "excel" in raw_mime
+            or "pdf" in raw_mime
+            or "csv" in raw_mime
+            or "json" in raw_mime
+        ):
+            raise HTTPException(400, f"Unsupported MIME type '{raw_mime}'.")
 
-    # Check magic bytes for binary files
-    if ext == ".pdf" and not file_bytes.startswith(MAGIC_BYTES["pdf"]):
+    # Check magic bytes for binary files (PDF spec permits header anywhere in first 1024 bytes).
+    if ext == ".pdf" and b"%PDF" not in file_bytes[:1024]:
         raise HTTPException(400, "Corrupt or invalid PDF file header.")
     elif ext in {".jpg", ".jpeg"} and not file_bytes.startswith(MAGIC_BYTES["jpg"]):
         raise HTTPException(400, "Corrupt or invalid JPEG image header.")
@@ -228,10 +282,21 @@ def validate_receipt_file(file: UploadFile, file_bytes: bytes) -> str:
         raise HTTPException(400, "Corrupt or invalid PNG image header.")
     elif ext == ".webp" and not (file_bytes.startswith(b"RIFF") and b"WEBP" in file_bytes[:16]):
         raise HTTPException(400, "Corrupt or invalid WEBP image header.")
-    elif ext == ".xlsx" and not file_bytes.startswith(MAGIC_BYTES["xlsx"]):
+    elif ext == ".xlsx" and not (file_bytes.startswith(MAGIC_BYTES["xlsx"]) or file_bytes.startswith(b"PK\x05\x06")):
         raise HTTPException(400, "Corrupt or invalid Excel (XLSX) file header.")
-    elif ext == ".xls" and not file_bytes.startswith(MAGIC_BYTES["xls"]):
-        raise HTTPException(400, "Corrupt or invalid Excel (XLS/OLE2) file header.")
+    elif ext == ".xls":
+        # Real OLE2 BIFF8 .xls, zipped .xlsx renamed .xls, or text/CSV/TSV/HTML table exported as .xls.
+        head = file_bytes.lstrip()[:64].lower()
+        looks_like_text_export = (
+            head.startswith((b"<html", b"<!doctype", b"<table", b"<?xml", b"\xef\xbb\xbf"))
+            or b"\x00" not in file_bytes[:2048]
+        )
+        if not (
+            file_bytes.startswith(MAGIC_BYTES["xls"])
+            or file_bytes.startswith(MAGIC_BYTES["xlsx"])
+            or looks_like_text_export
+        ):
+            raise HTTPException(400, "Corrupt or invalid Excel (XLS) file header.")
 
     return ext
 
@@ -438,42 +503,102 @@ def _check_xlsx_zip_bounds(file_bytes: bytes) -> None:
         raise HTTPException(400, "Corrupt or invalid Excel archive.") from exc
 
 
+def _parse_xls_rows(file_bytes: bytes) -> List[List[str]]:
+    """Parse legacy BIFF8 .xls via xlrd, or HTML/text table exports saved with a .xls extension."""
+    if file_bytes.startswith(MAGIC_BYTES["xls"]):
+        if xlrd is None:
+            raise HTTPException(
+                400,
+                "Legacy binary .xls support requires xlrd on the server. Re-save as .xlsx or .csv, or install xlrd.",
+            )
+        try:
+            book = xlrd.open_workbook(file_contents=file_bytes)
+            sheet = book.sheet_by_index(0)
+            if sheet.ncols > MAX_EXCEL_COLS:
+                raise HTTPException(413, f"Excel sheet exceeds the maximum limit of {MAX_EXCEL_COLS} columns.")
+            if sheet.nrows * sheet.ncols > MAX_EXCEL_CELLS:
+                raise HTTPException(413, f"Excel sheet exceeds the maximum limit of {MAX_EXCEL_CELLS} cells.")
+            parsed_rows: List[List[str]] = []
+            for r_idx in range(sheet.nrows):
+                vals: List[str] = []
+                for c_idx in range(sheet.ncols):
+                    cell = sheet.cell(r_idx, c_idx)
+                    if cell.ctype == xlrd.XL_CELL_DATE:
+                        try:
+                            dt_val = xlrd.xldate_as_datetime(cell.value, book.datemode)
+                            vals.append(dt_val.date().isoformat())
+                        except Exception:
+                            vals.append(str(cell.value).strip())
+                    else:
+                        vals.append(str(cell.value).strip() if cell.value is not None else "")
+                if any(vals):
+                    if len(parsed_rows) >= MAX_TABULAR_ROWS:
+                        raise HTTPException(413, f"Excel sheet exceeds the maximum limit of {MAX_TABULAR_ROWS} non-empty rows.")
+                    parsed_rows.append(vals)
+            return parsed_rows
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("XLS parsing failed: %s", exc)
+            raise HTTPException(400, "Legacy .xls file could not be safely parsed.") from exc
+
+    # Handle HTML table exports saved with .xls extension
+    decoded = _decode_text_safe(file_bytes, "XLS")
+    if re.search(r"<tr[\s>]", decoded, re.IGNORECASE):
+        from html import unescape
+        tr_matches = re.findall(r"<tr[^>]*>(.*?)</tr>", decoded, re.IGNORECASE | re.DOTALL)
+        html_rows: List[List[str]] = []
+        for tr in tr_matches:
+            cells = re.findall(r"<t[dh][^>]*>(.*?)</t[dh]>", tr, re.IGNORECASE | re.DOTALL)
+            cleaned = [re.sub(r"\s+", " ", unescape(re.sub(r"<[^>]+>", " ", c))).strip() for c in cells]
+            if any(cleaned):
+                if len(html_rows) >= MAX_TABULAR_ROWS:
+                    raise HTTPException(413, f"Excel sheet exceeds the maximum limit of {MAX_TABULAR_ROWS} non-empty rows.")
+                html_rows.append(cleaned)
+        return html_rows
+    return []
+
+
 def parse_excel_wholesaler(file_bytes: bytes) -> Dict[str, Any]:
     """Universal Excel (.xlsx/.xls) parser for wholesaler delivery sheets."""
-    if not openpyxl:
-        raise HTTPException(500, "openpyxl is required to parse Excel files.")
-    if file_bytes.startswith(MAGIC_BYTES["xls"]):
-        raise HTTPException(400, "Legacy binary .xls files are not supported by the parser. Please re-save as .xlsx or .csv.")
-    _check_xlsx_zip_bounds(file_bytes)
-    wb = None
-    rows = []
-    try:
-        wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
-        sheet = wb.active
-        if sheet is None:
-            return {"supplier_name": None, "invoice_number": None, "invoice_date": None, "items": [], "subtotal": 0, "gst_amount": 0, "grand_total": 0}
-        cell_count = 0
-        for row in sheet.iter_rows(values_only=True):
-            if len(row) > MAX_EXCEL_COLS:
-                raise HTTPException(413, f"Excel sheet exceeds the maximum limit of {MAX_EXCEL_COLS} columns.")
-            cell_count += len(row)
-            if cell_count > MAX_EXCEL_CELLS:
-                raise HTTPException(413, f"Excel sheet exceeds the maximum limit of {MAX_EXCEL_CELLS} cells.")
-            if any(v is not None and str(v).strip() for v in row):
-                if len(rows) >= MAX_TABULAR_ROWS:
-                    raise HTTPException(413, f"Excel sheet exceeds the maximum limit of {MAX_TABULAR_ROWS} non-empty rows.")
-                rows.append([str(v).strip() if v is not None else "" for v in row])
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.warning("Excel parsing failed: %s", exc)
-        raise HTTPException(400, "Excel file could not be safely parsed.") from exc
-    finally:
-        if wb is not None:
-            try:
-                wb.close()
-            except Exception:
-                pass
+    rows: List[List[str]] = []
+    if file_bytes.startswith(MAGIC_BYTES["xls"]) or not file_bytes.startswith(MAGIC_BYTES["xlsx"]):
+        rows = _parse_xls_rows(file_bytes)
+        if not rows and not file_bytes.startswith(MAGIC_BYTES["xls"]):
+            # Fall back to CSV/TSV text parsing for plain-text files saved as .xls
+            return parse_csv_wholesaler(file_bytes)
+    else:
+        if not openpyxl:
+            raise HTTPException(500, "openpyxl is required to parse Excel files.")
+        _check_xlsx_zip_bounds(file_bytes)
+        wb = None
+        try:
+            wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
+            sheet = wb.active
+            if sheet is None:
+                return {"supplier_name": None, "invoice_number": None, "invoice_date": None, "items": [], "subtotal": 0, "gst_amount": 0, "grand_total": 0}
+            cell_count = 0
+            for row in sheet.iter_rows(values_only=True):
+                if len(row) > MAX_EXCEL_COLS:
+                    raise HTTPException(413, f"Excel sheet exceeds the maximum limit of {MAX_EXCEL_COLS} columns.")
+                cell_count += len(row)
+                if cell_count > MAX_EXCEL_CELLS:
+                    raise HTTPException(413, f"Excel sheet exceeds the maximum limit of {MAX_EXCEL_CELLS} cells.")
+                if any(v is not None and str(v).strip() for v in row):
+                    if len(rows) >= MAX_TABULAR_ROWS:
+                        raise HTTPException(413, f"Excel sheet exceeds the maximum limit of {MAX_TABULAR_ROWS} non-empty rows.")
+                    rows.append([str(v).strip() if v is not None else "" for v in row])
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("Excel parsing failed: %s", exc)
+            raise HTTPException(400, "Excel file could not be safely parsed.") from exc
+        finally:
+            if wb is not None:
+                try:
+                    wb.close()
+                except Exception:
+                    pass
 
     if not rows:
         return {"supplier_name": None, "invoice_number": None, "invoice_date": None, "items": [], "subtotal": 0, "gst_amount": 0, "grand_total": 0}
@@ -679,21 +804,26 @@ def parse_receipt_text_or_vision(
         if not re.search(r'invoice|tax|bill|receipt|date|gstin', line, re.IGNORECASE) and len(line) > 3:
             data["supplier_name"] = line
             break
-    # Line item parsing heuristics with Barcode and Serial Number support
+    # Line item parsing heuristics with Barcode, Serial Number, comma-formatted prices, and pipe/tab rows
     extracted_items = []
     for line in lines:
-        m = re.search(r'^(.*?)\s+(\d+(?:\.\d+)?)\s+(?:(?:pcs|units?|kg|gm|pkts?|box)\s+)?(?:Rs\.?|₹)?\s*(\d+(?:\.\d+)?)\s*(?:(?:Rs\.?|₹)?\s*(\d+(?:\.\d+)?))?', line)
+        normalized_line = re.sub(r"[|\t]+", "  ", line)
+        m = re.search(
+            r'^(.*?)\s+(\d+(?:,\d{3})*(?:\.\d+)?)\s+(?:(?:pcs|units?|kg|gm|g|ml|l|ltrs?|pkts?|packs?|box(?:es)?|strips?|btl)\s+)?(?:Rs\.?|INR|₹)?\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:(?:Rs\.?|INR|₹)?\s*(\d+(?:,\d{3})*(?:\.\d+)?))?',
+            normalized_line,
+            re.IGNORECASE,
+        )
         if m:
-            item_name = m.group(1).strip()
-            if re.search(r'total|subtotal|discount|tax|gst|balance|cash|change|amount|price|qty|item', item_name, re.IGNORECASE) and len(item_name) < 15:
+            item_name = m.group(1).strip(" -|:\t")
+            if re.search(r'total|subtotal|discount|tax|gst|balance|cash|change|amount|price|qty|item|invoice|bill|date|phone|mobile|customer|thank', item_name, re.IGNORECASE) and len(item_name) < 20:
                 continue
             if len(item_name) < 2:
                 continue
 
             try:
-                qty = float(m.group(2))
-                price = float(m.group(3))
-                mrp = float(m.group(4)) if m.group(4) else None
+                qty = float(m.group(2).replace(",", ""))
+                price = float(m.group(3).replace(",", ""))
+                mrp = float(m.group(4).replace(",", "")) if m.group(4) else None
                 if not math.isfinite(qty) or not math.isfinite(price) or (mrp is not None and not math.isfinite(mrp)):
                     continue
             except (ValueError, TypeError):
