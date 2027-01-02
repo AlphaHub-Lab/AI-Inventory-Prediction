@@ -57,7 +57,7 @@ export default function MasterCatalogPanel({
     setSearchingMaster(true)
     onError('')
     try {
-      const qs = q ? `q=${encodeURIComponent(q)}&limit=1000` : 'limit=1000'
+      const qs = q ? `q=${encodeURIComponent(q)}&limit=1000` : 'q=%20&limit=1000'
       const res = await api<{ master_products: MasterCatalogItem[]; master_catalog_available?: boolean }>(
         `/api/catalog/search?${qs}`,
         { signal: controller.signal }
